@@ -96,7 +96,7 @@ struct Out {
     }
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
-    template<class T> void vec(const std::vector<T>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
+    template<class T> void vec(const std::vector<T>& v) { u64(v.size()); if (!v.empty()) raw(v.data(), v.size() * sizeof(T)); }
     void buffer(const ConversationBuffer& b) {
         u64(b.size());
         b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
@@ -110,6 +110,7 @@ struct Out {
             size_t room = 0;
             uint8_t* d = f->span(room);
             const size_t c = std::min(room, size - at);
+            if (c == 0) { ok = false; return; }
             if (!s.read || !s.read(part, at, d, c)) {
                 ok = false;
                 read_failed = true;
@@ -172,6 +173,7 @@ struct In {
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
+        if (c && !p) return fail("null read buffer");
         if (c && !f->read(p, c)) { kind = f->kind(); return fail("read error: " + f->error()); }
         hash.update(p, c);
         left -= c;
@@ -192,7 +194,7 @@ struct In {
         uint64_t n = 0;
         if (!count(n, sizeof(T), limit)) return false;
         v.resize((size_t) n);
-        return raw(v.data(), (size_t) n * sizeof(T));
+        return n == 0 || raw(v.data(), (size_t) n * sizeof(T));
     }
     bool buffer(ConversationBuffer& b, size_t part) {
         uint64_t n = 0;
@@ -278,6 +280,7 @@ void SessionHasher::block(const uint8_t* p) {
 }
 
 void SessionHasher::update(const void* data, size_t n) {
+    if (!n) return;
     const uint8_t* p = static_cast<const uint8_t*>(data);
     total_ += n;
     if (npending_) {
@@ -723,7 +726,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
     if (payload > size || size - kHeader - kTrailer != payload) {
         error = "session file: size " + std::to_string(size) + " does not match the header (" +
-                std::to_string(kHeader + payload + kTrailer) + ")";
+                std::to_string(sat_add(payload, kHeader + kTrailer)) + ")";
         return false;
     }
     if (limits.admit) {

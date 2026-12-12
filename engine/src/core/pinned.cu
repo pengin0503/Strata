@@ -20,7 +20,6 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
-#include <fstream>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -60,6 +59,7 @@ namespace strata::core {
 #include "pinned_impl.inl"
 
 uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
+    if (!p || n == 0) return seed;
     uint64_t h = seed;
     for (uint64_t i = 0; i < n; ++i) {
         h ^= p[i];
@@ -498,8 +498,10 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         if (none) break;
         if (rg.second == 0 || rg.first >= bytes) continue;
         // INWARD: a registered page holds no byte of an unpinned neighbour blob; the boundary pages stay unregistered
+        const uint64_t rg_end = (rg.second > bytes - rg.first) ? bytes : (rg.first + rg.second);
         uint64_t a = (rg.first + kPage - 1) & ~(kPage - 1);
-        uint64_t b = std::min<uint64_t>(rg.first + rg.second, bytes) & ~(kPage - 1);
+        if (a < rg.first) continue;
+        uint64_t b = rg_end & ~(kPage - 1);
         auto it = selected.upper_bound(a);
         if (it != selected.begin()) {
             auto p = std::prev(it);
@@ -588,6 +590,10 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, De
 }
 
 void PinnedArena::register_slices(std::atomic<int>& ready) {
+    if (bounds_.size() < 2) {
+        ready.store(INT_MAX, std::memory_order_release);
+        return;
+    }
     const int n = (int) bounds_.size() - 1;
     if (n > 0) slice_starts.reserve((size_t) n);
     int i = 0;
@@ -808,6 +814,12 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                               const std::vector<uint64_t>& layer_bytes, int threads, uint64_t chunk,
                               const std::atomic<int>* ready, const PadMap* pad, bool drop_behind) {
     LoadStats st;
+    if (!dst || chunk == 0 || layer_off.size() != layer_bytes.size()) {
+        st.ok = false;
+        st.seconds = -1.0;
+        st.error = "load_experts_ranges: invalid destination, chunk size, or layer vector mismatch";
+        return st;
+    }
     const uint64_t layers = (uint64_t) layer_off.size();
     st.layers = layers;
     st.bytes = 0;
@@ -816,9 +828,9 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> layer_hash((size_t) layers, 1469598103934665603ull);
-    std::atomic<uint64_t> next_layer{0};
-    std::atomic<uint64_t> read_ns_sum{0};   // summed over the threads: see LoadStats::read_seconds
-    std::atomic<uint64_t> copy_ns_sum{0};
+    alignas(64) std::atomic<uint64_t> next_layer{0};
+    alignas(64) std::atomic<uint64_t> read_ns_sum{0};   // summed over the threads: see LoadStats::read_seconds
+    alignas(64) std::atomic<uint64_t> copy_ns_sum{0};
     std::mutex err_mu;
     std::string err;
 
@@ -885,6 +897,11 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                 const auto t_copy = std::chrono::steady_clock::now();
                 if (pad != nullptr) {   // the padded layout: a chunk may span blobs, each lands at its own page-aligned start
                     const uint64_t B = pad->blob[(size_t) L], S = pad->stride[(size_t) L];
+                    if (B == 0) {
+                        std::lock_guard<std::mutex> g(err_mu);
+                        err = "zero pad blob size in layer " + std::to_string(L);
+                        return;
+                    }
                     for (uint64_t q = 0; q < n;) {
                         const uint64_t p = pos + q, bi = p / B, in = p % B;
                         const uint64_t m = std::min<uint64_t>(n - q, B - in);
@@ -931,7 +948,7 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     StreamStats st;
     st.bytes = bytes * (uint64_t) iters;
     st.chunk = chunk;
-    if (chunk == 0 || bytes < chunk || iters <= 0) {
+    if (!src || chunk == 0 || bytes < chunk || iters <= 0) {
         st.seconds = -1.0;
         return st;
     }

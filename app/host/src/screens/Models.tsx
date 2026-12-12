@@ -39,18 +39,20 @@ function ModelLibraryScreen({ embedded = false, contextOverride, onChoose }: {
     if (!library)
         return <Screen title={tr("Model")}><p>{tr("Loading model versions\u2026")}</p></Screen>;
     const variants = Array.isArray(library.variants) ? library.variants : [];
-    const running = variants.find(v => v.id === library.loaded), families = modelFamilies(library), family = families.includes(selectedFamily) ? selectedFamily : running?.family ?? families[0];
-    const context = contextOverride ?? contextTokens(engine?.beginner?.contextLength ?? 'recommended'), versions = modelVersions(library, family), recommended = recommendedVersion(versions, hardware, context);
+    const running = variants.find(v => v.id === library.loaded), families = modelFamilies(library), family = (families.includes(selectedFamily) ? selectedFamily : running?.family ?? families[0]) ?? '';
+    const rawContext = contextOverride ?? contextTokens(engine?.beginner?.contextLength ?? 'recommended');
+    const context = typeof rawContext === 'number' && Number.isFinite(rawContext) && rawContext > 0 ? rawContext : 0;
+    const versions = modelVersions(library, family), recommended = recommendedVersion(versions, hardware, context);
     const version = versions.find(v => v.id === selected) ?? versions.find(v => v.id === running?.id) ?? recommended ?? versions[0];
     if (!version)
         return <Screen title={tr("Model")}><p>{tr("No model versions are available.")}</p></Screen>;
-    function planningLabel(v: typeof version) { const preview = planMemory(estimate(v, hardware, execution(undefined, context)), hardware, 'shared'); return Number.isFinite(v.contextMax) && context > v.contextMax ? 'Context too long' : !preview ? 'Fit unknown' : !preview.cacheFits ? 'Context needs more memory' : preview.ssd > .05 ? 'SSD spill likely' : 'Fits in memory'; }
+    function planningLabel(v: typeof version) { const preview = planMemory(estimate(v, hardware, execution(undefined, context)), hardware, 'shared'); return Number.isFinite(v.contextMax) && context > v.contextMax ? 'Context too long' : !preview ? 'Fit unknown' : !preview.cacheFits ? 'Context needs more memory' : Number.isFinite(preview.ssd) && preview.ssd > .05 ? 'SSD spill likely' : 'Fits in memory'; }
     const fit = versionFit(version, hardware, context), loaded = version.id === library.loaded, installed = ['loaded', 'installed'].includes(version.state), working = ['loading', 'downloading', 'unloading'].includes(version.state);
     const freeGb = library.disk?.freeGb;
     const usedGb = library.disk?.usedGb;
     const lacksDisk = Number.isFinite(freeGb) && Number.isFinite(version.downloadGb) && version.downloadGb > freeGb!;
     const progressPct = Number.isFinite(version.progress?.pct) ? Math.max(0, Math.min(100, version.progress!.pct)) : 0;
-    const contextK = Number.isFinite(context) && context > 0 ? context / 1024 : 0;
+    const contextK = Number.isFinite(context) && context > 0 ? Math.round((context / 1024) * 10) / 10 : 0;
     async function act(action: () => Promise<boolean | void>) {
         if (pendingRef.current) return;
         pendingRef.current = true;
@@ -70,11 +72,17 @@ function ModelLibraryScreen({ embedded = false, contextOverride, onChoose }: {
             if (mountedRef.current) setPending(false);
         }
     }
+    const onConfirmKeyDown = (e: React.KeyboardEvent) => {
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+            if (e.key === 'Escape' || e.key === 'Process') e.stopPropagation();
+            return;
+        }
+    };
     const versionDetails = <section id="model-version-details" className="version-detail" aria-label={tr("Version details")}><div className="section-toolbar"><span className="eyebrow">{tr(version.quant)}</span><span className="model-status">{tr(loaded ? 'Running' : installed ? 'Downloaded' : embedded ? planningLabel(version) : VERSION_FIT_LABEL[fit.zone])}</span></div><div className="version-detail__title"><h2>{tr(version.name)}</h2><p className="small muted">{tr(formatModelName(version))}</p></div><div className="version-numbers"><div><strong>{tr(sizeGb(version.diskGb))}</strong><span>{tr("Download size")}</span></div><div><strong>{tr(sizeGb(fit.needed))}</strong><span>{tr("Estimated memory")}</span></div></div><p className="xs muted">{tr("Select this version to review context, memory and performance.")}</p>
  {tr(onChoose && installed ? <div className="row version-detail__actions"><Btn variant="primary" size="sm" disabled={pending} onClick={() => onChoose(version.id)}>{tr("Use this version")}</Btn><Btn icon="trash" size="sm" disabled={pending || loaded} onClick={() => setConfirm('delete')}>{tr("Delete")}</Btn>{tr(loaded ? <Btn size="sm" disabled={pending || !lifecycle.allowed} onClick={() => void act(unloadModel)}>{tr("Unload model")}</Btn> : null)}</div> : working ? <><Bar value={progressPct} label={tr(version.state)}/><p className="small" role="status">{tr(version.progress?.stage ?? 'Working…')}</p>{tr(version.state === 'downloading' ? <Btn disabled={pending} onClick={() => void act(() => cancelInstall(version.id))}>{tr("Cancel download")}</Btn> : null)}</> : loaded ? <Btn disabled={pending || !lifecycle.allowed} onClick={() => void act(unloadModel)}>{tr("Unload model")}</Btn> : installed ? <div className="row version-detail__actions"><Btn variant="primary" disabled={pending || !lifecycle.allowed || (!embedded && fit.zone === 'too-big')} onClick={() => setConfirm('switch')}>{tr("Switch to ")}{tr(version.name)}</Btn><Btn icon="trash" disabled={pending} onClick={() => setConfirm('delete')}>{tr("Delete")}</Btn></div> : <Btn variant="primary" icon="download" disabled={pending || (!embedded && fit.zone === 'too-big') || lacksDisk} onClick={() => void act(() => installVariant(version.id))}>{tr(lacksDisk ? 'Not enough disk space' : !embedded && fit.zone === 'too-big' ? 'Too big for this PC' : `Download · ${sizeGb(version.downloadGb)}`)}</Btn>)}
  {tr(version.error || error ? <ErrorNotice message={error || version.error!} next={tr("Your downloaded files are retained.")} onDismiss={error ? () => setError('') : undefined}/> : null)}<LifecycleNotice showScope={false}/>
  </section>;
-    const content = <><div className="stack stack--lg model-page"><ActionError />
+    const content = <><div className="stack stack--lg model-page" onKeyDown={onConfirmKeyDown}><ActionError />
  <section className="model-hero" aria-label={tr("Model family")}><span className="model-hero__icon"><Icon name={modelFamilyIcon(family)} size={24}/></span><div className="model-hero__body"><div className="model-family-selector"><Select ariaLabel={tr("Model family")} menuWidth={360} menuClassName="model-family-menu" optionIcon={modelFamilyIcon} value={family} valueSuffix={<span className="model-family-meta">{tr(running?.family === family ? `${running.quant} · ${sizeGb(running.diskGb)}` : `${versions.length} versions`)}</span>} options={families.map(f => ({ value: f, label: f }))} onChange={f => { setSelectedFamily(f); setSelected(''); setError(''); }}/></div></div></section>
  {tr(!hardware ? <div className="status-notice" role="status"><Icon name="info" size={18}/><div className="status-notice__body"><strong>{"Hardware has not been detected."}</strong><p className="small muted">{tr("Check this computer to see which versions fit.")}</p></div><Btn size="sm" variant="secondary" onClick={() => go('setup')}>{tr("Run guided setup")}</Btn></div> : null)}
  <div className="model-version-heading"><h2 className="h3">{tr("Choose a version")}</h2></div>

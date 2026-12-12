@@ -10,13 +10,19 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         err = why;
         return false;
     }
+    if (tokens == nullptr || pos == nullptr || g_ == nullptr || ss_ == nullptr) {
+        err = "verify: null batch staging input or uninitialized state";
+        return false;
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
-    for (int t = 0; t < S; ++t)
-        if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
+    for (int t = 0; t < S; ++t) {
+        const SessionState* sp = slots_[(size_t) rows[t]];
+        if (sp == nullptr || pos[t] < 0 || pos[t] >= sp->max_cells) {
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+    }
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
@@ -51,6 +57,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 prev[1] = tokens[t - 1];
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+            ss_->ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
         if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
@@ -92,10 +99,16 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
+    if (out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify batch: null output or uninitialized state"; return false; }
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
+    const auto exec_it = exec_bm_.find(bkey(rows, S, 0));
+    if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {
+        err = "verify batch: missing captured execution graph";
+        return false;
+    }
+    const cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
@@ -128,7 +141,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_beat();
         return true;
     }
-    static const auto batch_timeout = [] {
+    const auto batch_timeout = [] {
         constexpr int kDefSec = 30;
         const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
         const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
@@ -172,7 +185,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
-        if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -210,6 +223,7 @@ bool Verifier::commit_slots(std::string& err) {
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (keep == nullptr) { err = "verify: null keep array in commit_slot_prefixes"; return false; }
     const int S = last_t_;
     const Clock::time_point t0 = Clock::now();
     const int64_t CB = 2 + max_t_;
@@ -217,6 +231,10 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     for (int t = 0; t < S;) {
         const int first = t;
         while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+        if (last_rows_[first] < 0 || (size_t) last_rows_[first] >= slots_.size()) {
+            err = "verify: slot index out of range in commit_slot_prefixes";
+            return false;
+        }
         const int n = keep[last_rows_[first]];
         if (n < 1 || n > t - first) {
             err = "verify: accepted prefix is outside its slot group";
@@ -230,7 +248,12 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        const auto commit_it = commit_bm_.find(bkey(last_rows_, S, row_base_));
+        if (commit_it == commit_bm_.end() || commit_it->second == nullptr) {
+            err = "verify: missing batch commit graph";
+            return false;
+        }
+        const cudaError_t le = cudaGraphLaunch(commit_it->second, cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
@@ -293,14 +316,23 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     n_tails.assign(slots_.size(), 0);
     for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
     hlen = std::min(sp.penalty_last_n, kSlotHistMax);
+    if (S <= 0 || hlen <= 0 || (size_t) S > (std::numeric_limits<size_t>::max)() / ((size_t) hlen * sizeof(int32_t))) {
+        err = "verify batch: invalid penalty-history size";
+        return -1;
+    }
     const size_t need = (size_t) S * (size_t) hlen;
     hrows.assign(need, -1);
     strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
     const OnDevice on_hist(device_);
-    if (slot_hist_cap_ < need) {
-        if (slot_hist_d_ != nullptr) cudaFree(slot_hist_d_);
+    if (slot_hist_cap_ < need || slot_hist_d_ == nullptr) {
+        if (slot_hist_d_ != nullptr) (void) cudaFree(slot_hist_d_);
         slot_hist_d_ = nullptr;
-        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
+        slot_hist_cap_ = 0;
+        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify batch: the penalty-history allocation failed";
+            return -1;
+        }
         slot_hist_cap_ = need;
     }
     if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
@@ -340,14 +372,26 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
+    if (tokens == nullptr || pos == nullptr) { err = "verify: null batch_launch inputs"; return false; }
     int rows[strata::kernels::kVerifyMaxT] = {};
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
     const auto key = bkey(rows, S, base);
-    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
-    if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[key], cs_);   // right behind it: every row is kept
+    const auto exec_it = exec_bm_.find(key);
+    if (exec_it == exec_bm_.end() || exec_it->second == nullptr) {
+        err = "verify: missing batch execution graph";
+        return false;
+    }
+    cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
+    if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
+        const auto commit_it = commit_bm_.find(key);
+        if (commit_it == commit_bm_.end() || commit_it->second == nullptr) {
+            err = "verify: missing batch commit graph";
+            return false;
+        }
+        le = cudaGraphLaunch(commit_it->second, cs_);   // right behind it: every row is kept
+    }
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
@@ -382,6 +426,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (ar_on() || k >= b_steps_) break;
         const uint32_t want = (uint32_t) (k + 1);
         if (*seq < want) return 0;
+        strata_load_fence();
         const int S = last_t_;
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
@@ -392,7 +437,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
-        if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -412,7 +457,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!b_running_) return 1;
-    static const auto batch_poll_timeout = [] {
+    const auto batch_poll_timeout = [] {
         constexpr int kDefSec = 30;
         const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
         const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
@@ -474,6 +519,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if (qc != cudaSuccess) { err = std::string("verify batch copy: ") + cudaGetErrorString(qc); b_running_ = false; return -1; }
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
@@ -549,7 +595,7 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
 
 bool Verifier::copy_logits(int t, float* host) const {
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
-    if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
+    if (head_logits_ == nullptr || host == nullptr || t < 0 || t >= max_t_ || n_vocab_ <= 0) return false;
     ensure_full_logits(last_t_, false);
     return cudaMemcpyAsync(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&

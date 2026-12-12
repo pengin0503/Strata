@@ -9,9 +9,16 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-// ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset)
+// ---- Opt-in RDNA3 gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset) + Wave64-safe guard
 inline bool spec_wave32_enabled() {
-    static const bool on = env_is_one("STRATA_Q4_SPEC_WAVE32");
+    static const bool on = [] {
+        if (!env_is_one("STRATA_Q4_SPEC_WAVE32")) return false;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
+        return true;
+    }();
     return on;
 }
 
@@ -19,28 +26,44 @@ inline bool is_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-// RX 7800 XT (gfx1101, Wave32): native RDNA3 DPP / permlanex16 / readfirstlane primitives
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_SPEC_DPP_W32 1
+#else
+#define STRATA_Q4_SPEC_DPP_W32 0
+#endif
+
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if STRATA_Q4_SPEC_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
-    return v;
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
 }
 
 __device__ __forceinline__ int w32_bcast0(int v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     return __builtin_amdgcn_readfirstlane(v);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl(v, 0, 32);
 #else
-    return v;
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
 #endif
 }
 
 __device__ __forceinline__ unsigned w32_ballot(int pred) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    const unsigned long long mask64 = __ballot(pred);
+    return static_cast<unsigned>((threadIdx.x & 63) < 32 ? (mask64 & 0xFFFFFFFFull) : (mask64 >> 32));
+#else
     return __ballot_sync(0xFFFFFFFFu, pred);
+#endif
 }
 
 __device__ __forceinline__ float w32_reduce_max(float v) {

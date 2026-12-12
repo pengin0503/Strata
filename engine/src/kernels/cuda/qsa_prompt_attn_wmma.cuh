@@ -7,6 +7,7 @@
 //   - Strips dead gfx12 / non-WMMA trap branches while preserving all public hooks and dynamic env toggles.
 namespace {
 
+#if defined(__HIPCC__)
 #define STRATA_PA_WMMA 1
 #define STRATA_PA_GFX11 1
 constexpr int PA_KL = 16;
@@ -500,5 +501,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     return true;
 }
+
+#endif  // defined(__HIPCC__)
 
 }  // namespace

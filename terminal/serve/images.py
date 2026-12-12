@@ -145,7 +145,13 @@ def write_prompt(work: Path, prompt: str) -> Path:
     every local account can read a process's arguments (ps, /proc/<pid>/cmdline).  Written as UTF-8 without newline
     translation and read back by sd-cli as raw bytes, so the prompt is unchanged."""
     path = work / "prompt.txt"
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8", newline="") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        f = os.fdopen(fd, "w", encoding="utf-8", newline="")
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
         f.write(prompt)
     return path
 
@@ -201,9 +207,11 @@ def image_env(cfg: dict, base: dict | None = None) -> dict:
                "vulkan": "GGML_VK_VISIBLE_DEVICES"}.get(cfg.get("backend"))
         if var:
             # one card is "1"; a list ([1, 0], "1,0") is every one of them, in order - str() of a list is not a device list
-            env[var] = ",".join(str(x).strip() for x in gpu if str(x).strip() != "") if isinstance(gpu, (list, tuple)) else str(gpu)
-            if var == "CUDA_VISIBLE_DEVICES":
-                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            val = ",".join(str(x).strip() for x in gpu if str(x).strip() != "") if isinstance(gpu, (list, tuple)) else str(gpu).strip()
+            if val:
+                env[var] = val
+                if var == "CUDA_VISIBLE_DEVICES":
+                    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
     return env
@@ -313,7 +321,7 @@ def flatten_png(data: bytes) -> bytes:
     w, h, depth, ctype, comp, filt, inter = struct.unpack(">IIBBBBB", cs[0][1][8:21])
     if ctype != 6 or depth != 8:
         return data                                  # RGB (or anything else): nothing to flatten
-    if comp or filt or inter:
+    if comp or filt or inter or w == 0 or h == 0:
         raise ValueError("unsupported PNG layout")
     rgba = _rgba_pixels(data, w, h, cs)
     a = rgba[..., 3:4].astype(np.float64) / 255.0
@@ -356,15 +364,20 @@ def need_mib(cfg: dict, width: int, height: int) -> int:
     """The GPU memory an image job is planned with: the three model files plus the working buffers (about 2 GiB plus
     4 GiB per megapixel at Turbo's settings; the 780M baseline peaked 7.4 GB over the weights at 1024x1024 on HIP);
     the config's "need_mib" overrides it."""
-    if cfg.get("need_mib"):
-        return int(cfg["need_mib"])
+    if cfg.get("need_mib") is not None:
+        try:
+            val = float(cfg["need_mib"])
+            if math.isfinite(val) and val > 0:
+                return int(val)
+        except (TypeError, ValueError):
+            pass
     files = 0
     for k in ("diffusion_model", "vae", "llm"):
         try:
             files += Path(cfg[k]).stat().st_size
         except (OSError, KeyError, TypeError):
             pass
-    work = (2 << 30) + int(4 * (1 << 30) * width * height / (1024 * 1024))
+    work = (2 << 30) + int(4 * (1 << 30) * max(0, int(width)) * max(0, int(height)) / (1024 * 1024))
     return (files + work) >> 20
 
 
@@ -393,7 +406,7 @@ class ImageGen:
         out = self.cfg.get("out_dir")
         self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix="strata-images-"))
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.keep_files = int(self.cfg.get("keep_files") or 64)
+        self.keep_files = max(1, int(self.cfg.get("keep_files") or 64))
         self.lock = threading.Lock()              # one sd-cli at a time even when the service's turn is not taken
         self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
         self.last = None                           # the last job's figures (/v1/status)
@@ -491,7 +504,7 @@ class ImageGen:
                         from serve import lifeline
                         proc = lifeline.popen(cmd, "image", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                               stdin=subprocess.DEVNULL, env=image_env(self.cfg),
-                                              cwd=str(work), text=True, errors="replace", bufsize=1)
+                                              cwd=str(work), text=True, encoding="utf-8", errors="replace", bufsize=1)
                     except OSError as e:
                         self.totals["failed"] += 1
                         raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
@@ -535,6 +548,16 @@ class ImageGen:
                                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                                     proc.wait(timeout=5.0)
                     finally:
+                        if proc.poll() is None:
+                            with contextlib.suppress(OSError):
+                                proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                with contextlib.suppress(OSError):
+                                    proc.kill()
+                                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                                    proc.wait(timeout=5.0)
                         if proc.stdout is not None:
                             with contextlib.suppress(OSError):
                                 proc.stdout.close()
@@ -587,7 +610,15 @@ class ImageGen:
     def store(self, data: bytes) -> str:
         """Keep one PNG for response_format url -> its file name (32 random hex digits: the name is the access)."""
         name = secrets.token_hex(16) + ".png"
-        (self.dir / name).write_bytes(data)
+        target = self.dir / name
+        tmp = self.dir / f"{name}.{os.getpid()}.tmp"
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
         self._prune()
         return name
 

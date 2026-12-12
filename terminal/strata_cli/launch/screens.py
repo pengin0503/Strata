@@ -397,7 +397,6 @@ class StartScreen(Base):
         self.query_one("#intro", Static).update(intro)
 
     def explain(self) -> Text:
-        c = self.ctx.computer
         return Text(f"This computer: {self.ctx.computer_line()}.  " + ("Preset: model, context, parallel requests, tuned settings, access. "
                     "Shared with the Strata app." if self.presets else "Choose how to begin."), style=MUTE)
 
@@ -861,7 +860,9 @@ class CardsScreen(Base):
         i = self.current_card()
         if i is None:
             return
-        self.action_role(order[(order.index(self.roles.get(i, "off")) + step) % 3])
+        cur = self.roles.get(i, "off")
+        pos = order.index(cur) if cur in order else 2
+        self.action_role(order[(pos + step) % 3])
 
     def action_recommended(self) -> None:
         self.roles = dict(self.rec["roles"])
@@ -906,7 +907,7 @@ class CardsScreen(Base):
                                ("Off", "Strata does not touch the card.")):
                 lines.append(f"  {word}: {text}\n", style=MUTE)
         for g in gpu_fit.for_vendor(c.gpus, c.engine_vendor)[1]:
-            lines.append(f"  Not used: {g.get('name')} (another make of card than this engine drives).\n", style=MUTE)
+            lines.append(f"  Not used: {g.get('name') or 'Unknown GPU'} (another make of card than this engine drives).\n", style=MUTE)
         try:
             self.query_one("#cardnotes", Static).update(lines)
         except Exception:                                    # noqa: BLE001
@@ -1604,7 +1605,6 @@ class AdvancedScreen(Base):
     def fit_box(self) -> None:
         """The command box is as tall as its text (the title, the command, "Same as", a note) while the list keeps at least three rows; it was a third of the body, so "Same as"
         lost its end at 80x24 (0217 item 11)."""
-        import textwrap
         m = self.query_one(Menu)
         body_h = self.query_one("#body").size.height or max(6, (self.size.height or 30) - 8)
         wrap_w = max(20, self.width() - 8)                     # (the box has a scroll bar and the words wrap a little earlier than a plain count says: one spare line below)
@@ -1637,7 +1637,6 @@ class AdvancedScreen(Base):
             extra = "  (optional)" + (f"  filter: {self.filter}" if self.filter else "") + ("  experimental only" if self.only_experimental else "")
         t.append(extra, style=MUTE)
         self.query_one("#advhead", Static).update(t)
-        s = self.ctx.settings
         cmd = self.ctx.command_text()
         out = Text()
         out.append("Command that will run (your choices above are in it)\n", style=f"bold {ACCENT}")

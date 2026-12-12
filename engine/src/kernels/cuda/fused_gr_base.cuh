@@ -38,13 +38,18 @@ __device__ __forceinline__ void gr_lds_barrier() {
 template <int O>
 __device__ __forceinline__ float gr_shfl_xor(float v) {
     static_assert(O == 1 || O == 2 || O == 4 || O == 8 || O == 16, "invalid Wave32 XOR mask");
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     const int x = __float_as_int(v);
     if constexpr (O == 16) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     } else {
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
     }
+#elif defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    return __shfl_xor(v, O, 32);
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
@@ -686,7 +691,12 @@ constexpr int Q32_COLS = 32, Q32_THREADS = 512, Q32_WARPS = Q32_THREADS / 32, Q3
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(Q32_THREADS, MAX_T <= 4 ? 2 : 1) gr_up_q32_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[MAX_T][LR];
+#if defined(__HIP_PLATFORM_AMD__)
+    // +1 dword padding eliminates 32-way LDS bank conflicts on RDNA3 Wave32 (gcd(33, 32) == 1)
+    __shared__ float g[MAX_T][HC][Q32_COLS + 1];
+#else
     __shared__ float g[MAX_T][HC][Q32_COLS];
+#endif
     __shared__ float mixed_s[MAX_T][Q32_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;

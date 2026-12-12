@@ -64,8 +64,13 @@ __device__ __forceinline__ void row_dotn(const uint8_t* const* r, const block_q8
 #pragma unroll
     for (int i = 0; i < NR; ++i) o[i] = warp_sum(acc[i]);
 }
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_AMD_EXP_BOUNDS __launch_bounds__(256, 2)
+#else
+#define STRATA_AMD_EXP_BOUNDS __launch_bounds__(256)
+#endif
 template<int TG, int MODE>
-__global__ void __launch_bounds__(256, 2) native_gu_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_AMD_EXP_BOUNDS native_gu_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
                                                             const int32_t* __restrict__ n_groups,
                                                             const int32_t* __restrict__ ent_tok,
@@ -124,7 +129,7 @@ __global__ void __launch_bounds__(256, 2) native_gu_amd_kernel(const unsigned lo
     }
 }
 template<int TD, int MODE>
-__global__ void __launch_bounds__(256, 2) native_down_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_AMD_EXP_BOUNDS native_down_amd_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
@@ -375,9 +380,15 @@ template<int SG> struct DotG<40, SG> { __device__ static __forceinline__ float f
 constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__))
 // RX 7800 XT (gfx1101): 2 blocks/CU (16 Wave32s/CU -> <= 96 VGPRs/thread) balances LDS occupancy and spill-free regs.
 #define STRATA_LDS_LAUNCH_BOUNDS __launch_bounds__(256, 2)
 #define STRATA_LDS_OCC_BARRIER 1
+#else
+#define STRATA_LDS_LAUNCH_BOUNDS __launch_bounds__(256)
+#define STRATA_LDS_OCC_BARRIER 0
+#endif
 
 template<int TG, int SG, bool TI = false>
 __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,

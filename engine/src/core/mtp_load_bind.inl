@@ -77,6 +77,15 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
+#if defined(STRATA_GPU_METAL)
+    (void) window; (void) shared;
+    g_ = &g;
+    ss_ = &ss;
+    max_t_ = max_t;
+    if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
+    strata::metal_engine::mtp_bind_state(st_);
+    return true;
+#endif
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
@@ -101,10 +110,18 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         owns_draft_head_ = false;
     }
 
-    // Create the drafter's non-blocking HIP stream up front so weight uploads, state zeroing,
+    // Create the drafter's non-blocking stream up front so weight uploads, state zeroing,
     // and arena initialization run asynchronously on cs_ without stalling unrelated streams.
-    // STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 opt-in on gfx1101, =0 off): draft stream at highest priority.
     bool prio = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
+    int prio_lo = 0, prio_hi = 0;
+    if (force_on_ && hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
+        prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+    (void) cudaGetLastError();
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    // STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 opt-in on gfx1101, =0 off): draft stream at highest priority.
     {
         static strata::core::PerDeviceFlag<> gfx12_dev;
         const char* prio_env = std::getenv("STRATA_MTP_HIP_PRIO");
@@ -120,16 +137,28 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
         (void) cudaGetLastError();
     }
+#endif
     if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
-    // HIP keeps the shared expert on cs_; STRATA_MTP_SIDE_STREAM=1 forces creating the auxiliary stream if requested.
+#if !defined(STRATA_USE_HIP)
+    if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&sh_join_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "mtp: streams";
+        return false;
+    }
+#else
+    // HIP keeps the shared expert on cs_; gfx103x creates side_ by default, STRATA_MTP_SIDE_STREAM=1 / =0 forces either.
     {
-        bool on = false;
+        cudaDeviceProp prop{};
+        bool on = cudaGetDeviceProperties(&prop, device_) == cudaSuccess &&
+                  std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
         if (const char* v = std::getenv("STRATA_MTP_SIDE_STREAM"); v != nullptr && *v != 0) on = std::atoi(v) != 0;
         if (on && cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) {
             err = "mtp: streams";
             return false;
         }
     }
+#endif
 
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole "drafter files" cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
@@ -703,6 +732,10 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
+#if defined(STRATA_GPU_METAL)
+    (void) wt; (void) head; (void) window_R; (void) err; (void) shared;
+    return true;
+#endif
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;

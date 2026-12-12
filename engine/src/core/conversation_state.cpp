@@ -150,6 +150,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     const auto key = geometry_key(g);
     for (size_t i = 0; i < key.size(); ++i)
         if (key[i] < 0 || (i != 1 && key[i] == 0)) return fail(error, "invalid model geometry");
+    if (g.n_gdn_layers() < 0 || g.n_qsa_layers() < 0) return fail(error, "invalid model geometry");
     const auto idx_block = strata::kernels::qsa_real_shapes().idx_block;
     if (idx_block < 1) return fail(error, "invalid indexer block size");
     size_t recurrence = 0, convolution = 0;
@@ -263,7 +264,7 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     CkptGather& a = ckpt_gather();
     std::lock_guard<std::mutex> lk(a.mu);
     int dev = 0;
-    (void) cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
     if (a.stage != nullptr && (a.cap < total || a.dev != dev)) {
         const int cur = dev;
         (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) cudaSetDevice(cur);
@@ -271,20 +272,36 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     }
     if (a.stage == nullptr) {
         if (cudaMalloc(&a.stage, total) == cudaSuccess && cudaMallocHost(&a.host, total) == cudaSuccess) { a.cap = total; a.dev = dev; }
-        else { if (a.stage) (void) cudaFree(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; }
+        else { if (a.stage) (void) cudaFree(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; a.cap = 0; }
         (void) cudaGetLastError();
         if (a.stage == nullptr) return 0;
     }
+    // Ensure any queued D2D copies into a.stage finish before releasing a.mu on an error path.
+    struct GatherStreamGuard {
+        bool armed = false;
+        ~GatherStreamGuard() {
+            if (!armed) return;
+            cudaStream_t s = nullptr;
+            if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);
+            (void) cudaGetLastError();
+        }
+    } gguard;
+    auto gcopy = [&](void* dst, const void* src, size_t bytes) {
+        if (!bytes) return true;
+        gguard.armed = true;
+        return copy(dst, src, bytes, error, true);
+    };
     // the pieces in the vectors' order, queued on the private stream (in order), then the one copy to the host
     uint8_t* s = (uint8_t*) a.stage;
-    if (!copy(s, ss.ple_hist, ple, error, true)) return -1;
+    if (!gcopy(s, ss.ple_hist, ple)) return -1;
     for (size_t j = 0; j < layers; ++j) {
         const auto& st = owned(ss, j);
-        if (!copy(s + ple + j * z.tail, st.idx_tail, z.tail, error, true) ||
-            !copy(s + ple + tails + j * z.dead, st.idx_dead, z.dead, error, true) ||
-            !copy(s + ple + tails + dead + j * z.block_pos, st.idx_block_pos, z.block_pos, error, true)) return -1;
+        if (!gcopy(s + ple + j * z.tail, st.idx_tail, z.tail) ||
+            !gcopy(s + ple + tails + j * z.dead, st.idx_dead, z.dead) ||
+            !gcopy(s + ple + tails + dead + j * z.block_pos, st.idx_block_pos, z.block_pos)) return -1;
     }
     if (!copy(a.host, a.stage, total, error)) return -1;
+    gguard.armed = false;
     const uint8_t* h = (const uint8_t*) a.host;
     if (ple) std::memcpy(c.ple.data(), h, ple);
     if (tails) std::memcpy(c.tails.data(), h + ple, tails);
@@ -341,26 +358,33 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         join_locked(a, nullptr);
         ckpt_test_point(1);
         int dev = 0;
-        (void) cudaGetDevice(&dev);
-        if (a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
+        const bool have_dev = cudaGetDevice(&dev) == cudaSuccess;
+        if (!have_dev) (void) cudaGetLastError();
+        if (have_dev && a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
             const int cur = dev;
             (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
-            (void) cudaStreamDestroy(a.stream); (void) cudaSetDevice(cur);
+            if (a.stream) (void) cudaStreamDestroy(a.stream);
+            (void) cudaSetDevice(cur);
             a.stage = a.host = nullptr; a.stream = nullptr; a.cap = 0;
         }
-        if (a.stage == nullptr) {
+        if (have_dev && a.stage == nullptr) {
             if (cudaMalloc(&a.stage, c.gdn.size()) == cudaSuccess && cudaMallocHost(&a.host, c.gdn.size()) == cudaSuccess &&
                 cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) == cudaSuccess) { a.cap = c.gdn.size(); a.dev = dev; }
-            else { if (a.stage) (void) cudaFree(a.stage); if (a.host) (void) cudaFreeHost(a.host); a.stage = a.host = nullptr; }
+            else {
+                if (a.stage) (void) cudaFree(a.stage);
+                if (a.host) (void) cudaFreeHost(a.host);
+                if (a.stream) (void) cudaStreamDestroy(a.stream);
+                a.stage = a.host = nullptr; a.stream = nullptr; a.cap = 0;
+            }
         }
         (void) cudaGetLastError();
         const auto q0 = std::chrono::steady_clock::now();
-        VramSlot* slot = vram_slots_n() > 0 ? vram_slot_for(c.gdn.size(), dev) : nullptr;
+        VramSlot* slot = (have_dev && vram_slots_n() > 0) ? vram_slot_for(c.gdn.size(), dev) : nullptr;
         if (slot != nullptr) slot->tag = 0;   // (being rewritten)
         void* dsrc = slot != nullptr ? slot->p : a.stage;
         c.dev_tag = 0;
         // (a VRAM slot without the pinned buffer and stream - their allocation failed - has nowhere to copy to: plain copy)
-        if (dsrc != nullptr && a.host != nullptr && a.stream != nullptr &&
+        if (have_dev && dsrc != nullptr && a.host != nullptr && a.stream != nullptr &&
             copy(dsrc, ss.gdn_state, c.gdn.size(), error)) {   // device to device: fast
             const auto q1 = std::chrono::steady_clock::now();
             if (slot != nullptr) {
@@ -413,7 +437,10 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
-    if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+    if (!staged) {
+        error.clear();
+        if (!copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+    }
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
@@ -449,6 +476,11 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     }();
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+    if (!ok && staged) {
+        // Ensure background GDN DMA completes before returning failure so caller never frees c.gdn while in flight.
+        conversation_checkpoint_join(c.gdn.data());
+        staged = false;
+    }
     return ok;
 }
 }  // namespace
@@ -471,8 +503,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         CkptAsync& a = ckpt_async();
         std::lock_guard<std::mutex> lk(a.mu);
         int dev = 0;
-        (void) cudaGetDevice(&dev);
-        for (VramSlot& x : vram_slots().s)
+        const bool have_dev = cudaGetDevice(&dev) == cudaSuccess;
+        if (!have_dev) (void) cudaGetLastError();
+        if (have_dev) for (VramSlot& x : vram_slots().s)
             if (x.tag == c.dev_tag && x.dev == dev && x.n == c.gdn.size()) {
                 x.used = ++vram_slots().clock;
                 if (!copy(ss.gdn_state, x.p, c.gdn.size(), error)) return false;

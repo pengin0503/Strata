@@ -42,7 +42,9 @@ inline bool is_aligned16(const void* p) {
 __device__ __forceinline__ void glue_lds_barrier() {
 #if defined(STRATA_HIP_LDS_BARRIER)
     STRATA_HIP_LDS_BARRIER();
-#elif defined(__HIP_DEVICE_COMPILE__)
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
     __builtin_amdgcn_s_barrier();
@@ -54,22 +56,26 @@ __device__ __forceinline__ void glue_lds_barrier() {
 
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
-    return v;
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
 }
 
 template <int M>
 __device__ __forceinline__ int w32_shfl_xor_i32(int v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_mov_dpp(v, 0x160 | M, 0xF, 0xF, false);
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
-    return v;
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
 }
 

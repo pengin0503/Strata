@@ -14,6 +14,12 @@
 #include <system_error>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace strata::core {
 
 namespace fs = std::filesystem;
@@ -77,16 +83,61 @@ ArenaCgroupRoom finalize_arena_room(uint64_t limit, uint64_t usage, uint64_t raw
 std::atomic<uint64_t> g_locked_own_file_bytes{0};
 std::atomic<uint64_t> g_memory_limit_bytes{0};
 
+#if !defined(_WIN32)
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+int open_readonly_eintr(const char* path) {
+    for (;;) {
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0 || errno != EINTR) return fd;
+    }
+}
+#endif
+
 bool read_proc_file(const fs::path& path, std::string& out) {
+    constexpr size_t kMaxProcBytes = 16u << 20;
+#if !defined(_WIN32)
+    FdGuard fg{open_readonly_eintr(path.c_str())};
+    if (fg.fd < 0) return false;
+    out.clear();
+    out.reserve(4096);
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(fg.fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            out.clear();
+            return false;
+        }
+        if (n == 0) break;
+        if (static_cast<size_t>(n) > kMaxProcBytes - out.size()) {
+            out.clear();
+            return false;
+        }
+        out.append(buf, static_cast<size_t>(n));
+    }
+    return true;
+#else
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
     out.clear();
     out.reserve(4096);
     char buf[4096];
     while (in.read(buf, sizeof buf) || in.gcount() > 0) {
-        out.append(buf, static_cast<size_t>(in.gcount()));
+        const size_t n = static_cast<size_t>(in.gcount());
+        if (n > kMaxProcBytes - out.size()) {
+            out.clear();
+            return false;
+        }
+        out.append(buf, n);
     }
     return !in.bad();
+#endif
 }
 
 // "<key> <n> kB", exactly once, nothing else on the line; the value in bytes.  Anything else is unknown.
@@ -100,15 +151,23 @@ std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, std::string_view
     return result;
 }
 
-// Single-pass extraction of MemAvailable and MemTotal from /proc/meminfo.
+// Single-pass extraction of MemAvailable and MemTotal from /proc/meminfo (zero per-line heap allocs).
 bool read_meminfo_avail_total(const std::string& path, std::optional<uint64_t>& available,
                               std::optional<uint64_t>& total) {
-    std::ifstream in(path);
-    if (!in) return false;
+    std::string text;
+    if (!read_proc_file(path, text)) {
+        available.reset();
+        total.reset();
+        return false;
+    }
     bool avail_bad = false;
     bool total_bad = false;
-    std::string line;
-    while (std::getline(in, line)) {
+    std::string_view rem(text);
+    while (!rem.empty()) {
+        const size_t nl = rem.find('\n');
+        const std::string_view line = nl == std::string_view::npos ? rem : rem.substr(0, nl);
+        if (nl == std::string_view::npos) rem = {};
+        else rem.remove_prefix(nl + 1);
         if (!avail_bad && !parse_kb_line(line, "MemAvailable:", available)) {
             avail_bad = true;
             available.reset();
@@ -117,11 +176,6 @@ bool read_meminfo_avail_total(const std::string& path, std::optional<uint64_t>& 
             total_bad = true;
             total.reset();
         }
-    }
-    if (in.bad() || (in.fail() && !in.eof())) {
-        available.reset();
-        total.reset();
-        return false;
     }
     return available.has_value();
 }
@@ -133,17 +187,36 @@ struct Value {
 };
 
 Value read_value(const fs::path& path) {
+    char buf[64];
+    size_t len = 0;
+#if !defined(_WIN32)
+    FdGuard fg{open_readonly_eintr(path.c_str())};
+    if (fg.fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return {};
+        return {Value::bad, 0};
+    }
+    while (len < sizeof buf) {
+        const ssize_t n = ::read(fg.fd, buf + len, sizeof buf - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return {Value::bad, 0};
+        }
+        if (n == 0) break;
+        len += static_cast<size_t>(n);
+    }
+    if (len == sizeof buf) return {Value::bad, 0};
+#else
     std::error_code ec;
     const bool there = fs::exists(path, ec);
     if (ec) return {Value::bad, 0};
     if (!there) return {};
     std::ifstream file(path);
     if (!file) return {Value::bad, 0};
-    char buf[64];
     file.read(buf, sizeof buf);
     if (file.bad()) return {Value::bad, 0};
-    size_t len = static_cast<size_t>(file.gcount());
+    len = static_cast<size_t>(file.gcount());
     if (len == sizeof buf) return {Value::bad, 0};
+#endif
     while (len > 0 && is_ws(buf[len - 1])) --len;
     if (len == 0) return {Value::bad, 0};
     const std::string_view sv(buf, len);
@@ -236,16 +309,20 @@ bool group_dirs(const fs::path& root, std::string_view group, std::vector<fs::pa
 
 bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     std::optional<std::string> v2_group, v1_group;
-    std::ifstream groups(paths.self_cgroup);
-    if (!groups) {
+    std::string groups_text;
+    if (!read_proc_file(paths.self_cgroup, groups_text)) {
         v2_group = "/";   // no /proc/self/cgroup: the mount's own top group is still readable
     } else {
-        std::string line;
-        while (std::getline(groups, line)) {
-            const size_t c1 = line.find(':');
-            const size_t c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
-            if (c2 == std::string::npos) continue;
-            const std::string_view sv(line);
+        std::string_view rem_lines(groups_text);
+        while (!rem_lines.empty()) {
+            const size_t nl = rem_lines.find('\n');
+            std::string_view sv = nl == std::string_view::npos ? rem_lines : rem_lines.substr(0, nl);
+            if (nl == std::string_view::npos) rem_lines = {};
+            else rem_lines.remove_prefix(nl + 1);
+            if (!sv.empty() && sv.back() == '\r') sv.remove_suffix(1);
+            const size_t c1 = sv.find(':');
+            const size_t c2 = c1 == std::string_view::npos ? c1 : sv.find(':', c1 + 1);
+            if (c2 == std::string_view::npos) continue;
             const std::string_view controllers = sv.substr(c1 + 1, c2 - c1 - 1);
             const std::string_view group = sv.substr(c2 + 1);
             if (sv.substr(0, c1) == "0" && controllers.empty()) {

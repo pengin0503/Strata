@@ -14,36 +14,67 @@ __device__ __forceinline__ float f16_ld(const uint8_t* p) {
     return __half2float(__ushort_as_half(*(const unsigned short*) p));
 }
 
-// RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_S2_GRP_DPP_W32 1
+#else
+#define STRATA_S2_GRP_DPP_W32 0
+#endif
+
+// RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads;
+// falls back to __syncthreads() on CUDA.
 __device__ __forceinline__ void s2_sync_lds() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
-// RDNA3 (gfx1101) signed 4xINT8 dot product via sudot4 -> v_dot4_i32_iu8 ... neg_lo:[1,1,0].
+// RDNA3 (gfx1101) signed 4xINT8 dot product via sudot4 -> v_dot4_i32_iu8; STRATA_DP4A on CUDA.
 __device__ __forceinline__ int s2_dp4a(int a, int b, int c) {
+#if defined(__HIP_PLATFORM_AMD__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+    return STRATA_DP4A(a, b, c);
+#endif
 }
 
-// Pure Wave32 DPP reduction (permlanex16 + mov_dpp row_xmask): zero LDS/ds_bpermute traffic.
+// Pure Wave32 DPP reduction (permlanex16 + mov_dpp row_xmask) on gfx1101; __shfl_down_sync on CUDA.
 __device__ __forceinline__ float warp_sum(float v) {
+#if STRATA_S2_GRP_DPP_W32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
     return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
+    return v;
+#endif
 }
 
 __device__ __forceinline__ float warp_max_xor(float v) {
+#if STRATA_S2_GRP_DPP_W32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false)));
     return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, off));
+    return v;
+#endif
 }
 
 // Expand 4 packed 2-bit codes in one byte into 4 byte lanes for `s2_dp4a`.
@@ -385,9 +416,15 @@ __device__ __forceinline__ float row_dot_cpu_order(const uint8_t* codes, const u
             corr = __fadd_rn(corr, __fmul_rn(d, __fadd_rn(hx[2 * b], hx[2 * b + 1])));
     }
     // _mm_add_ps(low128, high128), then two _mm_hadd_ps. The pair order is 4, 1, 2.
+#if STRATA_S2_GRP_DPP_W32
     acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x164, 0xf, 0xf, false)));
     acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x161, 0xf, 0xf, false)));
     acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x162, 0xf, 0xf, false)));
+#else
+    acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 4, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 1, 8));
+    acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 2, 8));
+#endif
     return __fsub_rn(acc, corr);  // Only lane zero is consumed.
 }
 
@@ -460,7 +497,11 @@ hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ r
         const int e = ids[lane];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
+#if defined(__HIP_PLATFORM_AMD__)
     const unsigned hit = (unsigned) __ballot(s >= 0);
+#else
+    const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
+#endif
     if (s >= 0) {
         const int at = __popc(hit & ((1u << lane) - 1u));
         slot[at] = s;
@@ -483,7 +524,11 @@ hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restri
         const int e = ids[i];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
+#if defined(__HIP_PLATFORM_AMD__)
     const unsigned hit = (unsigned) __ballot(s >= 0);
+#else
+    const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
+#endif
     if (lane == 0) warp_count[warp] = __popc(hit);
     s2_sync_lds();
     int before = 0;

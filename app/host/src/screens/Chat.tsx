@@ -426,7 +426,7 @@ export function ChatScreen() {
   }
 
   return (<>
-    <QuoteSelectionButton selection={selection} sessionId={session.id} onQuote={(sid, sel) => { addQuote(sid, sel.text, sel.messageId, sel.role); window.getSelection()?.removeAllRanges(); setSelection(null); }} />
+    <QuoteSelectionButton selection={selection} sessionId={session.id} onQuote={(sid, sel) => { addQuote(sid, sel.text, sel.messageId, sel.role); try { window.getSelection()?.removeAllRanges(); } catch { } setSelection(null); }} />
     <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)} />
     <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!resolvedPreview && inlinePreview || undefined} data-expanded={expanded && !!resolvedPreview && inlinePreview || undefined}>
       <DropZone className="chatcol">
@@ -577,7 +577,8 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
               onCompositionStart={() => ime.current.compositionStart()}
               onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)}
               onPaste={e => {
-                const files = pastedFiles(e.clipboardData);
+                let files: File[] = [];
+                try { files = pastedFiles(e.clipboardData); } catch { return; }
                 if (!files.length) return;
                 e.preventDefault();
                 window.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: files }));
@@ -592,8 +593,11 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
                 scheduleResize();
               }}
               onKeyDown={e => {
-                if (ime.current.keyDown({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.nativeEvent.keyCode }, e.timeStamp))
+                const composing = e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process';
+                if (ime.current.keyDown({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.nativeEvent.keyCode || e.keyCode }, e.timeStamp) || composing) {
+                  if (e.key === 'Escape') e.stopPropagation();
                   return;
+                }
                 // The command menu owns the keyboard while it is open.
                 if (slashQuery !== null && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setSlashOpen(false); setSlashDismissed(true); return; }
                 if (slashQuery !== null && matches.length) {
@@ -716,7 +720,7 @@ function SentQuotes({ quotes, numbered, sources, exists }: SentQuotesProps) {
     const n = numbered[i]?.n ?? i + 1, role = numbered[i]?.role ?? 'user', source = sources?.find(s => s.n === n);
     const label = tr(role === 'user' ? "Quote {0} · you" : "Quote {0} · the assistant", [n]);
     const canJump = !!source && !!exists?.(source.messageId);
-    return <div key={i} className="sent-quote sent-quote--numbered">{canJump ? <button type="button" className="sent-quote__label" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(source!.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}>{label}</button> : <span className="sent-quote__label xs muted">{label}</span>}<button type="button" className="sent-quote__text" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}>{q}</button></div>;
+    return <div key={i} className="sent-quote sent-quote--numbered">{canJump ? <button type="button" className="sent-quote__label" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(source!.messageId) : source!.messageId.replace(/"/g, '\\"')}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}>{label}</button> : <span className="sent-quote__label xs muted">{label}</span>}<button type="button" className="sent-quote__text" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}>{q}</button></div>;
   })}</div>;
   return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text">{q}</span></button>)}</div>;
 }

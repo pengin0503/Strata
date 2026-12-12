@@ -163,7 +163,14 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
         if (ok) ok = cudaMemset(E.peer.tab, 0, E.peer.tab_bytes) == cudaSuccess;
         if (!ok) {
             (void) cudaGetLastError();
-            E.peer.comp = nullptr;
+            if (E.peer.ev_done) { (void) cudaEventDestroy(E.peer.ev_done); E.peer.ev_done = nullptr; }
+            if (E.peer.comp) { (void) cudaStreamDestroy(E.peer.comp); E.peer.comp = nullptr; }
+            if (E.peer.xq_stage) { (void) cudaFreeHost(E.peer.xq_stage); E.peer.xq_stage = nullptr; }
+            if (E.peer.tab_h) { (void) cudaFreeHost(E.peer.tab_h); E.peer.tab_h = nullptr; }
+            if (E.peer.tab) { (void) cudaFree(E.peer.tab); E.peer.tab = nullptr; }
+            if (E.peer.escr) { (void) cudaFree(E.peer.escr); E.peer.escr = nullptr; }
+            if (E.peer.xq) { (void) cudaFree(E.peer.xq); E.peer.xq = nullptr; }
+            (void) cudaGetLastError();
             std::fprintf(stderr, "strata-q36: CUDA%d: no room for the peer's expert buffers (%.2f MiB): the CPU pool "
                          "keeps every entry of a batch\n", E.peer_device,
                          (double) (E.peer.tab_bytes + E.peer.escr_bytes) / (1 << 20));
@@ -207,7 +214,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (const auto& pk : m.packed) packed_bytes += std::get<2>(pk);
     size_t main_need = 0;   // the main layers' experts (the MTP block's can go to the CPU, see below)
     for (Layer& L : m.layers) main_need += L.stride * (size_t) ne + kMmqTail;
-    const size_t slack = ((size_t) 512 << 20) + (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6;   // reserve + scores
+    const size_t att_extra = E.kAttScoreFloats > ((size_t) 16 << 20) ? (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0;
+    const size_t slack = ((size_t) 512 << 20) + att_extra;   // reserve + scores
     static const bool no_mtp_cpu = std::getenv("STRATA_Q36_NO_MTP_CPU") != nullptr;
     const bool mtp_cpu_ok = m.has_mtp && !no_mtp_cpu;
     if (slots <= 0 && vram_gib < 0 && total > budget && packed_bytes > 0 &&
@@ -231,11 +239,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // drafts only).  When that needs it: the attention scores buffer at 64 MB instead of 256 MB (more, smaller
     // slices in a long prompt) and the reserve at 256 MiB instead of 768 (said in the log; --expert-vram sets the
     // budget instead).  STRATA_Q36_NO_MTP_CPU=1: the plain hybrid mode for every layer.
-    size_t total_main = 0;
-    for (Layer& L : m.layers) total_main += L.stride * (size_t) ne + kMmqTail;
+    const size_t total_main = main_need;
     bool mtp_only = false;
     if (slots <= 0 && vram_gib < 0 && mtp_cpu_ok && total > budget2) {
-        const size_t att_save = (E.kAttScoreFloats - ((size_t) 16 << 20)) * 6;   // att_s (4 B) + att_p16 (2 B)
+        const size_t att_save = att_extra;   // att_s (4 B) + att_p16 (2 B)
         const size_t small_reserve = (size_t) 256 << 20;
         const size_t room = fr + att_save > small_reserve ? fr + att_save - small_reserve : 0;
         if (total_main + ((size_t) 64 << 20) <= budget2) {
@@ -282,7 +289,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     E.main_hybrid = !mtp_only;
     if (E.main_hybrid) E.use_graph = false;   // the host takes part in every layer
     E.mtp_graph = false;                      // the MTP block's layer is hybrid either way
-    E.hybrid_t = std::max(1, std::min(hybrid_t, E.use_mmq ? E.tmax : E.tmax));
+    E.hybrid_t = std::max(1, std::min(hybrid_t, E.tmax));
     if (!E.use_pf) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
     // the slot count and the VRAM need (hybrid_fit.hpp); when the staging pair of the streamed prompt path does not fit the card, the plan without it (#5533)
     strata::qwen35::HybridIn hin;
@@ -417,6 +424,10 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
     if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
+    if (!E.acts) {
+        err = "no host memory for native expert activations";
+        return false;
+    }
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
     if (staging) {
         bool stage_ok = true;
@@ -595,6 +606,7 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
 
 std::vector<int32_t> parse_ids(const char* s) {
     std::vector<int32_t> v;
+    if (!s) return v;
     while (*s) {
         while (*s == ',' || *s == ' ') ++s;
         if (!*s) break;
@@ -633,6 +645,7 @@ struct ImgReq {
 /// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
 std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
                          const std::vector<uint64_t>& keys, ImgReq& r) {
+    if (n_embd <= 0) return "invalid n_embd";
     struct Img { int64_t n, nx, ny; size_t off; };
     std::vector<Img> imgs;
     std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -647,7 +660,9 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
             ve = "bad embeddings file (expected strata-vision records of width " + std::to_string((long long) n_embd) + ")";
             break;
         }
-        const size_t off = r.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+        const size_t off = r.rows.size();
+        if ((size_t) hdr[1] > (SIZE_MAX - off) / (size_t) hdr[4]) { ve = "embeddings file size overflow"; break; }
+        const size_t cnt = (size_t) hdr[1] * (size_t) hdr[4];
         r.rows.resize(off + cnt);
         if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
         imgs.push_back({hdr[1], hdr[2], hdr[3], off});

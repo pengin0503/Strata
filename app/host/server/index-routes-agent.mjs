@@ -10,7 +10,10 @@ import { keepStreamAlive } from './stream-beat.mjs';
 import { nativeGateway } from './native-gateway.mjs';
 import { nativeModelEntries } from './native-models.mjs';
 import { validChatId } from './chat-store.mjs';
-import { recordFor, validHelperId } from './chat-helper-records.mjs';
+import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
+import { busyHelper, recordFor, validHelperId } from './chat-helper-records.mjs';
+import { systemLocale as defaultSystemLocale } from './region.mjs';
+import { createShellNotifier, DEFAULT_PORT, parsePortNotice, readShellPrefs, writeShellPrefs as defaultWriteShellPrefs } from './shell-prefs.mjs';
 import { InvalidJsonError, error, json, uid } from './util.mjs';
 import { readJsonObject, safeResEnd, safeSseWrite } from './index-static.mjs';
 
@@ -37,7 +40,33 @@ export function createAgentAndOpenAiRoutes(ctx) {
     trialByChat,
     stopTrial,
     state,
+    appUi = null,
+    runtimeModels = null,
   } = ctx;
+
+  const llmProxy = ctx.llmProxy ?? createLlmProxy({
+    targetOf: key => agent.llmTarget(key),
+    samplingNow: () => samplingFromExpert(store.get().expert),
+    onMarker: marker => agent.noteToolMarker(marker),
+  });
+  const shellNotifier = ctx.shellNotifier !== undefined ? ctx.shellNotifier : createShellNotifier();
+  const systemLocale = ctx.systemLocale ?? defaultSystemLocale;
+  const writeShellPrefs = ctx.writeShellPrefs ?? defaultWriteShellPrefs;
+  const shellState = ctx.shellState ?? (() => {
+    const saved = readShellPrefs();
+    const desktop = !!shellNotifier;
+    const rawPort = Number(process.env.STRATA_PORT);
+    return {
+      desktop,
+      tray: desktop && process.platform !== 'linux',
+      port: Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : DEFAULT_PORT,
+      defaultPort: DEFAULT_PORT,
+      pinnedPort: saved.port || null,
+      minimizeToTray: saved.tray,
+      autoStart: saved.autoStart === true,
+      portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
+    };
+  });
 
   async function handleAgentApi(req, res, path, method, url) {
   // --- agent --------------------------------------------------------------
@@ -53,7 +82,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
   // When the assistant summarises an old part of a chat (Settings -> Chat). null puts a name back to automatic;
   // the running assistant picks the new number up on its next message (it is part of the profile's signature).
   if (path === '/api/agent/context-optimizer' || path === '/api/agent/context-optimizer/test') {
-    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress)) {
       return error(res, 403, 'Open the local Strata app to manage Context Optimizer.');
     }
     if (path === '/api/agent/context-optimizer' && method === 'GET') return json(res, 200, optimizerSettings());
@@ -66,8 +95,11 @@ export function createAgentAndOpenAiRoutes(ctx) {
       if (!config.baseUrl || !config.model) return error(res, 400, 'Enter a local server address and model ID to test.');
       const start = performance.now();
       const signal = new AbortController();
-      res.once('close', () => signal.abort());
-      const ok = await probeContextOptimizer(config, signal.signal);
+      const onClose = () => signal.abort();
+      res.once('close', onClose);
+      let ok;
+      try { ok = await probeContextOptimizer(config, signal.signal); }
+      finally { res.off('close', onClose); }
       if (res.destroyed) return;
       return json(res, 200, { ok, durationMs: Math.round(performance.now() - start) });
     }
@@ -124,7 +156,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
   }
   // Lift a pause nobody followed with an update (#7099). While "Update Strata" runs, the job itself resumes or keeps the pause when it ends.
   if (path === '/api/chat/resume-after-update' && method === 'POST') {
-    if (native.state().jobs.some(j => j.kind === 'update-strata' && j.state === 'running')) return error(res, 409, 'A Strata update is running. Agent work resumes when it ends, unless the app restarts.');
+    if (native.state()?.jobs?.some?.(j => j.kind === 'update-strata' && j.state === 'running')) return error(res, 409, 'A Strata update is running. Agent work resumes when it ends, unless the app restarts.');
     try { return json(res, 200, await agent.resumeAfterUpdate()); }
     catch (e) { return error(res, 500, e.message); }
   }
@@ -198,6 +230,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
   if (path === '/api/chat/helper/window' && method === 'POST') {
     const { sessionId, helperId, name } = await readJsonObject(req);
     if (!validChatId(sessionId) || !validHelperId(helperId)) return error(res, 400, 'That helper is not known.');
+    if (!appUi?.openHelper) return error(res, 502, 'Desktop helper window is unavailable.');
     try { return json(res, 200, await appUi.openHelper(sessionId, helperId, String(name ?? '').slice(0, 80))); }
     catch (e) { return error(res, 502, e.message); }
   }
@@ -230,7 +263,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
     try { return json(res, 200, agentTools.removeCustom(customToolRoute[1])); } catch (e) { return error(res, 400, e.message); }
   }
   if (path === '/api/agent/pending' && method === 'GET') {
-    const params = new URL(req.url, 'http://x').searchParams;
+    const params = url?.searchParams ?? new URL(req.url || '/', 'http://x').searchParams;
     // No chat named: every chat with an approval waiting (the task board lists them without opening each chat).
     if (!params.has('chatId')) return json(res, 200, { chats: agent.pendingAll() });
     return json(res, 200, { pending: agent.pendingFor(params.get('chatId') ?? '') });
@@ -321,7 +354,8 @@ export function createAgentAndOpenAiRoutes(ctx) {
     const b = await readJsonObject(req);
     if (typeof b.sessionId !== 'string' || !b.sessionId) return error(res, 400, 'sessionId is required');
     const controller = new AbortController();
-    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    const onClose = () => { if (!res.writableEnded) controller.abort(); };
+    res.on('close', onClose);
     let started = false;
     const write = frame => {
       if (res.writableEnded || res.destroyed) return;
@@ -329,7 +363,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
       safeSseWrite(res, `${JSON.stringify(frame)}\n`);
     };
     const attached = agent.attach({ chatId: b.sessionId, requestId: typeof b.requestId === 'string' ? b.requestId : null, onFrame: write, signal: controller.signal });
-    if (!attached) return error(res, 404, 'There is no turn to take over.', { code: 'no-turn' });
+    if (!attached) { res.off('close', onClose); return error(res, 404, 'There is no turn to take over.', { code: 'no-turn' }); }
     let onAbort = null;
     try {
       await Promise.race([
@@ -340,6 +374,7 @@ export function createAgentAndOpenAiRoutes(ctx) {
       ]);
     } finally {
       if (onAbort) controller.signal.removeEventListener('abort', onAbort);
+      res.off('close', onClose);
     }
     safeResEnd(res);
     return undefined;
@@ -388,7 +423,7 @@ async function routeInference(req, res, path, method, via) {
 
   if (path === '/v1/models' && method === 'GET') {
     const runtime=runtimeState();
-    return json(res,200,{object:'list',data:runtime.instances.map(i=>({id:i.apiModelId,object:'model',created:Math.floor(new Date(i.loadedAt).getTime()/1000),owned_by:'strata',meta:{label:i.family,context:i.memory.context,instanceId:i.id,gpuIds:i.gpuIds,mode:runtime.mode}}))});
+    return json(res,200,{object:'list',data:(Array.isArray(runtime?.instances)?runtime.instances:[]).map(i=>{const ms=Date.parse(i.loadedAt);return {id:i.apiModelId,object:'model',created:Number.isFinite(ms)?Math.floor(ms/1000):Math.floor(Date.now()/1000),owned_by:'strata',meta:{label:i.family,context:i.memory?.context,instanceId:i.id,gpuIds:i.gpuIds,mode:runtime.mode}};})});
   }
 
   if ((path === '/v1/chat/completions' || path === '/v1/messages') && method === 'POST') {
@@ -400,51 +435,69 @@ async function routeInference(req, res, path, method, via) {
     // skill narrowed to one project does not fire.
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : null;
 
+    const rawMessages = Array.isArray(body.messages) ? body.messages.filter(m => m && typeof m === 'object') : [];
     const messages = anthropic
       ? [
           ...(body.system ? [{ role: 'system', content: body.system }] : []),
-          ...(body.messages ?? []),
+          ...rawMessages,
         ]
-      : (body.messages ?? []);
+      : rawMessages;
     const last = [...messages].reverse().find((m) => m.role === 'user');
     const text =
       typeof last?.content === 'string'
         ? last.content
         : Array.isArray(last?.content)
-          ? last.content.map((c) => c.text ?? '').join(' ')
+          ? last.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join(' ')
           : '';
 
     if (!text) return error(res, 400, 'No user message found');
 
-    runtimeState();
+    const rt = runtimeState();
     let loaded;
-    try{loaded=runtimeModels.resolve(body.model);}
-    catch(err){return error(res,409,err.message);}
-    loaded={...loaded,id:loaded.apiModelId};
+    try {
+      if (runtimeModels?.resolve) {
+        loaded = runtimeModels.resolve(body.model);
+      } else {
+        const list = Array.isArray(rt?.instances) ? rt.instances : [];
+        if (!list.length) throw new Error('No model is loaded.');
+        loaded = !body.model ? list[0] : list.find(i => i.apiModelId === body.model || i.id === body.model || i.family === body.model);
+        if (!loaded) throw new Error(`Model "${body.model}" is not loaded.`);
+      }
+    } catch (err) {
+      return error(res, 409, err.message);
+    }
+    loaded = { ...loaded, id: loaded.apiModelId };
 
     const id = uid('chatcmpl');
     const created = Math.floor(Date.now() / 1000);
     const wantsStream = body.stream === true;
     const started = Date.now();
     const controller = new AbortController();
-    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    const onClose = () => { if (!res.writableEnded) controller.abort(); };
+    res.on('close', onClose);
 
     if (!wantsStream) {
       let out = '';
       let usage = { tokensIn: null, tokensOut: null };
-      const result = await runTurn({
-        message: text,
-        runtimeModelId:loaded.apiModelId,
-        history: messages.slice(0, -1),
-        onFrame: (frame) => {
-          if (frame.type === 'delta') out += frame.text;
-          if (frame.type === 'done') usage = { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut };
-        },
-        client,
-        req,
-        workspaceId,
-        signal: controller.signal,
-      });
+      let result;
+      try {
+        result = await runTurn({
+          message: text,
+          runtimeModelId: loaded.apiModelId,
+          history: messages.slice(0, -1),
+          onFrame: (frame) => {
+            if (frame?.type === 'delta' && typeof frame.text === 'string') out += frame.text;
+            if (frame?.type === 'done') usage = { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut };
+          },
+          client,
+          req,
+          workspaceId,
+          signal: controller.signal,
+        });
+      } finally {
+        res.off('close', onClose);
+      }
+      if (res.destroyed || res.writableEnded) return undefined;
       if (result?.error) return error(res, 500, result.error);
       return anthropic
         ? json(res, 200, {
@@ -472,45 +525,51 @@ async function routeInference(req, res, path, method, via) {
     });
     const write = (payload) => safeSseWrite(res, `data: ${JSON.stringify(payload)}\n\n`);
 
-    if (!anthropic) {
-      write({ id, object: 'chat.completion.chunk', created, model: loaded.id, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] });
-    } else {
-      safeSseWrite(res, `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id, role: 'assistant', model: loaded.id } })}\n\n`);
-    }
+    try {
+      if (!anthropic) {
+        write({ id, object: 'chat.completion.chunk', created, model: loaded.id, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] });
+      } else {
+        safeSseWrite(res, `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id, role: 'assistant', model: loaded.id } })}\n\n`);
+      }
 
-    await runTurn({
-      message: text,
-      runtimeModelId:loaded.apiModelId,
-      history: messages.slice(0, -1),
-      workspaceId,
-      onFrame: (frame) => {
-        if (res.writableEnded || res.destroyed) return;
-        if (frame.type === 'delta') {
-          if (anthropic) {
-            safeSseWrite(res, `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: frame.text } })}\n\n`);
-          } else {
-            write({ id, object: 'chat.completion.chunk', created, model: loaded.id, choices: [{ index: 0, delta: { content: frame.text }, finish_reason: null }] });
+      await runTurn({
+        message: text,
+        runtimeModelId: loaded.apiModelId,
+        history: messages.slice(0, -1),
+        workspaceId,
+        onFrame: (frame) => {
+          if (res.writableEnded || res.destroyed || !frame) return;
+          if (frame.type === 'delta') {
+            if (anthropic) {
+              safeSseWrite(res, `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: frame.text } })}\n\n`);
+            } else {
+              write({ id, object: 'chat.completion.chunk', created, model: loaded.id, choices: [{ index: 0, delta: { content: frame.text }, finish_reason: null }] });
+            }
           }
-        }
-        if (frame.type === 'done' && !anthropic) {
-          write({ id, object: 'chat.completion.chunk', created, model: loaded.id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: frame.tokensIn, completion_tokens: frame.tokensOut } });
-        }
-        if (frame.type === 'error') {
-          if (anthropic) safeSseWrite(res, `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: frame.message } })}\n\n`);
-          else write({ error: { message: frame.message, type: 'server_error' } });
-        }
-      },
-      signal: controller.signal,
-      client,
-      req,
-    });
+          if (frame.type === 'done' && !anthropic) {
+            write({ id, object: 'chat.completion.chunk', created, model: loaded.id, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: frame.tokensIn, completion_tokens: frame.tokensOut } });
+          }
+          if (frame.type === 'error') {
+            if (anthropic) safeSseWrite(res, `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: frame.message } })}\n\n`);
+            else write({ error: { message: frame.message, type: 'server_error' } });
+          }
+        },
+        signal: controller.signal,
+        client,
+        req,
+      });
 
-    if (anthropic) {
-      safeSseWrite(res, `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
-    } else {
-      safeSseWrite(res, 'data: [DONE]\n\n');
+      if (!res.writableEnded && !res.destroyed) {
+        if (anthropic) {
+          safeSseWrite(res, `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+        } else {
+          safeSseWrite(res, 'data: [DONE]\n\n');
+        }
+      }
+    } finally {
+      res.off('close', onClose);
+      safeResEnd(res);
     }
-    safeResEnd(res);
     void started;
     return undefined;
   }

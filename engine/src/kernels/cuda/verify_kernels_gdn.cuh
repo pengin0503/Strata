@@ -25,6 +25,31 @@ constexpr int RG = 4;
 constexpr int RPG = S / RG;
 constexpr int kGdnLdsStride = S + 1;  // +1 float padding (129 dwords, gcd(129, 32) == 1) for bank-conflict-free LDS
 
+// WGP-safe LDS-only barrier for RDNA3 (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+// Preserves __syncthreads() identically on CUDA (sm_86 / NVIDIA) and non-RDNA3 targets.
+__device__ __forceinline__ void gdn_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_GDN_COMMIT_LB __launch_bounds__(256, 4)
+#define STRATA_GDN_STEP_LB __launch_bounds__(S * RG, 1)
+#define STRATA_GDN_OUT_LB __launch_bounds__(S * RG, 2)
+#else
+#define STRATA_GDN_COMMIT_LB __launch_bounds__(256)
+#define STRATA_GDN_STEP_LB __launch_bounds__(S * RG)
+#define STRATA_GDN_OUT_LB __launch_bounds__(S * RG)
+#endif
+
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
@@ -51,7 +76,7 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
         float sq = y * y;
         sq = vk_warp_sum_f32(sq);
         if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
-        __syncthreads();
+        gdn_lds_barrier();
         const float ss = part[0] + part[1] + part[2] + part[3];
         y *= rsqrtf(ss + eps);
     }
@@ -64,7 +89,7 @@ __global__ void __launch_bounds__(S, 4) gdn_conv_l2_multi_kernel(float* hist, co
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
-__global__ void __launch_bounds__(256) gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
+__global__ void STRATA_GDN_COMMIT_LB gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -287,15 +312,15 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
+        gdn_lds_barrier();
         sk[tid] = ht[qk + qh * S + tid];
-        __syncthreads();
+        gdn_lds_barrier();
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
         red[rg][col_local] = kv;
-        __syncthreads();
+        gdn_lds_barrier();
         const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
 #pragma unroll
@@ -332,7 +357,7 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 }
 
 template <bool ALL_OUT, bool Q>
-__global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
+__global__ void STRATA_GDN_STEP_LB gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
                                                                      const float* __restrict__ beta,
@@ -379,7 +404,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
         const bool need_out = ALL_OUT || (t >= t_out_begin);
-        __syncthreads();
+        gdn_lds_barrier();
         if (t + 1 < n) {
             const float* ht_next = ht + C;
             const bool need_next = ALL_OUT || (t + 1 >= t_out_begin);
@@ -391,7 +416,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
         red_kv[rg][col] = kv;
-        __syncthreads();
+        gdn_lds_barrier();
         const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         if (!need_out) {
@@ -406,7 +431,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             o = fmaf(s[r], sq[cur][rg * RPG + r], o);
         }
         red_o[rg][col] = o;
-        __syncthreads();
+        gdn_lds_barrier();
         float oc = 0.0f, sq_part = 0.0f;
         if (rg == 0) {
             oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
@@ -416,7 +441,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
         sq_part = vk_warp_sum_f32(sq_part);
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
-        __syncthreads();
+        gdn_lds_barrier();
         if (rg == 0) {
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
@@ -469,15 +494,15 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
-        __syncthreads();
+        gdn_lds_barrier();
         if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
-        __syncthreads();
+        gdn_lds_barrier();
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
         red[rg][lc] = kv;
-        __syncthreads();
+        gdn_lds_barrier();
         const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         float o = 0.0f;
@@ -487,9 +512,9 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_step_split_kernel(float* 
             o = fmaf(s[r], sq[rg * RPG + r], o);
         }
         if (!OUT) continue;
-        __syncthreads();
+        gdn_lds_barrier();
         red[rg][lc] = o;
-        __syncthreads();
+        gdn_lds_barrier();
         if (rg == 0 && t >= t_out_begin)
             y[(size_t) t * value_dim + head * S + col] =
                 (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
@@ -541,9 +566,9 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= n) break;
-        __syncthreads();
+        gdn_lds_barrier();
         sk[tid] = kn; sq[tid] = qn;
-        __syncthreads();
+        gdn_lds_barrier();
         if (t + 1 < n) {
             const float* hn = hbuf + (size_t) (t + 1) * C;
             kn = hn[qk + qh * S + tid]; qn = hn[qh * S + tid];
@@ -553,7 +578,7 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float
 #pragma unroll
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
         red[rg][lc] = kv;
-        __syncthreads();
+        gdn_lds_barrier();
         const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
         const float delta = (vv[t] - g * kv_col) * bv[t];
         float o = 0.0f;   // unused: kept because the measured code had it (without it: 51 us instead of 39 at 1 row)
@@ -572,7 +597,7 @@ __global__ void __launch_bounds__(GS_COLS * RG, 2) gdn_state_replay_kernel(float
 // y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: gdn_step_norm_multi_kernel's tail with its
 // code shape (S x RG threads; rg 0 holds oc, the other row groups contribute 0 to wsum), reading oc from y
 template<bool Q>
-__global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+__global__ void STRATA_GDN_OUT_LB gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                              float eps, float* __restrict__ y, int h_v, int T,
                                                              const int32_t* __restrict__ n_keep, int t_out_begin,
                                                              GdnQ81* __restrict__ xq) {
@@ -589,7 +614,7 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
     }
     sq_part = vk_warp_sum_f32(sq_part);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
-    __syncthreads();
+    gdn_lds_barrier();
     if (rg == 0) {
         const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
         const float scale = rsqrtf(ss / (float) S + eps);
@@ -623,7 +648,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_128_kernel(const float* __r
     sq_part = __fadd_rn(sq_part, vk_shfl_xor_f32<2>(sq_part));
     sq_part = __fadd_rn(sq_part, vk_shfl_xor_f32<1>(sq_part));
     if ((col & 31) == 0) wsum[col >> 5] = sq_part;
-    __syncthreads();
+    gdn_lds_barrier();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     const float scale = rsqrtf(ss / (float) S + eps);
     const float zz = z[idx];
@@ -652,8 +677,9 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,
                        const uint16_t* w_beta, const float* dt, const float* ssm_a, float* gate, float* beta, int n_embd,
                        int h_v, void* stream) {
-    if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT || n_embd % 8 != 0 ||
-        (commit && (n_tok != 1 || t_begin != 0))) {
+    if (!history || !qkv || !conv_w || !h || !x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta ||
+        channels <= 0 || channels % S != 0 || n_tok < 1 || n_tok > kVerifyMaxT || n_embd <= 0 || n_embd % 8 != 0 ||
+        h_v <= 0 || (commit && (n_tok != 1 || t_begin != 0))) {
         std::fprintf(stderr, "gdn_conv_ab_multi: invalid arguments\n");
         std::exit(1);
     }
@@ -675,6 +701,7 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
 }
 
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream) {
+    if (!history || !qkv || !n_keep || channels <= 0) return;
     gdn_conv_commit_kernel<<<(unsigned) ((channels + 255) / 256), 256, 0, (cudaStream_t) stream>>>(history, qkv,
                                                                                                  channels, n_keep);
     check("gdn_conv_commit");
@@ -709,7 +736,8 @@ static int gdn_ab_fast() {
 }
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
-    if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+    if (!x || !w_alpha || !w_beta || !dt || !ssm_a || !gate || !beta ||
+        n_embd <= 0 || n_embd % 8 != 0 || h_v <= 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
         std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
         std::exit(1);
     }

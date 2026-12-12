@@ -43,6 +43,7 @@ export function withoutVisionFlag(args) {
 }
 
 export function savedKv(config, model, catalog) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return undefined;
   const family = catalog?.families?.find(f => (f.sizes ?? []).some(s => s.id === model))?.family;
   if (!['qwen', 'swift', 'coder', 'unsloth', 'gyro'].includes(family) || (config.arch && config.arch !== 'qwen4exp')) return undefined;
   for (const args of [config.args, config[USER_KEY]]) if (args !== undefined && (!Array.isArray(args) || args.some(a => typeof a !== 'string'))) return undefined;
@@ -117,7 +118,8 @@ export function repairControlPaths(dir, packaged, control, writeModelConfig) {
   if (!packaged || !dir || !existsSync(dir)) return;
   let names = [];
   try { names = readdirSync(dir).filter(n => /^strata-[a-z0-9_.-]+\.json$/i.test(n)); } catch { return; }
-  const here = control.control.dir;
+  const here = control?.control?.dir;
+  if (!here) return;
   const inside = /^(.+?[/\\]control)(?=[/\\]|$)(.*)$/i;
   const samePath = (a, b) => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
   const fix = value => {
@@ -129,7 +131,7 @@ export function repairControlPaths(dir, packaged, control, writeModelConfig) {
   };
   for (const name of names) {
     const path = join(dir, name), config = safeReadJson(path, null);
-    if (!config || typeof config !== 'object') continue;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
     const next = {
       ...config,
       ...(config.cwd !== undefined ? { cwd: fix(config.cwd) } : {}),
@@ -142,6 +144,8 @@ export function repairControlPaths(dir, packaged, control, writeModelConfig) {
 }
 
 export function applyGpuSelection(cfg, args, config, snapshot, nativeEp) {
+  config = config && typeof config === 'object' ? config : {};
+  snapshot = snapshot && typeof snapshot === 'object' ? snapshot : {};
   const namedInFile = (Array.isArray(config.gpu) ? config.gpu.length > 0 : config.gpu !== undefined && config.gpu !== null && config.gpu !== '') || !!config.gpu_roles;
   if (args.gpuRoles !== undefined) {
     const make = snapshot.hardware?.engine_vendor;
@@ -278,7 +282,9 @@ export function createModelConfigManager({
 
   function repo() {
     if (packaged) return installRoot();
-    let path = realpathSync(getPreferences().repo);
+    const configuredRepo = getPreferences().repo;
+    if (typeof configuredRepo !== 'string' || !configuredRepo.trim()) throw new Error('Choose the Strata repository folder containing setup.py and tools/strata_mcp.py.');
+    let path = realpathSync(configuredRepo);
     if (existsSync(join(path, 'terminal', 'setup.py'))) path = join(path, 'terminal');
     if (!existsSync(join(path, 'setup.py')) || !existsSync(join(path, 'tools/strata_mcp.py')) || !existsSync(join(path, 'serve/server.py'))) {
       throw new Error('Choose the Strata repository folder containing setup.py and tools/strata_mcp.py.');
@@ -289,9 +295,10 @@ export function createModelConfigManager({
   function python() { return resolvePython({ repo: getPreferences().repo }); }
 
   function configure({ repository }) {
+    if (typeof repository !== 'string' || !repository.trim() || /[\r\n\0]/.test(repository)) throw new Error('Choose a valid Strata folder.');
     if (packaged) {
       if (instances.size || [...jobs.values()].some(j => j.state === 'running')) throw new Error('Unload models and finish operations before changing the installation.');
-      const next = realpathSync(String(repository));
+      const next = realpathSync(repository.trim());
       if (!statSync(next).isDirectory()) throw new Error('Choose the folder that holds your Strata model configurations.');
       const updated = { ...getPreferences(), installDir: next };
       setPreferences(updated);
@@ -302,7 +309,7 @@ export function createModelConfigManager({
       return refresh(true);
     }
     if (instances.size || [...jobs.values()].some(j => j.state === 'running')) throw new Error('Unload models and finish operations before changing the installation.');
-    const next = realpathSync(String(repository));
+    const next = realpathSync(repository.trim());
     const old = getPreferences();
     const updated = { ...old, repo: next };
     setPreferences(updated);
@@ -334,7 +341,9 @@ export function createModelConfigManager({
     if (!safeId(model)) throw new Error('Choose an installed model.');
     const entry = getSnapshot().installed?.models?.find(i => i.model === model);
     if (!entry) throw new Error('This model is not installed. Download and prepare it first.');
-    const path = realpathSync(entry.configPath ?? join(repo(), entry.config));
+    const rawCfg = entry.configPath ?? (typeof entry.config === 'string' && entry.config ? join(repo(), entry.config) : null);
+    if (!rawCfg) throw new Error('The model configuration path is missing.');
+    const path = realpathSync(rawCfg);
     if (dirname(path) !== repo() || !/^strata-[a-z0-9_.-]+\.json$/i.test(basename(path))) {
       throw new Error('The model configuration is outside the Strata installation.');
     }
@@ -343,7 +352,9 @@ export function createModelConfigManager({
 
   function record(model) {
     const { entry, path } = recordFile(model);
-    return { entry, path, config: safeReadJson(path) };
+    const raw = safeReadJson(path, null);
+    const config = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    return { entry, path, config };
   }
 
   function settingsFile(model) {
@@ -463,15 +474,19 @@ export function createModelConfigManager({
   }
 
   function rememberSetting(configFile, key, value) {
+    const temp = configFile + '.ui-tmp';
     try {
-      const current = safeReadJson(configFile);
+      const current = safeReadJson(configFile, null);
+      if (!current || typeof current !== 'object' || Array.isArray(current)) return;
       if (value === null ? !(key in current) : current[key] === value) return;
       const next = { ...current };
       if (value === null) delete next[key]; else next[key] = value;
-      const temp = configFile + '.ui-tmp';
       writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
       renameSync(temp, configFile);
-    } catch { /* load goes on */ }
+    } catch {
+      try { rmSync(temp, { force: true }); } catch {}
+      /* load goes on */
+    }
   }
 
   function repairAllControlPaths() {
@@ -513,11 +528,13 @@ export function createPicturesManager({
     const snapshot = getSnapshot();
     const onProgress = event => {
       if (event?.event !== 'progress' || job.state !== 'running') return;
-      const total = Number(event.total) || 0, done = Number(event.done) || 0;
+      const rawTotal = Number(event.total), rawDone = Number(event.done);
+      const total = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
+      const done = Number.isFinite(rawDone) && rawDone >= 0 ? rawDone : 0;
       if (/^Checking/i.test(String(event.step))) { job.summary = PICTURES_WORDS.check; }
       else {
         job.summary = PICTURES_WORDS.download;
-        if (total > 0) job.result = { install: { download: { file: 'picture reader', done_gb: done / 1e9, total_gb: total / 1e9, remaining_gb: Math.max(0, total - done) / 1e9, percent: Math.min(99, Math.floor(100 * done / total)) } } };
+        if (total > 0) job.result = { install: { download: { file: 'picture reader', done_gb: done / 1e9, total_gb: total / 1e9, remaining_gb: Math.max(0, total - done) / 1e9, percent: Math.max(0, Math.min(99, Math.floor(100 * done / total))) } } };
       }
       emit();
     };
@@ -624,6 +641,7 @@ export function createModelsFolderManager({
 
   function setAsideConfigs(old) {
     const folder = repo(), kept = join(folder, 'old-models'), aside = [];
+    if (typeof old !== 'string' || !old) return aside;
     const under = value => typeof value === 'string' && ['models', 'packs', 'mtp'].some(item => {
       const base = join(old, item).toLowerCase(), v = value.toLowerCase();
       return v === base || v.startsWith(base + sep) || v.startsWith(base + '/');
@@ -650,8 +668,12 @@ export function createModelsFolderManager({
           installDir: repo(), cancelFile: moveFile(),
           onEvent: event => {
             if (event?.event !== 'progress') return;
-            job.progress = { done: event.done, total: event.total, file: event.file, group: event.group, index: event.index, count: event.count, secondsLeft: event.seconds_left || 0, sameDrive: !!event.same_drive };
-            job.summary = `${Math.round(event.done / 1e8) / 10} of ${Math.round(event.total / 1e8) / 10} GB`;
+            const rawDone = Number(event.done), rawTotal = Number(event.total), rawSec = Number(event.seconds_left);
+            const done = Number.isFinite(rawDone) && rawDone >= 0 ? rawDone : 0;
+            const total = Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : 0;
+            const secondsLeft = Number.isFinite(rawSec) && rawSec >= 0 ? rawSec : 0;
+            job.progress = { done, total, file: event.file, group: event.group, index: event.index, count: event.count, secondsLeft, sameDrive: !!event.same_drive };
+            job.summary = `${Math.round(done / 1e8) / 10} of ${Math.round(total / 1e8) / 10} GB`;
             emit();
           },
         });

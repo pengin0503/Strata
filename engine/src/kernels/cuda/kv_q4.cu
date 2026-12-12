@@ -17,8 +17,14 @@
 namespace strata::kernels {
 namespace {
 
-// Exclusive RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP) DPP helpers.
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#define STRATA_KVQ4_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#define STRATA_KVQ4_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_q4.cu requires Wave32 (gfx1101)");
@@ -122,7 +128,7 @@ __device__ __forceinline__ float clamp_q4_scale(float d) {
 
 // Fast Walsh-Hadamard Transform for N = 256: one Wave32 per row, 8 values per lane in registers.
 // Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
-__global__ void __launch_bounds__(128, 4)
+__global__ void STRATA_KVQ4_LB(128, 4)
 fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
@@ -234,7 +240,7 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
 }
 
 // One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
-__global__ void __launch_bounds__(32, 8)
+__global__ void STRATA_KVQ4_LB(32, 8)
 kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                     int step_stride, int planes,
@@ -259,7 +265,7 @@ kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-__global__ void __launch_bounds__(32, 8)
+__global__ void STRATA_KVQ4_LB(32, 8)
 kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                           const int32_t* __restrict__ table, int64_t pos0,
                           const float* __restrict__ K, const float* __restrict__ V,
@@ -285,7 +291,7 @@ kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths).
 // Wave32-coalesced: 1 warp per 32-value block, broadcast block scales via readfirstlane/shuffle, guard invalid pages/scales.
-__global__ void __launch_bounds__(128, 4)
+__global__ void STRATA_KVQ4_LB(128, 4)
 kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,

@@ -30,6 +30,11 @@ std::atomic<bool> enabled{false};
 constexpr int D = 128, R = 4, ROT = 64, THREADS = D;  // 4 full Wave32 wavefronts, zero idle threads
 static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && R == strata::core::kCompiledGeometry.idx_block && ROT == strata::core::kCompiledGeometry.n_rot,
               "native_qsa_indexer is compiled for core/geometry.hpp");
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
 static_assert(sizeof(float) * (D + THREADS / 32) <= kGfx1101MaxLdsBytes, "native_qsa_indexer LDS exceeds gfx1101 64 KB/CU");
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
@@ -37,12 +42,19 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_qsa_indexer gfx1101 path re
 #endif
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     x += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(x), __float_as_int(x), 0x76543210u, 0xfedcba98u, false, false));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 0xF, 0xF, false));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 0xF, 0xF, false));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 0xF, 0xF, false));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x161, 0xF, 0xF, false));
     return x;
+#else
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        x += __shfl_xor_sync(kWarpFullMask, x, offset, 32);
+    return x;
+#endif
 }
 
 __device__ __forceinline__ void norm_scale_store(float mean, const float* __restrict__ gamma, float epsilon,

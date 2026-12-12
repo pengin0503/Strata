@@ -54,6 +54,7 @@ __device__ __forceinline__ int iq_sign_negate_4(uint32_t grid, uint32_t s4) {
 }
 
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
+#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
     // RDNA3 v_perm_b32 16-entry LUT lookup: 6 perms per 8 values (even nibbles -> .x, odd -> .y).
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
     const uint32_t q_even = static_cast<uint32_t>(q4);
@@ -66,6 +67,19 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], sel_o);
     return make_int2(static_cast<int>(__builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1))),
                      static_cast<int>(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1))));
+#else
+    const uint32_t* table32 = (const uint32_t*) table;
+    uint32_t tmp[2];
+    const uint32_t low_high_selection_indices = (0x32103210 | ((q4 & 0x88888888) >> 1));
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16 * i;
+        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
+    }
+    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
 }
 #define ggml_cuda_dp4a(a, b, c) iq_dp4a((a), (b), (c))
 

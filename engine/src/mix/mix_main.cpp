@@ -166,8 +166,7 @@ std::vector<int32_t> parse_csv_ids(std::string_view s) {
     const char* p = s.data();
     const char* const end = p + s.size();
     while (p < end) {
-        while (p < end && (*p == ',' || *p == ' ' || *p == '	' || *p == '' || *p == '
-')) ++p;
+        while (p < end && (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
         if (p >= end) break;
         char* next = nullptr;
         const long val = std::strtol(p, &next, 10);
@@ -942,7 +941,7 @@ int main(int argc, char** argv) {
                 rt.verify_step(win, N, am, keep);
             }
             ++spec_rounds;
-            ++spec_k_hist[active_k];
+            if (active_k >= 0 && active_k < 5) ++spec_k_hist[active_k];
             spec_drafted += active_k;
             spec_accepted += (keep - 1);
             if (track14_facade && track14_cfg.enable_composite_drafter) {
@@ -1053,11 +1052,13 @@ int main(int argc, char** argv) {
     read_vmstat_swap(sw_in1, sw_out1);
 
     std::printf("\n--- METRICS ---\n");
+    const double safe_prompt_n = static_cast<double>(std::max<size_t>(1, prompt_ids.size()));
+    const double safe_decode_n = static_cast<double>(std::max(1, decode_steps));
     std::printf("Prefill : %zu toks in %.1f ms (%.2f ms/tok, %.1f tok/s)\n",
-                prompt_ids.size(), prefill_ms, prefill_ms / prompt_ids.size(),
+                prompt_ids.size(), prefill_ms, prefill_ms / safe_prompt_n,
                 1000.0 * prompt_ids.size() / std::max(1e-6, prefill_ms));
     std::printf("Decode  : %zu toks (%d steps) in %.1f ms (%.2f ms/tok, %.2f tok/s)\n",
-                gen_ids.size(), decode_steps, decode_ms, decode_ms / decode_steps,
+                gen_ids.size(), decode_steps, decode_ms, decode_ms / safe_decode_n,
                 1000.0 * decode_steps / std::max(1e-6, decode_ms));
     if (enable_spec && spec_rounds > 0) {
         if (spec_auto) {

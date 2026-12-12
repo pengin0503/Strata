@@ -12,9 +12,12 @@
 #include <cstdio>
 #include <cstdlib>
 
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
-// Dependency barrier for kda_chunk_seq2_kernel: prevents VGPR-spilling load hoisting across unrolled steps.
+// AMD only (kda_chunk_seq2_kernel): prevents VGPR-spilling load hoisting across unrolled steps.
+#if defined(STRATA_USE_HIP)
 #define L32_DEP_BARRIER(a, b, c, d, e) asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d), "+v"(e))
+#else
+#define L32_DEP_BARRIER(a, b, c, d, e) ((void)0)
+#endif
 
 namespace strata::ling32::gpu {
 namespace {
@@ -91,7 +94,13 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
             if (!slab) continue;
             if (cur != p) {   // the activation vector of this expert: wait for its gate/up rows, then the arithmetic of moe_act_kernel
                 if (tid == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
                     while (ld_volatile_int(&ctr[2 + p]) < u1) __builtin_amdgcn_s_sleep(1);
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+                    while (ld_volatile_int(&ctr[2 + p]) < u1) __nanosleep(64);
+#else
+                    while (ld_volatile_int(&ctr[2 + p]) < u1) {}   // __nanosleep is sm_70+ (Pascal: plain spin on the volatile counter)
+#endif
                     __threadfence();
                 }
                 l32_lds_barrier();
@@ -299,7 +308,11 @@ int g_kda_chunk_force = 0;
 static bool kda_seq2_on() {
     static const int v = [] {
         if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0 ? 1 : 0;
+#if defined(STRATA_USE_HIP)
         return 1;
+#else
+        return 0;
+#endif
     }();
     return v != 0;
 }
@@ -459,7 +472,11 @@ int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
 static int alflb_look_default() {
     const char* e = std::getenv("STRATA_L32_ALFLB_LOOKAHEAD");
     if (e && e[0]) return std::atoi(e) != 0;
+#if defined(STRATA_USE_HIP)
     return 1;
+#else
+    return 0;
+#endif
 }
 int g_alflb_look = alflb_look_default();
 

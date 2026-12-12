@@ -365,6 +365,11 @@ inline void dequant_row_scalar(const uint8_t* row, uint32_t dim, TableFormat fmt
             break;
         }
     }
+    if (fmt == TableFormat::IQ4_NL || fmt == TableFormat::Q4_0 || fmt == TableFormat::Q5_0 ||
+        fmt == TableFormat::Q5_1 || fmt == TableFormat::Q8_0) {
+        const uint32_t done = (dim / 32u) * 32u;
+        for (uint32_t j = done; j < dim; ++j) out[j] = 0.0f;
+    }
     if (fmt != TableFormat::F8_E4M3 && fmt != TableFormat::ENGRAM_I8_F32 && table_scale != 1.0f) {
         for (uint32_t j = 0; j < dim; ++j) out[j] *= table_scale;
     }
@@ -566,6 +571,11 @@ inline void dequant_row_avx512(const uint8_t* __restrict row, uint32_t dim, Tabl
         case TableFormat::ENGRAM_I8_F32: dequant_row_engram_i8_avx512(row, dim, out); return;
         case TableFormat::BF16:          dequant_row_bf16_avx512(row, dim, out); break;
     }
+    if (fmt == TableFormat::IQ4_NL || fmt == TableFormat::Q4_0 || fmt == TableFormat::Q5_0 ||
+        fmt == TableFormat::Q5_1 || fmt == TableFormat::Q8_0) {
+        const uint32_t done = (dim / 32u) * 32u;
+        for (uint32_t j = done; j < dim; ++j) out[j] = 0.0f;
+    }
     if (table_scale != 1.0f) {
         scale_row_avx512(out, dim, table_scale);
     }
@@ -627,8 +637,11 @@ inline void gather_dequant_ram_table(
     const TableFormat fmt = desc.format;
     const float scale = desc.table_scale;
 
-    if (base == nullptr) {
-        std::memset(out_f32, 0, n_rows * static_cast<size_t>(dim) * sizeof(float));
+    const size_t row_f32_bytes = static_cast<size_t>(dim) * sizeof(float);
+    if (n_rows > (std::numeric_limits<size_t>::max)() / row_f32_bytes) return;
+
+    if (base == nullptr || row_ids == nullptr) {
+        std::memset(out_f32, 0, n_rows * row_f32_bytes);
         return;
     }
 
@@ -724,18 +737,16 @@ public:
         return true;
 #elif defined(__linux__)
         constexpr size_t kAlign = 2ull << 20;
-        const size_t rounded = ((bytes + kAlign - 1u) / kAlign) * kAlign;
+        const bool can_round = (bytes <= (std::numeric_limits<size_t>::max)() - (kAlign - 1u));
+        const size_t rounded = can_round ? (((bytes + kAlign - 1u) / kAlign) * kAlign) : bytes;
         void* p = nullptr;
-        if (posix_memalign(&p, kAlign, rounded) != 0 || p == nullptr) {
+        if (!can_round || posix_memalign(&p, kAlign, rounded) != 0 || p == nullptr) {
             p = std::malloc(bytes);
             if (p == nullptr) return false;
             data_ = static_cast<uint8_t*>(p);
             alloc_bytes_ = bytes;
             logical_bytes_ = bytes;
             large_pages_ = false;
-#  ifdef MADV_RANDOM
-            (void) ::madvise(data_, bytes, MADV_RANDOM);
-#  endif
             return true;
         }
         data_ = static_cast<uint8_t*>(p);
@@ -813,6 +824,7 @@ public:
     bool init(size_t max_floats_per_slot, PinnedMemoryOps ops = {}) noexcept {
         destroy();
         if (max_floats_per_slot == 0u) return false;
+        if (max_floats_per_slot > (std::numeric_limits<size_t>::max)() / sizeof(float)) return false;
         ops_ = ops;
         const size_t raw_bytes = max_floats_per_slot * sizeof(float);
 #if defined(__linux__)
@@ -820,13 +832,16 @@ public:
 #else
         constexpr size_t kSlotAlign = 64u;
 #endif
+        if (raw_bytes > (std::numeric_limits<size_t>::max)() - (kSlotAlign - 1u)) return false;
         const size_t aligned_bytes = ((raw_bytes + kSlotAlign - 1u) / kSlotAlign) * kSlotAlign;
         slot_floats_ = max_floats_per_slot;
+        bool all_pinned = (ops_.alloc_pinned != nullptr);
         for (size_t s = 0; s < kSlots; ++s) {
             void* p = nullptr;
+            bool pinned_this = false;
             if (ops_.alloc_pinned != nullptr) {
                 p = ops_.alloc_pinned(aligned_bytes);
-                is_pinned_ = (p != nullptr);
+                pinned_this = (p != nullptr);
             }
             if (p == nullptr) {
 #if defined(_WIN32)
@@ -834,14 +849,17 @@ public:
 #else
                 if (posix_memalign(&p, kSlotAlign, aligned_bytes) != 0) p = nullptr;
 #endif
-                is_pinned_ = false;
+                pinned_this = false;
+                all_pinned = false;
             }
             if (p == nullptr) {
                 destroy();
                 return false;
             }
             slots_[s] = static_cast<float*>(p);
+            slot_pinned_[s] = pinned_this;
         }
+        is_pinned_ = all_pinned;
         cursor_ = 0;
         return true;
     }
@@ -849,7 +867,7 @@ public:
     void destroy() noexcept {
         for (size_t s = 0; s < kSlots; ++s) {
             if (slots_[s] == nullptr) continue;
-            if (is_pinned_ && ops_.free_pinned != nullptr) {
+            if (slot_pinned_[s] && ops_.free_pinned != nullptr) {
                 ops_.free_pinned(slots_[s]);
             } else {
 #if defined(_WIN32)
@@ -859,6 +877,7 @@ public:
 #endif
             }
             slots_[s] = nullptr;
+            slot_pinned_[s] = false;
         }
         slot_floats_ = 0;
         cursor_ = 0;
@@ -881,6 +900,8 @@ public:
         void* stream,
         bool force_scalar = false,
         size_t prefetch_ahead = 16u) noexcept {
+        if (desc.row_dim == 0u || n_rows == 0u) return false;
+        if (n_rows > (std::numeric_limits<size_t>::max)() / static_cast<size_t>(desc.row_dim)) return false;
         const size_t total_floats = n_rows * static_cast<size_t>(desc.row_dim);
         if (total_floats == 0u || total_floats > slot_floats_) return false;
         float* const staging = acquire_slot();
@@ -897,6 +918,7 @@ public:
 
 private:
     std::array<float*, kSlots> slots_{};
+    std::array<bool, kSlots> slot_pinned_{};
     PinnedMemoryOps ops_{};
     size_t slot_floats_ = 0;
     size_t cursor_ = 0;
@@ -930,6 +952,11 @@ inline uint32_t float_ulp_distance(float a, float b) noexcept {
 
 inline ParityResult compare_bit_exact(const float* ref, const float* test, size_t n) noexcept {
     ParityResult r{};
+    if (n == 0u) return r;
+    if (ref == nullptr || test == nullptr) {
+        r.bit_exact = false;
+        return r;
+    }
     r.n_checked = n;
     for (size_t i = 0; i < n; ++i) {
         uint32_t ur = 0, ut = 0;

@@ -6,22 +6,28 @@
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
 #include "ling32_dev.cuh"
-// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP): 128-bit non-temporal load + RDNA3 DPP warp reduction
+// 128-bit cache-global / non-temporal load + Wave32 DPP (HIP RDNA3) / warp-shuffle (CUDA) reduction
 static __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_nontemporal_load(reinterpret_cast<const float4*>(p));
 #else
-    return *reinterpret_cast<const float4*>(p);
+    return __ldcg(reinterpret_cast<const float4*>(p));
 #endif
 }
 
 static __device__ __forceinline__ float q4_w32_sum_dpp(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor(v, off, 32);
+#else
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
 #endif
     return v;
 }
@@ -35,12 +41,14 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
+#if defined(STRATA_USE_HIP)
 inline bool gemv_nt_hip_enabled() {
     static const bool on = [] {
         return env_is_one("STRATA_Q4_GEMV_NT_HIP");
     }();
     return on;
 }
+#endif
 
 template <int WPR, int UNR, int NT>
 __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
@@ -272,6 +280,7 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
         return;
     }
     if constexpr (NT <= 4) {
+#if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
             if (gemv_nt_hip_enabled()) {
                 const int nsb_hip = K >> 8;
@@ -285,6 +294,7 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
                 }
             }
         }
+#endif
     if (nsb >= 16) k_s8f_split<4, 8, NT><<<rows, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8f_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
     else k_s8f_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, x, out, out_stride, nv);
@@ -302,6 +312,7 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
         return;
     }
     if constexpr (NT <= 4) {
+#if defined(STRATA_USE_HIP)
         if constexpr (NT >= 2) {
             if (gemv_nt_hip_enabled()) {
                 const int nsb_hip = K >> 8;
@@ -315,6 +326,7 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
                 }
             }
         }
+#endif
     if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);

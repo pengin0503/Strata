@@ -1,5 +1,41 @@
 // engine/src/prefill/prefill_plan.inl - KV staging, Prefill lifecycle, MMQ/fused/MoE sizing plans, and warm_gemm_libraries.
-// RX 7800 XT (gfx1101, 16 GiB VRAM, Wave32, ROCm 10.2 / HIP) exclusive.
+// Supports both RX 7800 XT (gfx1101 / HIP) and NVIDIA CUDA (sm_60..sm_120).
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_PREFILL_HIP_CUDA_SHIM)
+#define STRATA_PREFILL_HIP_CUDA_SHIM 1
+#define hipError_t cudaError_t
+#define hipSuccess cudaSuccess
+#define hipStream_t cudaStream_t
+#define hipEvent_t cudaEvent_t
+#define hipDeviceProp_t cudaDeviceProp
+#define hipStreamNonBlocking cudaStreamNonBlocking
+#define hipEventDisableTiming cudaEventDisableTiming
+#define hipHostMallocDefault cudaHostAllocDefault
+#define hipHostMallocMapped cudaHostAllocMapped
+#define hipHostMallocPortable cudaHostAllocPortable
+#define hipMemcpyHostToDevice cudaMemcpyHostToDevice
+#define hipMemcpyDeviceToHost cudaMemcpyDeviceToHost
+#define hipMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
+#define hipDeviceSynchronize cudaDeviceSynchronize
+#define hipGetLastError cudaGetLastError
+#define hipGetErrorString cudaGetErrorString
+#define hipGetDevice cudaGetDevice
+#define hipGetDeviceCount cudaGetDeviceCount
+#define hipSetDevice cudaSetDevice
+#define hipMalloc cudaMalloc
+#define hipFree cudaFree
+#define hipHostMalloc cudaHostAlloc
+#define hipHostFree cudaFreeHost
+#define hipHostGetDevicePointer cudaHostGetDevicePointer
+#define hipMemcpyAsync cudaMemcpyAsync
+#define hipMemsetAsync cudaMemsetAsync
+#define hipStreamCreateWithFlags cudaStreamCreateWithFlags
+#define hipStreamSynchronize cudaStreamSynchronize
+#define hipStreamDestroy cudaStreamDestroy
+#define hipStreamWaitEvent cudaStreamWaitEvent
+#define hipEventCreateWithFlags cudaEventCreateWithFlags
+#define hipEventRecord cudaEventRecord
+#define hipEventDestroy cudaEventDestroy
+#endif
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 // STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots
@@ -197,9 +233,53 @@ struct MmqPlan {
     std::vector<char> group_sort;
 };
 
-// CUDA Volta (sm_70) STRATA_PF_WMMA and Pascal (sm_60) GP100 defaults do not exist on gfx1101 HIP.
-inline constexpr bool pf_wmma() { return false; }
-inline constexpr bool gp100_fp16_default(const char*) { return false; }
+bool pf_wmma() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_WMMA");
+        if (e == nullptr || e[0] != '1') return false;
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
+        for (int d = 0; d < n; ++d) {
+            int major = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess || major < 7) return false;
+        }
+        return true;
+    }();
+    return on;
+#endif
+}
+bool gp100_fp16_default(const char* env) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || !defined(STRATA_EXPERIMENTAL_SM60)
+    (void) env;
+    return false;
+#else
+    if (!kGp100Default || env != nullptr) return false;
+    static const bool on = [] {
+        Gp100PromptInputs in;
+        in.mmq_ws = ws::mode() != 0;
+        in.nibble = strata::core::nibble::config().on;
+        in.peer_device = peer_device_requested().load();
+        in.all_cc60 = true;
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) { cudaGetLastError(); in.all_cc60 = false; }
+        for (int d = 0; in.all_cc60 && d < n; ++d) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+                cudaGetLastError();
+                in.all_cc60 = false;
+            } else if (major != 6 || minor != 0) {
+                in.all_cc60 = false;
+            }
+        }
+        return gp100_fp16_rule(in);
+    }();
+    return on;
+#endif
+}
 
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
@@ -207,9 +287,11 @@ const MmqPlan& mmq_plan() {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const char* env = env_cfg::prefill_mmq_raw();
 #if defined(STRATA_PF_OWN_ONLY)
+        const bool gp100 = false;
         const bool on = fused::built() && (env == nullptr || std::atoi(env) != 0);
 #else
-        const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
+        const bool gp100 = mmq::built() && gp100_fp16_default(env);
+        const bool on = mmq::built() && !gp100 && (env == nullptr || std::atoi(env) != 0);
 #endif
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
@@ -224,6 +306,15 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
+                if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
+                    p.layer[(size_t) l] = 1;
+                    p.wmma_only[(size_t) l] = 1;
+                    p.any = true;
+                    p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
+                    p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
+                    mf_note("mmq-grouping, FP16 WMMA tiles", "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
+                    continue;
+                }
                 p.fallback = true;
                 if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
 #if defined(STRATA_PF_OWN_ONLY)
@@ -247,7 +338,8 @@ const MmqPlan& mmq_plan() {
             if (!on) {
                 strata::core::manifest::instance().path("prefill", "experts", false,
                     !mmq::built() ? "this build has no MMQ (ggml sources were not available)"
-                                  : "STRATA_PREFILL_MMQ=0",
+                    : gp100 ? "Tesla P100 (compute capability 6.0): the FP16 path is the default there"
+                            : "STRATA_PREFILL_MMQ=0",
                     "the expert products take the FP16 path");
             } else if (layers <= 0) {
                 strata::core::manifest::instance().path("prefill", "experts", false, "no expert layout loaded", "");
@@ -348,7 +440,7 @@ const MmqPlan& mmq_plan() {
     return plan;
 }
 
-bool fp16_bufs(const MmqPlan& mp) { return mp.fallback; }
+bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
 
 bool i8_wants_identity() {
     static const bool on = [] {
@@ -545,6 +637,7 @@ inline bool grow_host_pinned(T*& p, size_t& have, size_t want_n, bool clear_last
 void warm_gemm_libraries(int device) {
     static const bool off = env_cfg::prefill_warm_disabled();
     if (off) return;
+#if defined(STRATA_USE_HIP)
     static const bool arch_ok = [] {
         std::vector<std::string> archs;
         int n = 0;
@@ -560,6 +653,7 @@ void warm_gemm_libraries(int device) {
         return wanted;
     }();
     if (!arch_ok) return;
+#endif
     static std::mutex mu;
     static unsigned done_mask = 0;   // per device: each card loads its own code objects
     if (device < 0 || device >= 32) return;

@@ -58,12 +58,29 @@ SCORER_DROP_VALUE = {"--draft", "--draft-model", "--draft-fallback", "--mtp-draf
 SCORER_DROP_FLAG = {"--serve", "--vision"}
 
 
+def _write_json_atomic(path, obj, *, indent=None):
+    out_path = os.path.abspath(str(path))
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp_path = f"{out_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=indent)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def mem_available_gb():
     try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) / 1048576
-    except OSError:
+        with open("/proc/meminfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1048576
+    except (OSError, ValueError, IndexError):
         pass
     return float("inf")
 
@@ -78,10 +95,14 @@ class Engine:
         env.update(cfg.get("env", {}))
         env.update(env_extra)
         if cfg.get("lib_dirs"):
-            env["LD_LIBRARY_PATH"] = ":".join(cfg["lib_dirs"] + [env.get("LD_LIBRARY_PATH", "")])
+            env["LD_LIBRARY_PATH"] = ":".join(p for p in cfg["lib_dirs"] + [env.get("LD_LIBRARY_PATH", "")] if p)
         self.errf = open(log, "wb")
-        self.p = subprocess.Popen([cfg["exe"], "--serve"] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errf, text=True,
-                                  cwd=cfg.get("cwd"), env=env, bufsize=1, start_new_session=True)
+        try:
+            self.p = subprocess.Popen([cfg["exe"], "--serve"] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errf, text=True,
+                                      encoding="utf-8", errors="replace", cwd=cfg.get("cwd"), env=env, bufsize=1, start_new_session=True)
+        except BaseException:
+            self.errf.close()
+            raise
 
     def ready(self):
         for line in self.p.stdout:
@@ -104,15 +125,26 @@ class Engine:
 
     def close(self):
         try:
-            self.p.stdin.write("QUIT\n")
-            self.p.stdin.flush()
-            self.p.wait(timeout=300)
-        except Exception:
             try:
-                os.killpg(self.p.pid, signal.SIGKILL)   # only our own session
+                self.p.stdin.write("QUIT\n")
+                self.p.stdin.flush()
+                self.p.wait(timeout=300)
             except Exception:
-                self.p.kill()
-        self.errf.close()
+                try:
+                    os.killpg(self.p.pid, signal.SIGKILL)   # only our own session
+                except Exception:
+                    self.p.kill()
+                try:
+                    self.p.wait(timeout=10)
+                except Exception:
+                    pass
+        finally:
+            for stream in (self.p.stdin, self.p.stdout, self.errf):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except Exception:
+                    pass
 
 
 def fresh_profile(cfg, args, tag):
@@ -152,8 +184,10 @@ def kv_env(lst):
 
 # ------------------------------------------------------------------------------------------------ gen / score
 def cmd_gen(a):
-    cfg = json.load(open(a.config, encoding="utf-8-sig"))
-    rows = [json.loads(l) for l in open(a.corpus) if l.strip()]
+    with open(a.config, encoding="utf-8-sig") as fh:
+        cfg = json.load(fh)
+    with open(a.corpus, encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh if l.strip()]
     rows = [r for r in rows if r.get("split", "held") == "held"]
     kinds = a.kinds.split(",") if a.kinds else sorted({r["kind"] for r in rows})
     sel = []
@@ -172,14 +206,18 @@ def cmd_gen(a):
             print("%s: %d prompt, %d forced tokens" % (r["id"], len(r["ids"]), len(toks)), flush=True)
     finally:
         eng.close()
-    json.dump({"config": a.config, "env": a.env or [], "items": items}, open(a.out, "w"))
+    _write_json_atomic(a.out, {"config": a.config, "env": a.env or [], "items": items})
     return 0
 
 
 def cmd_score(a):
-    cfg = json.load(open(a.config, encoding="utf-8-sig"))
-    st = json.load(open(a.set))
+    with open(a.config, encoding="utf-8-sig") as fh:
+        cfg = json.load(fh)
+    with open(a.set, encoding="utf-8") as fh:
+        st = json.load(fh)
     items = st["items"]
+    if not items:
+        raise SystemExit("score: %s has no items" % a.set)
     total = max(len(i["prompt"]) + len(i["cont"]) for i in items)
     out = pathlib.Path(a.out).resolve()
     if out.exists():
@@ -190,7 +228,7 @@ def cmd_score(a):
         # the real decode/verify windows (drafter, spec windows, adaptive tiers, whatever the config has) with the forced continuation standing in
         # for the argmax (STRATA_FOLLOW, one line per request in decode order); rows come from STRATA_FOLLOW_LOGPOS
         follow = str(out) + ".follow.txt"
-        with open(follow, "w") as ff:
+        with open(follow, "w", encoding="utf-8") as ff:
             for it in items:
                 ff.write(",".join(map(str, it["cont"])) + chr(10))
         env.update({"STRATA_FOLLOW": follow, "STRATA_FOLLOW_LOGPOS": str(out), "STRATA_LOGPOS_TOPK": "2"})
@@ -208,7 +246,10 @@ def cmd_score(a):
     eng = Engine(cfg, args, env, str(out) + ".engine.log")
 
     def nlines():
-        return sum(1 for _ in open(out)) if out.exists() else 0
+        if not out.exists():
+            return 0
+        with open(out, encoding="utf-8", errors="replace") as fh:
+            return sum(1 for _ in fh)
     meta = []
     try:
         if not eng.ready():
@@ -230,15 +271,17 @@ def cmd_score(a):
             print("%s: %d positions" % (it["id"], n1 - n0), flush=True)
     finally:
         eng.close()
-    json.dump({"set": a.set, "config": a.config, "path": a.path, "env": a.env or [], "args": args, "items": meta}, open(str(out) + ".meta.json", "w"))
+    _write_json_atomic(str(out) + ".meta.json", {"set": a.set, "config": a.config, "path": a.path, "env": a.env or [], "args": args, "items": meta})
     return 0
 
 
 # ------------------------------------------------------------------------------------------------ check
 def load_arm(tsv):
     """-> {request id: [(is_mismatch, margin, top2_margin), ...]} over the continuation positions"""
-    meta = json.load(open(tsv + ".meta.json"))
-    lines = open(tsv).read().splitlines()
+    with open(tsv + ".meta.json", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    with open(tsv, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
     out = {}
     for it in meta["items"]:
         ids, P = it["ids"], it["prompt_len"]
@@ -263,6 +306,8 @@ def load_arm(tsv):
 
 
 def ceil8(x):
+    if not math.isfinite(x):
+        return 0.125
     return max(0.125, math.ceil(x * 8.0 - 1e-12) / 8.0)
 
 
@@ -272,7 +317,11 @@ def binom_tail_ge(k, n, p):
 
 def check(stock, cand, delta=None, seed=1, boots=4000):
     """stock: list of arms, cand: one arm (each {request: rows}); the requests are the same. -> dict"""
+    if not stock:
+        raise ValueError("check() requires at least one stock arm")
     ids = [i for i in cand if all(i in s for s in stock)]
+    if not ids:
+        raise ValueError("check() found no shared request ids between stock and candidate arms")
     # delta: largest margin at stock's first departure per request (every stock arm), rounded up to 1/8
     if delta is None:
         firsts = []
@@ -305,7 +354,7 @@ def check(stock, cand, delta=None, seed=1, boots=4000):
         ds = sum(100.0 * sum(a[j][1] for j in pick) / max(1, sum(a[j][0] for j in pick)) for a in sc) / len(sc)
         diffs.append(dc - ds)
     diffs.sort()
-    lo, hi = diffs[int(0.05 * boots)], diffs[int(0.95 * boots) - 1]
+    lo, hi = diffs[int(0.05 * boots)], diffs[max(0, int(0.95 * boots) - 1)]
     if lo > 0.5:
         rate_v = "REJECT"
     elif hi <= 0.5:
@@ -315,7 +364,7 @@ def check(stock, cand, delta=None, seed=1, boots=4000):
     ev_c = sum(c[2] for c in cc)
     ev_s = sum(sum(c[2] for c in a) for a in sc)
     N_s = sum(n_s)
-    p0 = n_c / (n_c + N_s)
+    p0 = (n_c / (n_c + N_s)) if (n_c + N_s) > 0 else 0.5
     n = ev_c + ev_s
     p = binom_tail_ge(ev_c, n, p0) if n > 0 else 1.0
     event_v = "REJECT" if p < 0.05 else "PASS"
@@ -334,7 +383,7 @@ def cmd_check(a):
     r = check(stock, cand, a.delta)
     print(json.dumps(r, indent=1))
     if a.json:
-        json.dump(r, open(a.json, "w"), indent=1)
+        _write_json_atomic(a.json, r, indent=1)
     return {"PASS": 0, "REJECT": 1, "INCONCLUSIVE": 2}[r["verdict"]]
 
 
@@ -369,9 +418,10 @@ def cmd_selftest(a):
 def cmd_cut(a):
     """prompt cuts of one long id file (comma-separated token ids): N windows of each size at fixed offsets (the cuts kl_ab.py and the
     11-10 gate runs used: offset = (i * 7919 + size) mod (len - size - 1)) -> a corpus for gen / gen-neutral"""
-    big = [int(x) for x in open(a.ids).read().strip().split(",") if x.strip()]
+    with open(a.ids, encoding="utf-8") as fh:
+        big = [int(x) for x in fh.read().strip().split(",") if x.strip()]
     n = 0
-    with open(a.out, "w") as f:
+    with open(a.out, "w", encoding="utf-8") as f:
         for size in [int(s) for s in a.sizes.split(",") if s]:
             if size >= len(big):
                 raise SystemExit("cut: the id file has %d ids, a cut of %d does not fit" % (len(big), size))
@@ -387,14 +437,16 @@ def http_json(url, obj=None, timeout=60.0):
     import urllib.request
     data = None if obj is None else json.dumps(obj).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
-    return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
 
 
 def cmd_gen_neutral(a):
     """greedy continuations written by a NEUTRAL program (neither arm): llama.cpp's llama-server on the same GGUF.  The prompt goes in as token
     ids (the ids `score` feeds the engine), temperature 0 / top_k 1, no prompt cache, the generated ids back with return_tokens."""
     import shlex, time
-    rows = [json.loads(l) for l in open(a.corpus) if l.strip()]
+    with open(a.corpus, encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh if l.strip()]
     rows = [r for r in rows if r.get("split", "held") == "held"]
     kinds = a.kinds.split(",") if a.kinds else sorted({r["kind"] for r in rows})
     sel = []
@@ -408,12 +460,16 @@ def cmd_gen_neutral(a):
     env.update(kv_env(a.writer_env))
     if a.writer_lib:
         k = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-        env[k] = os.pathsep.join(a.writer_lib + [env.get(k, "")])
-    log = open(a.out + ".writer.log", "w")
-    log.write("# " + " ".join(cmd) + "\n")
-    log.flush()
-    kw = {"creationflags": 0x00000200} if os.name == "nt" else {"start_new_session": True}
-    p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
+        env[k] = os.pathsep.join(d for d in a.writer_lib + [env.get(k, "")] if d)
+    log = open(a.out + ".writer.log", "w", encoding="utf-8")
+    try:
+        log.write("# " + " ".join(cmd) + "\n")
+        log.flush()
+        kw = {"creationflags": 0x00000200} if os.name == "nt" else {"start_new_session": True}
+        p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
+    except BaseException:
+        log.close()
+        raise
     url = "http://127.0.0.1:%d" % a.writer_port
     items = []
     try:
@@ -450,7 +506,7 @@ def cmd_gen_neutral(a):
             except Exception:
                 pass
         log.close()
-    json.dump({"config": "writer: " + " ".join(cmd), "writer": "neutral", "env": [], "items": items}, open(a.out, "w"))
+    _write_json_atomic(a.out, {"config": "writer: " + " ".join(cmd), "writer": "neutral", "env": [], "items": items})
     return 0
 
 
@@ -466,7 +522,8 @@ def gate_report(stock, cand, delta=None):
 
 
 def cmd_gate(a):
-    st = json.load(open(a.set))
+    with open(a.set, encoding="utf-8") as fh:
+        st = json.load(fh)
     if st.get("writer") != "neutral" and not a.allow_engine_writer:
         raise SystemExit("gate: %s was not written by gen-neutral; the gate needs a neutral writer's text (an engine-written set measures the "
                          "distance from that engine: use score + check as a diagnostic, or --allow-engine-writer)" % a.set)
@@ -481,7 +538,7 @@ def cmd_gate(a):
     load = lambda n: load_arm(os.path.join(a.outdir, n + ".tsv"))
     r = gate_report([load("stockA"), load("stockB")], [load("candA"), load("candB")], a.delta)
     print(json.dumps(r, indent=1))
-    json.dump(r, open(os.path.join(a.outdir, "gate.json"), "w"), indent=1)
+    _write_json_atomic(os.path.join(a.outdir, "gate.json"), r, indent=1)
     return {"PASS": 0, "REJECT": 1, "INCONCLUSIVE": 2}[r["verdict"]]
 
 

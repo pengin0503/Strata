@@ -53,24 +53,42 @@ export function isBigUma(c: RoleCard): boolean {
 }
 
 export function shortName(c: RoleCard): string {
-  let n = String(c.name || `GPU ${c.index + 1}`);
+  const idx = Number.isFinite(c.index) ? c.index + 1 : 1;
+  let n = String(c.name || `GPU ${idx}`);
   for (const junk of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(junk)) { n = n.slice(junk.length); break; }
   return n.trim();
 }
 /** The number the screens show: GPU 1 is card 0. */
 export const gpuLabel = (c: RoleCard) => `GPU ${c.index + 1}`;
 
-/** The cards shown as rows: every card the engine's make can name, in card order. */
+const isMultiVendor = (v?: string | null) => !!v && /^(multi|all|heterogeneous)$/i.test(v.trim());
+/** The cards shown as rows: every card the engine's make can name, in card order. Heterogeneous discrete cards with distinct indices coexist without vendor-only exclusion. */
 export function rows<T extends RoleCard>(cards: T[] | null | undefined, vendor?: string | null): T[] {
-  const list = cards ?? [];
-  const make = vendor || pickVendor(list);
-  const mine = make ? list.filter(c => !c.vendor || c.vendor === make) : list;
+  const list = (cards ?? []).filter((c): c is T => !!c && Number.isInteger(c.index) && c.index >= 0);
+  const make = isMultiVendor(vendor) ? null : (vendor ? vendor.toLowerCase() : pickVendor(list));
+  const mine = make ? list.filter(c => !c.vendor || c.vendor.toLowerCase() === make) : list;
   return [...mine].sort((a, b) => a.index - b.index);
 }
 function pickVendor(cards: RoleCard[]): string | null {
-  const makes = new Set(cards.filter(c => canRun(c) && c.vendor).map(c => c.vendor as string));
+  const usable = cards.filter(c => canRun(c) && c.vendor);
+  const makes = new Set(usable.map(c => (c.vendor as string).toLowerCase()));
   if (makes.size <= 1) return [...makes][0] ?? null;
-  return makes.has('nvidia') ? 'nvidia' : cards[0]?.vendor ?? null;
+  // Heterogeneous multi-GPU (e.g. AMD RX 7800 XT + NVIDIA RTX 3060): keep all vendors when card indices do not collide.
+  const seenIndices = new Set<number>();
+  let hasIndexCollision = false;
+  for (const c of usable) {
+    if (seenIndices.has(c.index)) { hasIndexCollision = true; break; }
+    seenIndices.add(c.index);
+  }
+  if (!hasIndexCollision) return null;
+  // On per-vendor 0-based index collision, pick the vendor with the largest usable discrete VRAM pool.
+  let bestMake: string | null = null;
+  let bestVram = -1;
+  for (const m of makes) {
+    const vram = usable.filter(c => (c.vendor as string).toLowerCase() === m && !shares(c)).reduce((sum, c) => sum + mem(c), 0);
+    if (vram > bestVram) { bestVram = vram; bestMake = m; }
+  }
+  return bestMake ?? (cards[0]?.vendor ? cards[0].vendor.toLowerCase() : null);
 }
 
 function eligible(cs: RoleCard[]): RoleCard[] {
@@ -84,7 +102,8 @@ export interface RecommendOpts { modelMemoryGb?: number | null }
 function pickMainFromPool(pool: RoleCard[]): { main: RoleCard | null; why: MainWhy } {
   if (!pool.length) return { main: null, why: 'none' };
   if (pool.length === 1) return { main: pool[0], why: 'only' };
-  const top = Math.max(...pool.map(speed));
+  const allHaveSpeed = pool.every(c => speed(c) > 0);
+  const top = allHaveSpeed ? Math.max(...pool.map(speed)) : 0;
   const group = top > 0 ? pool.filter(c => speed(c) * SAME_SPEED >= top) : [...pool];
   const byMem = (a: RoleCard, b: RoleCard) => rnd(mem(b)) - rnd(mem(a)) || a.index - b.index;
   let main = [...group].sort(byMem)[0];
@@ -267,9 +286,16 @@ export function warnings(roles: Roles, cards: RoleCard[], opts: { spillGb?: numb
   return out;
 }
 
+/** Raw combined discrete VRAM pool (GiB) across all active cards (e.g. 16 GiB RX 7800 XT + 12 GiB RTX 3060 = 28 GiB). */
+export function rawVramOn(roles: Roles, cards: RoleCard[]): number {
+  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
+  const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
+  return onCards.reduce((n, c) => n + mem(c), 0);
+}
+
 /** The graphics memory the cards that are on give for the model (an extra card costs its own dense layers); 0 when all are off. */
 export function vramOn(roles: Roles, cards: RoleCard[]): number {
-  const cs = new Map(cards.map(c => [c.index, c]));
+  const cs = new Map((cards ?? []).filter(Boolean).map(c => [c.index, c]));
   const onCards = on(roles).map(i => cs.get(i)).filter((c): c is RoleCard => !!c && !shares(c));
   return Math.max(0, onCards.reduce((n, c) => n + mem(c), 0) - SPLIT_CARD_OVERHEAD_GB * Math.max(0, onCards.length - 1));
 }

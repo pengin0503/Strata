@@ -9,8 +9,13 @@ namespace {
 // apply (the activation words and the same integer / float expression), the same impl functions, so a row's lane-strided
 // k order, its terms and warp_sum are the old kernels': every output is bitwise the old one's (iq harness, memcmp).
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_S27_LAUNCH_BOUNDS __launch_bounds__(256, 2)
+#else
+#define STRATA_S27_LAUNCH_BOUNDS __launch_bounds__(256)
+#endif
 template<int TG, bool LX, int RPW, bool TS>
-__global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_S27_LAUNCH_BOUNDS s27_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                      const int32_t* __restrict__ grp_start,
                                                      const int32_t* __restrict__ n_groups,
                                                      const int32_t* __restrict__ ent_tok,
@@ -42,7 +47,7 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
-            __syncthreads();   // the previous chunk is done with s_x
+            if (e > e0) STRATA_HIP_LDS_BARRIER();   // the previous chunk is done with s_x
             for (int i = threadIdx.x; i < n * xb; i += 256) {
                 const int c = i / xb, j = i - c * xb;
                 memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
@@ -50,7 +55,7 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
             xbase = s_x;
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
         } else {
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
@@ -101,7 +106,7 @@ __global__ void __launch_bounds__(256) s27_gu_kernel(const unsigned long long* _
 }
 
 template<int TD, bool LX, int RPW, bool TS>
-__global__ void __launch_bounds__(256) s27_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_S27_LAUNCH_BOUNDS s27_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                        const int32_t* __restrict__ grp_start,
                                                        const int32_t* __restrict__ n_groups,
                                                        const int32_t* __restrict__ ent_dst,
@@ -126,12 +131,12 @@ __global__ void __launch_bounds__(256) s27_down_kernel(const unsigned long long*
         const block_q8_1* hbase = hq;
         int off[GRP_NC];
         if constexpr (LX) {
-            __syncthreads();
+            if (e > e0) STRATA_HIP_LDS_BARRIER();
             for (int i = threadIdx.x; i < n * hb; i += 256) {
                 const int c = i / hb, j = i - c * hb;
                 memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
             }
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
             hbase = s_h;
@@ -185,10 +190,11 @@ template<int TG, int TD, bool LX, int RG, int RD, bool TS>
 void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                 const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
-    const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
+    if (cap_groups <= 0 || nh <= 0 || L.n_ff <= 0 || L.n_embd <= 0) return;
+    const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS * RG - 1) / (GU_ROWS * RG)), (unsigned) cap_groups);
     s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
-    const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
+    const dim3 gd((unsigned) ((L.n_embd + 8 * RD - 1) / (8 * RD)), (unsigned) cap_groups);
     s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 template<int TG, int TD>
@@ -234,14 +240,16 @@ bool expdec_down_ok(const NativeExpertLayout& L) {
 // rows per block: `knob` rounded up to the rows per pass, or (0) doubled from one pass while ceil(nrow / rb) x
 // cap_groups blocks stay >= g_expdec_minblk (cap_groups: the launch's group rows; every block row g >= n_groups returns)
 int expdec_rows_per_block(int nrow, int rpp, int64_t cap_groups, int knob) {
+    if (rpp <= 0) return nrow > 0 ? nrow : 1;
+    if (nrow <= 0) return rpp;
     if (knob > 0) {
-        int rb = (knob + rpp - 1) / rpp * rpp;
-        return rb > nrow ? nrow : rb;
+        const int64_t rb64 = ((int64_t) knob + rpp - 1) / rpp * rpp;
+        return rb64 > nrow ? nrow : (int) rb64;
     }
-    int rb = rpp;
+    int64_t rb = rpp;
     const int64_t cap = cap_groups > 0 ? cap_groups : 1;
-    while (rb * 2 <= nrow && ((int64_t) ((nrow + 2 * rb - 1) / (2 * rb))) * cap >= g_expdec_minblk) rb *= 2;
-    return rb;
+    while (rb * 2 <= nrow && (((int64_t) nrow + 2 * rb - 1) / (2 * rb)) * cap >= g_expdec_minblk) rb *= 2;
+    return (int) rb;
 }
 
 template<int TG, int R, int MINB>

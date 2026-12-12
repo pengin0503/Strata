@@ -13,6 +13,7 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,7 +34,11 @@ constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 constexpr int kSelMax = 64;
 constexpr int kNegInfBits = (int) 0xff800000u;
 
+#if defined(__gfx1101__) || (defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32)
 #define STRATA_SAMPLER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_SAMPLER_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
 
 __device__ __forceinline__ float neg_inf_f32() { return __int_as_float(kNegInfBits); }
 __device__ __forceinline__ float pos_inf_f32() { return __int_as_float(0x7f800000); }
@@ -48,27 +53,60 @@ __device__ __forceinline__ void take_first(float& bv, int& bi, float ov, int oi)
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
-// RX 7800 XT (gfx1101) Wave32 in-register DPP shuffles & reductions (permlanex16 + row_xmask, zero LDS).
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#define STRATA_SAMPLER_DPP_WAVE32 1
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+#define STRATA_SAMPLER_DPP_ROW_XMASK 1
+#else
+#define STRATA_SAMPLER_DPP_ROW_XMASK 0
+#endif
+#else
+#define STRATA_SAMPLER_DPP_WAVE32 0
+#define STRATA_SAMPLER_DPP_ROW_XMASK 0
+#endif
+
+// RX 7800 XT (gfx1101) Wave32 in-register DPP shuffles & reductions (permlanex16 + row_xmask, zero LDS),
+// with __shfl_*_sync fallbacks for CUDA (sm_86 / NVIDIA).
 template <int M>
 __device__ __forceinline__ int shfl_xor_i32(int x) {
+#if STRATA_SAMPLER_DPP_WAVE32
     if constexpr (M == 16) {
         return __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
     } else {
+#if STRATA_SAMPLER_DPP_ROW_XMASK
         static_assert(M == 1 || M == 2 || M == 4 || M == 8, "invalid gfx1101 DPP row_xmask");
         return __builtin_amdgcn_update_dpp(0, x, 0x160 | M, 0xF, 0xF, false);
+#else
+        if constexpr (M == 1) return __builtin_amdgcn_mov_dpp(x, 0xB1, 0xF, 0xF, false);
+        else if constexpr (M == 2) return __builtin_amdgcn_mov_dpp(x, 0x4E, 0xF, 0xF, false);
+        else return __hip_ds_swizzle(x, (M << 10) | 0x1F);
+#endif
     }
+#else
+    return __shfl_xor_sync(kWarpFullMask, x, M);
+#endif
 }
 
 template <int M>
 __device__ __forceinline__ float shfl_xor_f32(float x) {
+#if STRATA_SAMPLER_DPP_WAVE32
     return __int_as_float(shfl_xor_i32<M>(__float_as_int(x)));
+#else
+    return __shfl_xor_sync(kWarpFullMask, x, M);
+#endif
 }
 
 __device__ __forceinline__ int shfl_bcast0_i32(int x) {
+#if STRATA_SAMPLER_DPP_WAVE32
     return __builtin_amdgcn_readfirstlane(x);
+#else
+    return __shfl_sync(kWarpFullMask, x, 0);
+#endif
 }
 
 __device__ __forceinline__ double shfl_bcast0_f64(double x) {
+#if STRATA_SAMPLER_DPP_WAVE32
     int w[2];
     memcpy(w, &x, sizeof(double));
     w[0] = __builtin_amdgcn_readfirstlane(w[0]);
@@ -76,6 +114,9 @@ __device__ __forceinline__ double shfl_bcast0_f64(double x) {
     double out;
     memcpy(&out, w, sizeof(double));
     return out;
+#else
+    return __shfl_sync(kWarpFullMask, x, 0);
+#endif
 }
 
 __device__ __forceinline__ float warp_reduce_max_f32(float v) {
@@ -88,15 +129,33 @@ __device__ __forceinline__ float warp_reduce_max_f32(float v) {
 }
 
 __device__ __forceinline__ void warp_reduce_first_xor(float& bv, int& bi) {
+#if STRATA_SAMPLER_DPP_WAVE32
     take_first(bv, bi, shfl_xor_f32<16>(bv), shfl_xor_i32<16>(bi));
     take_first(bv, bi, shfl_xor_f32<8>(bv), shfl_xor_i32<8>(bi));
     take_first(bv, bi, shfl_xor_f32<4>(bv), shfl_xor_i32<4>(bi));
     take_first(bv, bi, shfl_xor_f32<2>(bv), shfl_xor_i32<2>(bi));
     take_first(bv, bi, shfl_xor_f32<1>(bv), shfl_xor_i32<1>(bi));
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(kWarpFullMask, bv, off);
+        const int oi = __shfl_xor_sync(kWarpFullMask, bi, off);
+        take_first(bv, bi, ov, oi);
+    }
+#endif
 }
 
 __device__ __forceinline__ void warp_reduce_first_down(float& bv, int& bi) {
+#if STRATA_SAMPLER_DPP_WAVE32
     warp_reduce_first_xor(bv, bi);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(kWarpFullMask, bv, off);
+        const int oi = __shfl_down_sync(kWarpFullMask, bi, off);
+        take_first(bv, bi, ov, oi);
+    }
+#endif
 }
 
 // Block-wide argmax reduction to warp 0 lane 0 (returns true on lane 0 of warp 0).
@@ -235,6 +294,68 @@ sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* 
     }
 }
 
+
+#if !defined(__HIPCC__)
+// sm_90+ thread-block cluster greedy argmax (no penalties/bias).
+constexpr int kAmCtas = 8;
+constexpr int kAmThreads = 1024;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define STRATA_AM_CLUSTER 1
+#else
+#define STRATA_AM_CLUSTER 0
+#endif
+
+__global__ void __launch_bounds__(kAmThreads)
+sampler_greedy_cluster_kernel(const float* __restrict__ logits, int n_vocab, int* __restrict__ out) {
+#if STRATA_AM_CLUSTER
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float cv[kAmCtas];
+    __shared__ int ci[kAmCtas];
+    unsigned rank;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
+    const float* l = logits + (size_t) blockIdx.y * n_vocab;
+    float bv = neg_inf_f32();
+    int best = n_vocab;
+    constexpr int S = kAmCtas * kAmThreads;
+    int v = (int) rank * kAmThreads + (int) threadIdx.x;
+    for (; v + 3 * S < n_vocab; v += 4 * S) {
+        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
+        if (x0 > bv) { bv = x0; best = v; }
+        if (x1 > bv) { bv = x1; best = v + S; }
+        if (x2 > bv) { bv = x2; best = v + 2 * S; }
+        if (x3 > bv) { bv = x3; best = v + 3 * S; }
+    }
+    for (; v < n_vocab; v += S) {
+        const float x = l[v];
+        if (x > bv) { bv = x; best = v; }
+    }
+    (void) block_reduce_first(bv, best, n_vocab, sv, si);
+    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+    if (threadIdx.x == 0) {
+        uint64_t a;
+        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
+        *reinterpret_cast<float*>(a) = bv;
+        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
+        *reinterpret_cast<int*>(a) = best;
+    }
+    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+    if (rank != 0) return;
+    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & (kWarpSize - 1));
+    if (warp == 0) {
+        bv = lane < kAmCtas ? cv[lane] : neg_inf_f32();
+        best = lane < kAmCtas ? ci[lane] : n_vocab;
+        warp_reduce_first_down(bv, best);
+        if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
+    }
+#else
+    (void) logits; (void) n_vocab; (void) out;
+    __trap();
+#endif
+}
+#endif  // !__HIPCC__
 
 // Shared Wave32 top_p -> min_p -> temperature -> softmax probability chain.
 // Writes normalized probabilities into `ex[0..n_keep)` and returns `n_keep` in every lane.
@@ -928,8 +1049,51 @@ void launch_draft_penalize_and_split(const char* tag, float* logits, int nv, con
 }  // namespace
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
+#if defined(__HIPCC__)
     (void) logits; (void) n_tokens; (void) n_vocab; (void) out; (void) stream;
     return false;
+#else
+    if (n_tokens <= 0 || n_vocab <= 0) return true;
+    if (n_tokens > 65535) return false;
+    static std::atomic<int> ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    cudaLaunchConfig_t cfg{};
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = kAmCtas;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    cfg.gridDim = dim3(kAmCtas, 1, 1);
+    cfg.blockDim = dim3(kAmThreads, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = (cudaStream_t) stream;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    int st_ok = ok[dev].load(std::memory_order_acquire);
+    if (st_ok == 0) {
+        int major = 0, clusters = 0;
+        cudaFuncAttributes fa{};
+        const bool runs = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 9 &&
+                          cudaFuncGetAttributes(&fa, sampler_greedy_cluster_kernel) == cudaSuccess &&
+                          fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
+                          cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_cluster_kernel, &cfg) ==
+                              cudaSuccess &&
+                          clusters >= 1;
+        cudaGetLastError();
+        st_ok = runs ? 1 : 2;
+        ok[dev].store(st_ok, std::memory_order_release);
+    }
+    if (st_ok != 1) return false;
+    cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+#endif
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -945,8 +1109,17 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
     if (p.greedy || p.temperature <= 0.0f) {
+#if !defined(__HIPCC__)
+        const char* v_multi = std::getenv("STRATA_ARGMAX_MULTI");
+        const bool multi = !v_multi || std::atoi(v_multi) != 0;
+        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+            sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+                logits, n_vocab, history, history_len, p, p.penalty_last_n, out);
+        }
+#else
         sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, history, history_len, p, p.penalty_last_n, out);
+#endif
     } else if (sampled_path() == SampledPath::Old) {
         sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, history, history_len, p, out);

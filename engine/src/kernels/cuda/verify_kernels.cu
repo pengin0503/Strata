@@ -45,20 +45,37 @@ void check(const char* what) {
 }
 
 
-// RX 7800 XT (gfx1101) Wave32 in-register DPP (permlanex16 + row_xmask + row_shr inclusive scan), zero LDS shuffles.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_VK_DPP_W32 1
+#else
+#define STRATA_VK_DPP_W32 0
+#endif
+
+// RX 7800 XT (gfx1101) Wave32 in-register DPP (permlanex16 + row_xmask + row_shr inclusive scan), zero LDS shuffles,
+// with __shfl_*_sync fallbacks for CUDA (sm_86 / NVIDIA).
 template <int O>
 __device__ __forceinline__ int vk_shfl_xor_i32(int v) {
+#if STRATA_VK_DPP_W32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
         return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
     }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ float vk_shfl_xor_f32(float v) {
+#if STRATA_VK_DPP_W32
     return __int_as_float(vk_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
 }
 
 __device__ __forceinline__ float vk_warp_sum_f32(float v) {
@@ -70,8 +87,9 @@ __device__ __forceinline__ float vk_warp_sum_f32(float v) {
     return v;
 }
 
-// Exact Wave32 inclusive prefix sum via in-register DPP row_shr (16-lane half-waves) + readlane(15) carry.
+// Exact Wave32 inclusive prefix sum: in-register DPP row_shr + readlane(15) on gfx1101, __shfl_up_sync on CUDA.
 __device__ __forceinline__ int vk_warp_scan_inclusive_i32(int v, int lane) {
+#if STRATA_VK_DPP_W32
     v += __builtin_amdgcn_update_dpp(0, v, 0x111, 0xf, 0xf, true);  // row_shr:1
     v += __builtin_amdgcn_update_dpp(0, v, 0x112, 0xf, 0xf, true);  // row_shr:2
     v += __builtin_amdgcn_update_dpp(0, v, 0x114, 0xf, 0xf, true);  // row_shr:4
@@ -79,6 +97,14 @@ __device__ __forceinline__ int vk_warp_scan_inclusive_i32(int v, int lane) {
     const int carry = __builtin_amdgcn_readlane(v, 15);
     if (lane >= 16) v += carry;
     return v;
+#else
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, v, d);
+        if (lane >= d) v += up;
+    }
+    return v;
+#endif
 }
 
 }  // namespace
@@ -286,7 +312,15 @@ void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t i
 namespace {
 // the GPU's clock in ns (the same sources as gpu_stamp_kernel)
 __device__ __forceinline__ unsigned long long strata_now_ns() {
-    return wall_clock64() * 10ull;   // gfx1101 constant 100 MHz wall clock -> ns
+    unsigned long long t;
+#if defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;   // gfx1101 constant 100 MHz wall clock -> ns
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    return t;
 }
 
 __global__ void __launch_bounds__(1) wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
@@ -834,6 +868,20 @@ constexpr unsigned kL2PfChunk = 16384;   // bytes one bulk prefetch covers
 // BW-5: one thread per 16 KiB chunk (strided); the hint is asynchronous, so the kernel itself ends in a few microseconds
 // while the L2 fills.  Nothing is read into registers and nothing is written.
 __global__ void __launch_bounds__(128, 4) l2_prefetch_kernel(const L2PrefetchSet s, unsigned total_chunks) {
+#if !defined(__HIPCC__)
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < total_chunks; c += gridDim.x * blockDim.x) {
+        int r = 0;
+        while (r + 1 < s.n && s.first_chunk[r + 1] <= c) ++r;
+        const unsigned long long off = (unsigned long long) (c - s.first_chunk[r]) * kL2PfChunk;
+        const unsigned long long len = (s.bytes[r] - off) < kL2PfChunk ? (s.bytes[r] - off) : kL2PfChunk;
+        const unsigned long long a = s.ptr[r] + off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"((unsigned) len) : "memory");
+#else
+        for (unsigned long long o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
+#endif
+    }
+#else
     // RDNA3 (gfx1101) Infinity Cache (MALL/L2) prefetch: touch one 32-bit word per 128 B cache line
     // via a volatile read-only load without writing anything (bit-exact with prefetch off).
     uint32_t sink = 0;
@@ -850,8 +898,10 @@ __global__ void __launch_bounds__(128, 4) l2_prefetch_kernel(const L2PrefetchSet
     if (sink == 0xdeadbeefu && total_chunks == 0xffffffffu) {
         asm volatile("" : "+v"(sink));
     }
+#endif
 }
 
+#if defined(__HIPCC__)
 // STRATA_L2_PF=2 (opt-in, default OFF): coalesced 128 B cache-line MALL/Infinity Cache prefetch.
 // Adjacent lanes touch consecutive 128 B lines instead of striding 16 KiB apart per thread (bit-exact).
 __global__ void __launch_bounds__(128, 4) l2_prefetch_coalesced_kernel(const L2PrefetchSet s) {
@@ -872,6 +922,7 @@ __global__ void __launch_bounds__(128, 4) l2_prefetch_coalesced_kernel(const L2P
         asm volatile("" : "+v"(sink));
     }
 }
+#endif
 }  // namespace
 
 void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
@@ -886,12 +937,14 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     if (total == 0) return;
     static const int blocks_env = [] { const char* e = std::getenv("STRATA_L2_PF_BLOCKS"); return e != nullptr ? std::atoi(e) : 8; }();
     const unsigned blocks = (unsigned) std::max(1, std::min(blocks_env, 64));
+#if defined(__HIPCC__)
     static const int l2_pf_mode = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
     if (l2_pf_mode == 2) {
         l2_prefetch_coalesced_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s);
         check("l2_prefetch_ranges");
         return;
     }
+#endif
     l2_prefetch_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s, total);
     check("l2_prefetch_ranges");
 }
@@ -942,7 +995,15 @@ __global__ void __launch_bounds__(1) gpu_stamp_kernel(unsigned long long* buf, i
         pdl_trigger();
         pdl_wait();
     }
-    buf[i] = wall_clock64() * 10ull;   // gfx1101 constant 100 MHz wall clock -> ns
+    unsigned long long t;
+#if defined(STRATA_HIP_GFX906)
+    t = wall_clock64() * 40ull;   // gfx906: the wall clock runs at 25 MHz (hipDeviceAttributeWallClockRate) -> ns
+#elif defined(__HIPCC__)
+    t = wall_clock64() * 10ull;   // gfx10.3 / gfx11 / gfx12: a constant 100 MHz counter, in ns
+#else
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    buf[i] = t;
 }
 }  // namespace
 namespace {
@@ -986,7 +1047,88 @@ bool& pdl_scope() {
 }
 
 bool pdl_supported() {
-    return false;   // RX 7800 XT / HIP exclusive (no CUDA sm_90 PDL)
+#if defined(__HIPCC__) || !defined(CUDART_VERSION) || CUDART_VERSION < 12030
+    return false;   // HIP; or a CUDA runtime without the capture-dependency query pdl_launch_ok needs
+#else
+    // per device (a layer split runs on several): 1 = runs, 2 = does not.  sm_90+ (the card's, or STRATA_EMULATE_CC's),
+    // and code built for it: on a build with only older code the driver JIT-compiles PTX without griddepcontrol.
+    static std::atomic<int> state[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    int s = state[dev].load(std::memory_order_relaxed);
+    if (s == 0) {
+        // STRATA_DF_PDL: 1 / 2 = on for every window graph, 0 = off; unset = on for a compute capability 12.0 card (STRATA_SM120_PERF=0 turns
+        // that off), where the verifier asks for it for the all-resident graph only (BW-MEASURE, E21: +0.3..+0.5% decode there, bit-identical;
+        // -1.6% .. -4.5% in the doorbell graph of a partly resident cache)
+        static const int env_mode = env_tristate("STRATA_DF_PDL");
+        int major = 0, minor = 0;
+        cudaFuncAttributes fa{};
+        const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        const bool env_on = env_mode == 1 || (env_mode < 0 && on_attr && strata::sm12x_default(major, minor, strata::kGb10DfPdl));
+        const bool on = env_on && on_attr &&
+                        strata::cc_major_of(major) >= 9 &&
+                        cudaFuncGetAttributes(&fa, gpu_stamp_kernel<true>) == cudaSuccess && fa.ptxVersion >= 90 &&
+                        fa.binaryVersion >= 90;
+        cudaGetLastError();
+        s = on ? 1 : 2;
+        state[dev].store(s, std::memory_order_relaxed);
+    }
+    return s == 1;
+#endif
 }
+
+#if !defined(__HIPCC__)
+bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12030
+    (void) kernel; (void) stream;
+    return false;
+#else
+    // the kernel's own code is sm_90+ (each kernel checked once per device: its PTX, or a JIT from older PTX, decides)
+    {
+        static std::mutex mu;
+        static std::vector<std::pair<std::pair<const void*, int>, bool>> seen;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+        std::lock_guard<std::mutex> lock(mu);
+        bool found = false, ok = false;
+        for (const auto& e : seen)
+            if (e.first.first == kernel && e.first.second == dev) { found = true; ok = e.second; break; }
+        if (!found) {
+            cudaFuncAttributes fa{};
+            ok = cudaFuncGetAttributes(&fa, kernel) == cudaSuccess && fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
+            cudaGetLastError();
+            seen.push_back({{kernel, dev}, ok});
+        }
+        if (!ok) return false;
+    }
+    // every node the next captured node will depend on is a kernel (CUDA allows a programmatic edge only between two
+    // kernel nodes): never after a memcpy, memset, host or event node.  A join of branches gives several kernels, a
+    // programmatic edge from each; STRATA_DF_PDL=2 allows a single predecessor only.
+    static const int mode = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v ? std::atoi(v) : 1; }();
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaGraphNode_t* deps = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    size_t n = 0;
+#if CUDART_VERSION >= 13000
+    const cudaError_t e = cudaStreamGetCaptureInfo(stream, &status, nullptr, nullptr, &deps, &edges, &n);
+#else
+    const cudaError_t e = cudaStreamGetCaptureInfo_v3(stream, &status, nullptr, nullptr, &deps, &edges, &n);
+#endif
+    if (e != cudaSuccess) { cudaGetLastError(); return false; }
+    if (status != cudaStreamCaptureStatusActive || n == 0 || deps == nullptr) return false;
+    if (mode == 2 && n != 1) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (edges != nullptr && (edges[i].type != cudaGraphDependencyTypeDefault || edges[i].from_port != 0 ||
+                                 edges[i].to_port != 0))
+            return false;
+        cudaGraphNodeType type;
+        if (cudaGraphNodeGetType(deps[i], &type) != cudaSuccess) { cudaGetLastError(); return false; }
+        if (type != cudaGraphNodeTypeKernel) return false;
+    }
+    return true;
+#endif
+}
+#endif
 
 }  // namespace strata::kernels

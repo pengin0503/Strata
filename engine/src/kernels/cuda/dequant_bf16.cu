@@ -5,12 +5,23 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(__HIP_PLATFORM_AMD__)
+#include "strata/core/tc_sm75.hpp"
+#include "strata/core/defaults_026.hpp"
+#include "strata/core/sm120_series.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "dequant_bf16 requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_DEQ_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_DEQ_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
 #include <cstdint>
@@ -178,7 +189,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
 /// same arithmetic, the same order), only the stores are wider; the Turing build measured this kernel at 18% of the
 /// row's bandwidth.  (0.1.42's Q8_0 kernel below already writes coalesced and is left as it is.)
 template <int TYPE, typename T, bool VEC>
-__global__ void __launch_bounds__(256, 2) dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
+__global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 2) dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
                                int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= rows * groups_per_row) return;
@@ -273,7 +284,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
     }
 }
 template <int TYPE, typename T>
-__global__ void __launch_bounds__(256, 4) dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
+__global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 4) dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
                                     uint32_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;   // launch(): 4 * rows * groups_per_row < 2^31
     const uint32_t g = i >> 2, r = g / groups_per_row, gi = g - r * groups_per_row;
@@ -287,6 +298,7 @@ __global__ void __launch_bounds__(256, 4) dequant_wide_kernel(const uint8_t* __r
 }
 bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
 std::atomic<int> g_dequant_wide{-1};   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
+#if defined(__HIPCC__)
 bool hip_dequant_wide_env() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HIP_DEQUANT_WIDE");
@@ -294,6 +306,7 @@ bool hip_dequant_wide_env() {
     }();
     return on;
 }
+#endif
 bool dequant_wide_on() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_DEQUANT_WIDE");
@@ -302,16 +315,55 @@ bool dequant_wide_on() {
     const int mode = g_dequant_wide.load(std::memory_order_acquire);
     if (mode >= 0) return mode != 0;
     if (env >= 0) return env != 0;
+#if defined(__HIPCC__)
     return hip_dequant_wide_env();
+#else
+    // 0 unknown, 1 no, 2 yes: sm_61 (measured on a Tesla P40), sm_86 (RTX 3060 / A4000, 0.1.45: short-prompt TTFT -12..-17%,
+    // bitwise) and sm_80 (CMP 170HX: a 3,259-token prompt 857 -> 792 ms of GPU time, prompts +4-7%, bitwise)
+    static std::atomic<int> per_dev[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int st_d = per_dev[dev].load(std::memory_order_acquire);
+    if (st_d == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        // sm_80 is the 0.2.7 addition (#3779): STRATA_DEFAULTS=026 gives it the per-group kernels again, as 0.2.6 had
+        st_d = (major == 6 && minor == 1) || (major == 8 && minor == 6) ||
+               (major == 8 && minor == 0 && strata::sm80_default_on(nullptr, strata::qwen_defaults_026())) ? 2 : 1;
+        per_dev[dev].store(st_d, std::memory_order_release);
+    }
+    return st_d == 2;
+#endif
 }
 bool dequant_vec_on() {
+#if defined(__HIPCC__)
     return hip_dequant_wide_env();
+#else
+    static std::atomic<int> vec_dev[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int st_v = vec_dev[dev].load(std::memory_order_acquire);
+    if (st_v == 0) {
+        int cmaj = 0, cmin = 0;
+        bool ok = false;
+        if (cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            ok = strata::core::tc_sm75_enabled(cmaj, cmin);
+        } else {
+            (void) cudaGetLastError();
+        }
+        st_v = ok ? 2 : 1;
+        vec_dev[dev].store(st_v, std::memory_order_release);
+    }
+    return st_v == 2;
+#endif
 }
 
 // Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
 // bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
 template <typename T>
-__global__ void __launch_bounds__(256, 4) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
+__global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 4) dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
                                     int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t gpr = (uint32_t) groups_per_row;
@@ -334,7 +386,7 @@ __global__ void __launch_bounds__(256, 4) dequant_q8_0_kernel(const uint8_t* __r
 }
 
 template <typename T, bool VEC_OUT>
-__global__ void __launch_bounds__(256, 4) dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
+__global__ void STRATA_DEQ_LAUNCH_BOUNDS(256, 4) dequant_q8_0_packed_kernel(const int8_t* __restrict__ qs, const __half* __restrict__ dpl,
                                            int64_t row0, int64_t rows, int64_t cols, int64_t groups_per_row,
                                            int64_t ld, T* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;

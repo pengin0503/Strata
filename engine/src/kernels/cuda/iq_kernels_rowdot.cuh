@@ -7,9 +7,11 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels_rowdot.cuh requires Wav
 #endif
 
 __device__ __forceinline__ void rowdot_sync_lds() {
-#if defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     iq_sync_lds();
 #endif
@@ -17,13 +19,13 @@ __device__ __forceinline__ void rowdot_sync_lds() {
 
 template<int O>
 __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     else
         return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x160 + O, 0xF, 0xF, false));
 #else
-    return __shfl_xor_sync(0xffffffffull, v, O);
+    return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
 }
 template<int START_OFF>
@@ -46,13 +48,13 @@ __device__ __forceinline__ float iq_dpp_max_f32(float v) {
 }
 template<int O>
 __device__ __forceinline__ uint32_t iq_shfl_xor_u32(uint32_t v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16)
         return (uint32_t) __builtin_amdgcn_permlanex16((int) v, (int) v, 0x76543210u, 0xfedcba98u, false, false);
     else
         return (uint32_t) __builtin_amdgcn_mov_dpp((int) v, 0x160 + O, 0xF, 0xF, false);
 #else
-    return __shfl_xor_sync(0xffffffffull, v, O);
+    return __shfl_xor_sync(0xffffffffu, v, O);
 #endif
 }
 template<int O>
@@ -62,20 +64,31 @@ __device__ __forceinline__ uint64_t iq_dpp_sum_u64_step(uint64_t h) {
     return h + (((uint64_t) hi << 32) | (uint64_t) lo);
 }
 __device__ __forceinline__ uint64_t iq_dpp_sum_u64(uint64_t h) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     h = iq_dpp_sum_u64_step<16>(h);
     h = iq_dpp_sum_u64_step<8>(h);
     h = iq_dpp_sum_u64_step<4>(h);
     h = iq_dpp_sum_u64_step<2>(h);
     h = iq_dpp_sum_u64_step<1>(h);
     return h;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) h += __shfl_xor_sync(0xffffffffu, h, o);
+    return h;
+#endif
 }
 
-// Lock-free atomic per-device property cache for ROCm/HIP (gfx1101).
+// Lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).
 struct IqDevProps {
     std::atomic<int> state{0};  // 0 = uninit, 1 = populating, 2 = valid, 3 = failed
     int major = 0;
     int minor = 0;
+#if defined(__HIPCC__)
     char gcn_arch[64] = {};
+#else
+    size_t smem_sm = 0;
+    size_t smem_reserved = 0;
+#endif
 };
 const IqDevProps* iq_dev_props(int dev) noexcept {
     if (dev < 0 || dev >= 64) return nullptr;
@@ -87,6 +100,7 @@ const IqDevProps* iq_dev_props(int dev) noexcept {
     int expected = 0;
     if (e.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
         bool ok = true;
+#if defined(__HIPCC__)
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
             e.major = p.major;
@@ -96,6 +110,25 @@ const IqDevProps* iq_dev_props(int dev) noexcept {
             (void) cudaGetLastError();
             ok = false;
         }
+#else
+        int maj = 0, mnr = 0, sm = 0, res = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            e.major = maj;
+            e.minor = mnr;
+            if (cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess && sm > 0)
+                e.smem_sm = (size_t) sm;
+            else
+                (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess && res > 0)
+                e.smem_reserved = (size_t) res;
+            else
+                (void) cudaGetLastError();
+        } else {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+#endif
         e.state.store(ok ? 2 : 3, std::memory_order_release);
         return ok ? &e : nullptr;
     }
@@ -601,10 +634,19 @@ struct IqGridWords {
 // #778: `__shared__ alignas(16)` does not compile for gfx1030 (HIP); the attribute after the declarator does, but nvcc
 // with MSVC as host does not take it.  Same layout either way.  #5795 / #5518: the int4 staging arrays of the expdec kernels
 // take the same form (ROCm 6.4 and Fedora's ROCm stopped there).
+#if defined(__HIPCC__)
 #define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ T name[__VA_ARGS__] __attribute__((aligned(16)))
+#else
+#define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ alignas(16) T name[__VA_ARGS__]
+#endif
 #define STRATA_SHARED_ALIGN16_U32(name, ...) STRATA_SHARED_ALIGN16(uint32_t, name, __VA_ARGS__)
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_IQ_MMVQ_MULTI_BOUNDS __launch_bounds__(128, 4)
+#else
+#define STRATA_IQ_MMVQ_MULTI_BOUNDS __launch_bounds__(128)
+#endif
 template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>, bool EXACT_N = false>
-__global__ void __launch_bounds__(128, 4) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+__global__ void STRATA_IQ_MMVQ_MULTI_BOUNDS mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
                                                          int n_in, int n_out, int ncols) {
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);

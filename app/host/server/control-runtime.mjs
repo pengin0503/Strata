@@ -39,7 +39,7 @@ export function updatedControlDirectory({ env = process.env, platform = process.
   try {
     const base = components ?? componentsDirectory({ env, platform });
     const pointer = JSON.parse(readFileSync(join(base, 'control', 'active.json'), 'utf8').replace(/^﻿/, ''));
-    if (typeof pointer?.folder !== 'string' || !/^[\w.+-]+$/.test(pointer.folder)) return null;
+    if (typeof pointer?.folder !== 'string' || !/^[\w.+-]+$/.test(pointer.folder) || pointer.folder === '.' || pointer.folder === '..' || pointer.folder.includes('..')) return null;
     return { dir: join(base, 'control', pointer.folder), version: typeof pointer.version === 'string' ? pointer.version : null };
   } catch { return null; }
 }
@@ -153,6 +153,8 @@ const BOOT = {
 /** Run one CLI command of Control (or, with `boot`, one of its modules). Resolves { code, json, text, stderr }; rejects only if it cannot start or times out. */
 export function runCli(control, args, { env = process.env, timeoutMs = 60_000, spawnProcess = spawn, components, acquire = false, onLine = null, signal = null, boot = null, track = null } = {}) {
   return new Promise((resolveRun, reject) => {
+    if (boot && !Object.hasOwn(BOOT, boot)) return reject(new ControlError(`Unknown Control module: ${boot}`, { code: 'control_invalid' }));
+    const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60_000;
     const child = spawnProcess(control.python, boot ? ['-c', BOOT[boot], ...args] : [control.cli, ...args], {
       cwd: control.dir, windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'],
       env: controlEnvironment(control, { env, acquire, ...(components ? { components } : {}) }),
@@ -167,18 +169,22 @@ export function runCli(control, args, { env = process.env, timeoutMs = 60_000, s
     const finish = (fn, value) => { if (done) return; done = true; clearTimeout(alarm); signal?.removeEventListener('abort', onAbort); fn(value); };
     const alarm = setTimeout(() => {
       endChild(child);
-      finish(reject, new ControlError(`Strata Control did not answer within ${Math.round(timeoutMs / 1000)} s (${args.slice(0, 2).join(' ')}).`, { code: 'control_timeout' }));
-    }, timeoutMs);
+      finish(reject, new ControlError(`Strata Control did not answer within ${Math.round(safeTimeoutMs / 1000)} s (${args.slice(0, 2).join(' ')}).`, { code: 'control_timeout' }));
+    }, safeTimeoutMs);
     alarm.unref?.();
     child.stdout.on('data', c => {
-      out += c; if (out.length > 4_000_000) endChild(child);
+      if (out.length <= 4_000_000) out += c;
+      if (out.length > 4_000_000) endChild(child);
       if (onLine) {                                       // JSON lines (--output jsonl): each complete line is one event
         pending += c;
+        if (pending.length > 1_000_000) pending = pending.slice(-500_000);
         let at;
         while ((at = pending.indexOf('\n')) >= 0) {
           const line = pending.slice(0, at).trim(); pending = pending.slice(at + 1);
           if (!line.startsWith('{')) continue;
-          try { const ev = JSON.parse(line); if (ev && typeof ev === 'object' && !Array.isArray(ev)) onLine(ev); } catch { /* not an event */ }
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+          if (ev && typeof ev === 'object' && !Array.isArray(ev)) { try { onLine(ev); } catch { /* callback must not break stream */ } }
         }
       }
     });
@@ -202,7 +208,7 @@ export function runCli(control, args, { env = process.env, timeoutMs = 60_000, s
 /** Control's exit 7 means two things: an engine is serving, or another update holds the update lock (strata_control/updater.py update_lock). The lock is told by its text. */
 export const UPDATE_LOCK_HELD = /another update is already running/i;
 const failure = (result, fallback) => {
-  const message = result.json?.error?.message ?? result.json?.error ?? result.json?.notice ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || fallback);
+  const message = result.json?.error?.message ?? result.json?.error ?? result.json?.notice ?? (String(result?.stderr ?? '').split(/\r?\n/).filter(Boolean).pop() || fallback);
   return new ControlError(message, { exitCode: result.code, output: result.json, ...(UPDATE_LOCK_HELD.test(String(message)) ? { code: 'update_busy' } : {}) });
 };
 
@@ -273,7 +279,8 @@ export function createControl({ control = findControl(), env = process.env, run 
       for (const child of running) end(child);
       const gone = child => new Promise(resolve => { if (child.exitCode != null || child.signalCode != null) resolve(); else child.once('close', resolve); });
       let timer;
-      await Promise.race([Promise.all(running.map(gone)), new Promise(resolve => { timer = setTimeout(resolve, waitMs); timer.unref?.(); })]);
+      const safeWait = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 5000;
+      await Promise.race([Promise.all(running.map(gone)), new Promise(resolve => { timer = setTimeout(resolve, safeWait); timer.unref?.(); })]);
       clearTimeout(timer);
       return running.length;
     },
@@ -308,8 +315,10 @@ export function createControl({ control = findControl(), env = process.env, run 
             if (result.json?.ok) return result.json;
             throw failure(result, 'The update check failed.');
           } catch (error) {
-            if (error?.code !== 'update_busy' || tries >= Math.ceil(lockWaitMs / lockPollMs)) throw error;
-            await sleep(lockPollMs);
+            const safePollMs = Number.isFinite(lockPollMs) && lockPollMs > 0 ? lockPollMs : 1_000;
+            const safeWaitMs = Number.isFinite(lockWaitMs) && lockWaitMs >= 0 ? lockWaitMs : 30_000;
+            if (error?.code !== 'update_busy' || tries >= Math.ceil(safeWaitMs / safePollMs)) throw error;
+            await sleep(safePollMs);
           }
         }
       })().finally(() => checksInFlight.delete(key));
@@ -389,7 +398,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(args, { timeoutMs: 24 * 3600_000, onLine: onEvent ?? (() => {}) });
       if (result.json?.ok && result.json.event === 'result') return result.json;
       const error = result.json?.error;
-      throw Object.assign(new ControlError(error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The models could not be moved.'), { exitCode: result.code, output: result.json }), { code: error?.code ?? 'move_failed', details: error?.details ?? '' });
+      throw Object.assign(new ControlError(error?.message ?? (String(result?.stderr ?? '').split(/\r?\n/).filter(Boolean).pop() || 'The models could not be moved.'), { exitCode: result.code, output: result.json }), { code: error?.code ?? 'move_failed', details: error?.details ?? '' });
     },
     /** A move of the models folder that the last run left unfinished (`strata models move --status`): null, or {state, from, to, bytes}. */
     async interruptedModelsMove(dataFolder) {
@@ -403,7 +412,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(args, { timeoutMs: 24 * 3600_000, onLine: onEvent ?? (() => {}) });
       if (result.json?.ok && result.json.event === 'result') return result.json;
       const error = result.json?.error;
-      throw Object.assign(new ControlError(error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The models could not be moved.'), { exitCode: result.code, output: result.json }), { code: error?.code ?? 'move_failed', details: error?.details ?? '' });
+      throw Object.assign(new ControlError(error?.message ?? (String(result?.stderr ?? '').split(/\r?\n/).filter(Boolean).pop() || 'The models could not be moved.'), { exitCode: result.code, output: result.json }), { code: error?.code ?? 'move_failed', details: error?.details ?? '' });
     },
     /** "Leave it": keep the old folder, remove the partial copies in the new one. */
     async leaveModelsMove(dataFolder, { installDir = null } = {}) {
@@ -426,7 +435,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       const args = ['drafting', 'fetch', '--config', configPath, ...(mode ? ['--mode', mode] : []), ...(noSplit ? ['--no-split'] : []), ...(unloading ? ['--engines-unloading'] : []), '--if-needed', ...(throttle ? ['--throttle'] : []), '--output', 'jsonl'];
       const result = await call(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
       if (result.json?.ok) return result.json;
-      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The DFlash2 drafter could not be downloaded.'), { exitCode: result.code, output: result.json }), { code: 'drafting_failed' });
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (String(result?.stderr ?? '').split(/\r?\n/).filter(Boolean).pop() || 'The DFlash2 drafter could not be downloaded.'), { exitCode: result.code, output: result.json }), { code: 'drafting_failed' });
     },
     /**
      * The all-cards split engine for the run config the app is about to start (`strata split-engine apply`, the step `strata launch` does itself): Control checks the rule, the
@@ -449,7 +458,7 @@ export function createControl({ control = findControl(), env = process.env, run 
         ...(hardware?.vram_gb != null ? ['--vram-gb', String(hardware.vram_gb)] : []), ...(hardware?.make ? ['--make', String(hardware.make)] : []), ...(hardware?.arch != null ? ['--arch', String(hardware.arch)] : [])];
       const result = await call(args, { timeoutMs: 3 * 3600_000, acquire: true, boot: 'pictures', onLine: onEvent ?? (() => {}), signal });
       if (result.json?.ok) return result.json;
-      throw Object.assign(new ControlError(result.json?.error?.message ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The picture files could not be downloaded.'), { exitCode: result.code, output: result.json }), { code: result.json?.error?.code ?? 'failed' });
+      throw Object.assign(new ControlError(result.json?.error?.message ?? (String(result?.stderr ?? '').split(/\r?\n/).filter(Boolean).pop() || 'The picture files could not be downloaded.'), { exitCode: result.code, output: result.json }), { code: result.json?.error?.code ?? 'failed' });
     },
     async saveProfile(name, configPath) {
       const listed = await call(['profile', 'list', '--output', 'json'], { timeoutMs: 20_000 });
@@ -463,7 +472,9 @@ export function createControl({ control = findControl(), env = process.env, run 
     // The app owns the engines it starts: `--die-with-pid` makes the owner stop its engine (drained) when this host is
     // gone, however the host ended (a crash, a kill, the shell's death). A Terminal's `runtime start` has no such tie.
     async start(name, { waitSeconds = 300, dieWithPid = process.pid, drainSeconds = 15 } = {}) {
-      const result = await call(['runtime', 'start', '--profile', name, '--wait', String(waitSeconds), '--shutdown-timeout', String(drainSeconds), ...(dieWithPid ? ['--die-with-pid', String(dieWithPid)] : []), '--output', 'json'], { timeoutMs: (waitSeconds + 60) * 1000 });
+      const safeWait = Number.isFinite(Number(waitSeconds)) && Number(waitSeconds) > 0 ? Number(waitSeconds) : 300;
+      const safeDrain = Number.isFinite(Number(drainSeconds)) && Number(drainSeconds) >= 0 ? Number(drainSeconds) : 15;
+      const result = await call(['runtime', 'start', '--profile', name, '--wait', String(safeWait), '--shutdown-timeout', String(safeDrain), ...(dieWithPid ? ['--die-with-pid', String(dieWithPid)] : []), '--output', 'json'], { timeoutMs: (safeWait + 60) * 1000 });
       if (result.code !== 0 || !result.json?.ok) throw failure(result, 'The engine did not start.');
       return result.json;
     },
@@ -486,7 +497,8 @@ export function createControl({ control = findControl(), env = process.env, run 
       return result.json ?? { ok: false, state: 'unknown', error: result.stderr };
     },
     async stop(name, { waitSeconds = 120 } = {}) {
-      const result = await call(['runtime', 'stop', '--profile', name, '--wait', String(waitSeconds), '--output', 'json'], { timeoutMs: (waitSeconds + 60) * 1000 });
+      const safeWait = Number.isFinite(Number(waitSeconds)) && Number(waitSeconds) > 0 ? Number(waitSeconds) : 120;
+      const result = await call(['runtime', 'stop', '--profile', name, '--wait', String(safeWait), '--output', 'json'], { timeoutMs: (safeWait + 60) * 1000 });
       // an instance that is not running is already stopped
       if (result.code !== 0 && !/not running|no owner|stopped|absent|no managed/i.test(JSON.stringify(result.json ?? result.stderr))) throw failure(result, 'The engine did not stop.');
       return result.json;

@@ -129,7 +129,7 @@ struct HipSplit<12> {
             sumf_d = fmaf(d8, static_cast<float>(dot1 * static_cast<int>(r.sc[i])), sumf_d);
             if (q8_sub == 0) sumf_m = fmaf(__high2float(bi->ds), static_cast<float>(r.m[i]), sumf_m);
         }
-        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+        return fmaf(r.dm.x, sumf_d, -r.dm.y * sumf_m);
     }
 };
 
@@ -196,7 +196,7 @@ struct HipSplit<13> {
             sumf_d = fmaf(d8, static_cast<float>(dot1 * static_cast<int>(r.sc[i])), sumf_d);
             if (q8_sub == 0) sumf_m = fmaf(__high2float(bi->ds), static_cast<float>(r.m[i]), sumf_m);
         }
-        return r.dm.x * sumf_d - r.dm.y * sumf_m;
+        return fmaf(r.dm.x, sumf_d, -r.dm.y * sumf_m);
     }
 };
 
@@ -454,20 +454,25 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_dp4a_mmvq_r2_kernel(
         const int iqs = S::step * (k % S::ipb);
         const block_q8_1* bx = X + kbx * (S::qk / 32);
         const typename S::W rw0 = S::load(wr0, kbx, iqs, S::has_grid ? sgrid : nullptr);
-        const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
         if constexpr (USE_DSY && (TY == 12 || TY == 13)) {
             acc0 += S::apply_dsy(rw0, bx, iqs);
-            if (has_r1) acc1 += S::apply_dsy(rw1, bx, iqs);
+            if (has_r1) {
+                const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+                acc1 += S::apply_dsy(rw1, bx, iqs);
+            }
         } else {
             acc0 += S::apply(rw0, bx, iqs);
-            if (has_r1) acc1 += S::apply(rw1, bx, iqs);
+            if (has_r1) {
+                const typename S::W rw1 = S::load(wr1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+                acc1 += S::apply(rw1, bx, iqs);
+            }
         }
     }
     const float v0 = hip_wsum32(acc0) * global_scale;
-    const float v1 = hip_wsum32(acc1) * global_scale;
-    if (lane == 0) {
-        Y[row0] = v0;
-        if (has_r1) Y[row0 + 1] = v1;
+    if (lane == 0) Y[row0] = v0;
+    if (has_r1) {
+        const float v1 = hip_wsum32(acc1) * global_scale;
+        if (lane == 0) Y[row0 + 1] = v1;
     }
 }
 
@@ -608,6 +613,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_exp8_gu_fused_kernel(
         if (e0 >= e1) continue;
 
         const auto* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
         const float s_gate = (TG == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[0] : 1.0f;
         const float s_up   = (TG == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[1] : 1.0f;
 
@@ -712,7 +718,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
     const int n_items = nb * S::ipb;
     const int nrow = static_cast<int>(L.n_embd);
     const auto* sh = reinterpret_cast<const block_q8_1*>(sh_raw);
-    const bool use_sub8 = (n_items == 16 || n_items == 20 || n_items == 40);
+    const bool use_sub8 = (n_items == 8 || n_items == 16 || n_items == 20 || n_items == 24 || n_items == 40);
 
     bool first_chunk = true;
     for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
@@ -721,6 +727,7 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
         if (e0 >= e1) continue;
 
         const auto* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        if (!blob) continue;
         const float sd = (TD == 40 && L.tail_off != 0u) ? reinterpret_cast<const float*>(blob + L.tail_off)[2] : 1.0f;
 
         for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
@@ -787,21 +794,27 @@ __global__ void STRATA_DP4A_LAUNCH_BOUNDS(256, 2) hip_down_lds_kernel(
                             const int kbx = k / S::ipb;
                             const int iqs = S::step * (k % S::ipb);
                             const typename S::W rw0 = S::load(w0, kbx, iqs, S::has_grid ? sgrid : nullptr);
-                            const typename S::W rw1 = S::load(w1, kbx, iqs, S::has_grid ? sgrid : nullptr);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
                                 const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk / 32);
                                 s0[j] += S::apply(rw0, xk, iqs);
-                                s1[j] += S::apply(rw1, xk, iqs);
+                            }
+                            if (two) {
+                                const typename S::W rw1 = S::load(w1, kbx, iqs, S::has_grid ? sgrid : nullptr);
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sh + static_cast<std::size_t>(j) * hb + kbx * (S::qk / 32);
+                                    s1[j] += S::apply(rw1, xk, iqs);
+                                }
                             }
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
                             const float a = hip_wsum32(s0[j]) * sd;
-                            const float b = hip_wsum32(s1[j]) * sd;
-                            if (lane == 0) {
-                                out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r0] = a;
-                                if (two) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r1] = b;
+                            if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r0] = a;
+                            if (two) {
+                                const float b = hip_wsum32(s1[j]) * sd;
+                                if (lane == 0) out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r1] = b;
                             }
                         }
                     };
@@ -852,7 +865,7 @@ bool hip_unsloth_exp8_gu_fused(const HipExpertLayout& L, const unsigned long lon
                                const void* x_q8_1, void* h_q8_1, void* stream) {
     // CRITICAL GUARD: Hadamard-folded down weights MUST NOT fuse SwiGLU+q8_1 directly without rotation!
     if (L.had_block != 0) return false;
-    if (cap_groups <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
+    if (cap_groups <= 0 || L.n_embd <= 0 || (L.n_embd % 32) != 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     if (hip_quant_row_bytes(L.gu_type, L.n_embd) == 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_tok || !x_q8_1 || !h_q8_1) return false;
 
@@ -902,7 +915,7 @@ bool hip_unsloth_down_lds(const HipExpertLayout& L, const unsigned long long* gr
                           const int32_t* grp_start, const int32_t* n_groups,
                           const int32_t* ent_dst, int64_t cap_groups,
                           const void* h_q8_1, float* out, void* stream) {
-    if (cap_groups <= 0 || L.n_embd <= 0 || L.n_ff <= 0) return false;
+    if (cap_groups <= 0 || L.n_embd <= 0 || L.n_ff <= 0 || (L.n_ff % 32) != 0) return false;
     if (hip_quant_row_bytes(L.d_type, L.n_ff) == 0u) return false;
     if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !h_q8_1 || !out) return false;
 

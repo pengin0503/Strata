@@ -21,10 +21,12 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Callable, Mapping, NamedTuple, Optional, Sequence
 
 
@@ -205,7 +207,11 @@ def choose_safe_prefill_chunk(
     else `32` (with an explicit warning in all fallback cases, noting OOM risk
     if even `ws_fn(32)` exceeds `headroom_bytes`).
     """
-    if isinstance(headroom_bytes, bool) or headroom_bytes < 0:
+    if (
+        isinstance(headroom_bytes, bool)
+        or (isinstance(headroom_bytes, float) and not math.isfinite(headroom_bytes))
+        or headroom_bytes < 0
+    ):
         raise ValueError("headroom_bytes must be non-negative")
 
     ws_128 = ws_fn(128)
@@ -508,18 +514,20 @@ def _discover_build_files(repo_root: Path) -> list[Path]:
     return found
 
 
+_SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "build"})
+
+
 def _discover_ledger_files(repo_root: Path) -> list[Path]:
     found: list[Path] = []
-    for path in sorted(repo_root.rglob("*")):
-        if not path.is_file():
-            continue
-        if any(part in {".git", "__pycache__", ".venv", "venv", "build"} for part in path.parts):
-            continue
-        lower = path.name.lower()
-        if (lower.endswith(".md") or lower.endswith(".txt")) and (
-            "ledger" in lower or "snapshot" in lower
-        ):
-            found.append(path)
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for fname in sorted(filenames):
+            lower = fname.lower()
+            if (lower.endswith(".md") or lower.endswith(".txt")) and (
+                "ledger" in lower or "snapshot" in lower
+            ):
+                found.append(Path(dirpath) / fname)
+    found.sort()
     return found
 
 
@@ -581,7 +589,19 @@ def _apply_transform_to_file(
             details=f"dry-run: {details}",
         )
 
-    file_path.write_text(updated, encoding="utf-8")
+    orig_mode = file_path.stat().st_mode
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(file_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+            tmp_f.write(updated)
+        os.chmod(tmp_name, orig_mode)
+        os.replace(tmp_name, file_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return PatchResult(
         item=item,
         path=rel,

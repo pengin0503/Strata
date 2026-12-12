@@ -1,6 +1,6 @@
 // Extracted from mix_main.cpp (MixRuntime chunked prefill pipeline).
     void prefill_chunks(const int32_t* ids, int total_n, int max_chunk) {
-        if (total_n <= 0) return;
+        if (!ids || total_n <= 0) return;
         static const bool env_dyn_ubatch = []() {
             const char* v = std::getenv("STRATA_MIX_DYNAMIC_UBATCH");
             return v && std::atoi(v) != 0;
@@ -206,9 +206,9 @@
         std::vector<uint32_t> h_ple_rows_buf[2];
         h_ple_rows_buf[0].resize(C * 16);
         if (use_pf_async_ple) h_ple_rows_buf[1].resize(C * 16);
-        int exp_cnt[kNExp];
-        int exp_off[kNExp + 1];
-        int exp_cur[kNExp];
+        alignas(64) int exp_cnt[kNExp];
+        alignas(64) int exp_off[kNExp + 1];
+        alignas(64) int exp_cur[kNExp];
 
         static const bool use_wmma_64x32 = []() {
             const char* v = std::getenv("STRATA_MIX_WMMA_64X32");
@@ -248,16 +248,14 @@
             strata::kernels::mix_bf16_to_f16_f32(d_w_bf16, p_w_bf16, N_out * K_in, stream);
             f16_gemm(p_w_bf16, d_in_f32, d_out_f32, M_rows, N_out, K_in);
         };
+        constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
+        constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
         auto mad1_gemm = [&](const strata::core::Mix1Mad1Matrix& m, const float* d_in_f32, float* d_out_f32, int M_rows) {
-            constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
-            constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
             strata::kernels::mix_mad1_dequant_to_f16_f32(
                 m.d_codes, m.d_scale, p_w_bf16, m.N, m.K, m.bits, m.group_bf16, kMadA, kMadB, stream);
             f16_gemm(p_w_bf16, d_in_f32, d_out_f32, M_rows, m.N, m.K);
         };
         auto mad1_gemm_pre = [&](const strata::core::Mix1Mad1Matrix& m, const uint16_t* d_in_f16, float* d_out_f32, int M_rows) {
-            constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
-            constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
             strata::kernels::mix_mad1_dequant_to_f16_f32(
                 m.d_codes, m.d_scale, p_w_bf16, m.N, m.K, m.bits, m.group_bf16, kMadA, kMadB, stream);
             f16_gemm_pre(p_w_bf16, d_in_f16, d_out_f32, M_rows, m.N, m.K);
@@ -268,19 +266,27 @@
             if (!d_A_f16 || !d_B_f16 || R <= 0 || scale == 0.0f) return;
             strata::kernels::mix_f32_to_f16_f32(d_in_f32, p_x_bf16, M_rows * K_in, stream);
             const float a1 = 1.0f, b0 = 0.0f, b1 = 1.0f;
-            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+            hipblasStatus_t st0 = hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                           R, M_rows, K_in, &a1,
                           d_A_f16, HIP_R_16F, K_in,
                           p_x_bf16, HIP_R_16F, K_in, &b0,
                           p_lora_z, HIP_R_32F, R,
                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            if (st0 != HIPBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "ERROR: hipblasGemmEx(LoRA A) failed (%d)\n", static_cast<int>(st0));
+                std::exit(1);
+            }
             strata::kernels::mix_f32_to_f16_f32(p_lora_z, p_lora_z16, M_rows * R, stream);
-            hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+            hipblasStatus_t st1 = hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
                           N_out, M_rows, R, &scale,
                           d_B_f16, HIP_R_16F, R,
                           p_lora_z16, HIP_R_16F, R, &b1,
                           d_out_f32, HIP_R_32F, N_out,
                           HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+            if (st1 != HIPBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "ERROR: hipblasGemmEx(LoRA B) failed (%d)\n", static_cast<int>(st1));
+                std::exit(1);
+            }
         };
         auto hc_read_pf = [&](const strata::core::Mix1HcWeights& hw, int M_rows) {
             if (use_pf_hc_fuse) {
@@ -312,8 +318,6 @@
         }();
         const int moe_tile = use_pf_wmma_v2 ? 64 : 32;
         std::string err;
-        constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
-        constexpr uint32_t kMadB = strata::artifact::kMix1MadBDefault;
 
         auto prep_chunk_host = [&](int c_off, int c_n, int buf_idx) {
             for (int i = 0; i < c_n; ++i) {
@@ -523,7 +527,14 @@
                     auto* const h_tasks_p = reinterpret_cast<strata::kernels::Mix1PrefillTask*>(h_moe_meta_p + off_tasks);
 
                     std::memset(exp_cnt, 0, sizeof(exp_cnt));
-                    for (int s = 0; s < M_slots; ++s) ++exp_cnt[h_ridx_p[s]];
+                    for (int s = 0; s < M_slots; ++s) {
+                        int e = h_ridx_p[s];
+                        if (static_cast<unsigned>(e) >= static_cast<unsigned>(kNExp)) {
+                            e = 0;
+                            h_ridx_p[s] = 0;
+                        }
+                        ++exp_cnt[e];
+                    }
                     exp_off[0] = 0;
                     for (int e = 0; e < kNExp; ++e) {
                         exp_off[e + 1] = exp_off[e] + exp_cnt[e];

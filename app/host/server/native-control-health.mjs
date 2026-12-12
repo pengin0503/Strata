@@ -21,7 +21,7 @@ const SUPPORTED_OPERATIONS = new Set([
   'remove', 'restart-models',
 ]);
 
-export const busy = requests => requests.some(r => ['queued', 'generating'].includes(r.state));
+export const busy = requests => Array.isArray(requests) && requests.some(r => r && ['queued', 'generating'].includes(r.state));
 
 /** Node 18-compatible combined timeout + optional parent AbortSignal without timer or listener leaks. */
 function createFetchSignal(timeoutMs, parentSignal = null) {
@@ -115,7 +115,9 @@ export function createDiskSpaceCache(statfsImpl) {
     if (hit && now - hit.at < DISK_SPACE_TTL_MS) return hit.value;
     try {
       const s = statfsImpl(path);
-      const value = { free: Number(s.bavail) * Number(s.bsize), total: Number(s.blocks) * Number(s.bsize) };
+      const free = Number(s.bavail) * Number(s.bsize), total = Number(s.blocks) * Number(s.bsize);
+      if (!Number.isFinite(free) || !Number.isFinite(total)) return null;
+      const value = { free, total };
       cache.set(path, { at: now, value });
       if (cache.size > 16) cache.delete(cache.keys().next().value);
       return value;
@@ -185,6 +187,9 @@ export function restoreSavedJobs(savedJobs, jobs, rootDir, thisAppVersion) {
 }
 
 export function inspectInstalledEntry(entry, cfg, info, instances) {
+  entry = entry && typeof entry === 'object' ? entry : {};
+  cfg = cfg && typeof cfg === 'object' ? cfg : {};
+  info = info && typeof info === 'object' ? info : {};
   const at = cfg.args?.indexOf('--native') ?? -1;
   const nativeFile = at >= 0 ? cfg.args[at + 1] : null;
   const dataFolder = typeof nativeFile === 'string' && basename(dirname(dirname(nativeFile))) === 'models' ? dirname(dirname(dirname(nativeFile))) : info.data_folder;
@@ -239,7 +244,7 @@ export function buildHardwareSummary(installer) {
   const cores = os.cpus()?.length || 1;
   return installer?.hardware
     ? { ...installer.hardware, cpu: { ...(installer.hardware.cpu ?? {}), cores: installer.hardware.cpu?.cores ?? cores }, gpus: installer.hardware.gpus ?? [] }
-    : { cpu: { cores }, ram_gb: Math.round(os.totalmem() / 1024 ** 3), gpus: [] };
+    : { cpu: { cores }, ram_gb: Number.isFinite(os.totalmem()) ? Math.round(os.totalmem() / 1024 ** 3) : 0, gpus: [] };
 }
 
 export function formatNativeState({
@@ -286,7 +291,8 @@ export function validateOperation(kind, args, { packaged, snapshot, componentKin
 }
 
 export async function waitForHealthReady({ fetcher, control, instance, key, job, adopted = false, startWait = 300, emit }) {
-  const deadline = Date.now() + (adopted ? Math.max(300, startWait ?? 300) * 1000 : 300000);
+  const safeWait = Number.isFinite(Number(startWait)) && Number(startWait) > 0 ? Number(startWait) : 300;
+  const deadline = Date.now() + (adopted ? Math.max(300, safeWait) * 1000 : 300000);
   let lastAsked = 0;
   while (Date.now() < deadline && job.state === 'running') {
     if (instance.status === 'error') throw new Error(instance.error);
@@ -300,7 +306,7 @@ export async function waitForHealthReady({ fetcher, control, instance, key, job,
         throw new Error(instance.error);
       }
     }
-    const req = createFetchSignal(2000);
+    const req = createFetchSignal(2000, job.engineAbort?.signal ?? job.abort?.signal ?? null);
     try {
       const response = await fetcher(`http://127.0.0.1:${instance.port}/health`, {
         headers: { authorization: `Bearer ${key}` },
@@ -440,7 +446,7 @@ export function createHealthController({
           } finally { mSig.cleanup(); }
           if (!response.ok) throw new Error('Metrics unavailable');
           const fresh = await safeJsonResponse(response);
-          if (!fresh || typeof fresh !== 'object') throw new Error('Metrics malformed');
+          if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) throw new Error('Metrics malformed');
           if (full) instance.lastFullRequestsTotal = fresh.totals?.requests;
           const older = instance.metrics?.requests, recent = fresh.requests;
           let merged;
@@ -448,8 +454,8 @@ export function createHealthController({
             merged = recent;
           } else {
             const times = recent.map(x => Number(x?.time)).filter(Number.isFinite);
-            const cutoff = times.length ? Math.min(...times) : Infinity;
-            merged = [...recent, ...older.filter(r => Number(r?.time) < cutoff)];
+            const cutoff = times.reduce((min, t) => (t < min ? t : min), Infinity);
+            merged = [...recent, ...older.filter(r => { const t = Number(r?.time); return Number.isFinite(t) && t < cutoff; })];
           }
           if (Array.isArray(merged) && merged.length > MAX_METRICS_REQUESTS) {
             merged = [...merged].sort((a, b) => (Number(b?.time) || 0) - (Number(a?.time) || 0)).slice(0, MAX_METRICS_REQUESTS);
@@ -550,18 +556,20 @@ export function createHealthController({
     if (!response.ok) throw new Error(body?.error?.message ?? `Benchmark failed (HTTP ${response.status}).`);
     if (!body || typeof body !== 'object') throw new Error('Benchmark returned a malformed response.');
     if (job.state !== 'running') return;
+    const finiteOrNull = v => { if (v === null || v === undefined) return null; const n = Number(v); return Number.isFinite(n) ? n : null; };
     const result = {
       summary: 'Measured benchmark complete.',
       at: new Date().toISOString(),
       model: instance.apiModelId,
-      durationMs: Date.now() - started,
-      tokensIn: body.usage?.prompt_tokens ?? null,
-      tokensOut: body.usage?.completion_tokens ?? null,
-      outputTps: body.timings?.predicted_per_second ?? null,
-      promptTps: body.timings?.prompt_per_second ?? null,
+      durationMs: Math.max(0, Date.now() - started),
+      tokensIn: finiteOrNull(body.usage?.prompt_tokens),
+      tokensOut: finiteOrNull(body.usage?.completion_tokens),
+      outputTps: finiteOrNull(body.timings?.predicted_per_second),
+      promptTps: finiteOrNull(body.timings?.prompt_per_second),
       source: 'engine',
       settings: 'Greedy · thinking off · up to 200 output tokens',
     };
+    mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, 'native-benchmark.json'), JSON.stringify(result, null, 2), { mode: 0o600 });
     return result;
   }
@@ -579,7 +587,7 @@ export function createHealthController({
     if (instance.profile) {
       try { await control.stop(instance.profile); }
       catch (error) {
-        if (!force) { instance.status = 'error'; instance.error = error.message; emit(); throw error; }
+        if (!force) { instance.status = 'error'; instance.error = error?.message ?? String(error); emit(); throw error; }
       }
     } else {
       await stopProcessGracefully(processes.get(id));

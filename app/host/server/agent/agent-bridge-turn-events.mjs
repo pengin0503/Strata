@@ -26,11 +26,14 @@ export function createTurnOrchestrator(tctx) {
   } = tctx;
 
   function handle(item) {
-    if (turn.finished) return;
+    if (!item || typeof item !== 'object' || turn.finished) return;
     if (item.type === 'event') {
       const e = item.event;
-      if (e.seq <= turn.lastSeq) return;
-      turn.lastSeq = e.seq;
+      if (!e || typeof e !== 'object') return;
+      if (Number.isFinite(e.seq)) {
+        if (e.seq <= turn.lastSeq) return;
+        turn.lastSeq = e.seq;
+      }
       if (!turn.live) {
         if (e.type === 'user/message' && e.data?.source?.rpcId === requestId) { turn.live = true; turn.lastActivity = turn.heard = Date.now(); }
         return;
@@ -42,9 +45,9 @@ export function createTurnOrchestrator(tctx) {
     if (item.type === 'event') {
       const event = item.event;
       if (event.type === 'assistant/message') {
-        const blocks = event.data?.message?.content ?? [];
-        setFinalAnswer(!getHideDeltas() && !blocks.some(block => block.type === 'tool-call')
-          && blocks.some(block => block.type === 'text' && block.text?.trim()));
+        const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
+        setFinalAnswer(!getHideDeltas() && !blocks.some(block => block?.type === 'tool-call')
+          && blocks.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim()));
       } else if (event.type === 'turn/start') setFinalAnswer(false);
       turn.plan?.evidence?.observe(event);
       watchParent(event);
@@ -74,6 +77,7 @@ export function createTurnOrchestrator(tctx) {
     child.endedAt = Date.now();
     child.stopTask = null;
     clearTimeout(child.stopDeadline);
+    child.stopDeadline = null;
     clearTimeout(child.flush);
     child.flush = null;
     for (const [key, entry] of pending) if (entry.sessionId === child.id) pending.delete(key);
@@ -119,6 +123,7 @@ export function createTurnOrchestrator(tctx) {
   }
 
   function openChild(d) {
+    if (!d || typeof d !== 'object') return;
     const id = d.childId;
     if (!id) return;
     const existing = turn.children.get(id);
@@ -141,16 +146,16 @@ export function createTurnOrchestrator(tctx) {
     turn.children.set(id, child);
     emitRow(child, true);
     const fold = (item, replay = false) => {
-      if (turn.finished) return;
-      if (item.type === 'event' && Number.isInteger(item.event.seq)) {
+      if (turn.finished || !item || typeof item !== 'object') return;
+      if (item.type === 'event' && item.event && Number.isInteger(item.event.seq)) {
         if (item.event.seq <= child.lastSeq) return;
         child.lastSeq = item.event.seq;
       }
       turn.lastActivity = turn.heard = Date.now();
-      if (item.type === 'event' && item.event.type === 'turn/end' && child.rowPending) emitRow(child, true);
+      if (item.type === 'event' && item.event?.type === 'turn/end' && child.rowPending) emitRow(child, true);
       const { frames, row } = cp.consume(item);
       for (const f of frames) emit(f);
-      if (item.type === 'event' && item.event.type === 'turn/end') { child.confirmedEnd = true; finishChild(child); return; }
+      if (item.type === 'event' && item.event?.type === 'turn/end') { child.confirmedEnd = true; finishChild(child); return; }
       if (child.done && !cp.finished) {
         child.confirmedEnd = false;
         child.done = false;
@@ -177,7 +182,7 @@ export function createTurnOrchestrator(tctx) {
         request: { address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: child.mode }, assistantStream: true },
       }, {
         onItem: item => {
-          if (item.type === 'snapshot') { for (const r of item.records ?? []) if (r.type === 'event') fold({ type: 'event', event: r.event }, true); return; }
+          if (item?.type === 'snapshot') { for (const r of Array.isArray(item.records) ? item.records : []) if (r?.type === 'event' && r.event) fold({ type: 'event', event: r.event }, true); return; }
           fold(item);
         },
         onEnd: () => loseChild(child, 'Lost contact with this helper.'),
@@ -226,7 +231,7 @@ export function createTurnOrchestrator(tctx) {
       case 'tool/result': {
         const call = turn.subagentCalls.get(d.message?.toolCallId);
         if (d.message?.toolCallId) turn.subagentCalls.delete(d.message.toolCallId);
-        const text = (d.message?.content ?? []).map(p => p.text ?? '').join(' ');
+        const text = (Array.isArray(d.message?.content) ? d.message.content : []).map(p => p?.text ?? '').join(' ');
         if (call?.agent_id && !d.message?.isError) {
           const target = knownChildren.get(call.agent_id);
           if (target?.mode === 'continuable') openChild(target);
@@ -249,7 +254,8 @@ export function createTurnOrchestrator(tctx) {
             const plan = plans.get(chatId);
             const at = plan && currentStep(plan);
             if (plan?.id === turn.plan.id && at >= 0) plans.update(chatId, p => {
-              const step = p.steps[at];
+              const step = p.steps?.[at];
+              if (!step) return;
               step.correction = followUp.message.text.slice(0, 600);
               if (changedCheck) step.verificationDirection = step.correction;
               step.verification = evidence.requirement;
@@ -263,7 +269,8 @@ export function createTurnOrchestrator(tctx) {
       // falls through
       case 'agent/inbox/spliced': {
         if (e.type === 'agent/inbox/spliced') fix.since = Date.now();
-        const hit = JSON.stringify(d) ?? '';
+        let hit = '';
+        try { hit = JSON.stringify(d) ?? ''; } catch { hit = ''; }
         if (!/Background subagent/.test(hit)) break;
         for (const child of turn.children.values()) if (hit.includes(child.id)) child.noticed = true;
         break;
@@ -281,7 +288,7 @@ export function createTurnOrchestrator(tctx) {
     const st = plan.steps[index];
     return { type: 'plan-step', planId: plan.id, stepId: st.id, index: index + 1, total: plan.steps.length, state: st.state, text: st.text, summary: st.summary ?? null, line: stepLine(index, plan.steps.length, st.text, st.state === 'running' ? 'started' : st.state) };
   };
-  const currentStep = plan => plan.steps.findIndex(x => x.state !== 'done' && x.state !== 'skipped');
+  const currentStep = plan => (Array.isArray(plan?.steps) ? plan.steps.findIndex(x => x && x.state !== 'done' && x.state !== 'skipped') : -1);
 
   function settlePlan(failure) {
     if (planTask) {
@@ -304,15 +311,17 @@ export function createTurnOrchestrator(tctx) {
       p.state = 'paused';
     });
     const updated = plans.get(chatId);
-    if (at >= 0) out.push(stepFrame(updated, at));
+    if (!updated) return out;
+    if (at >= 0 && updated.steps?.[at]) out.push(stepFrame(updated, at));
     out.push(publishPlan(updated.state === 'done' ? 'done' : 'paused', updated));
     return out;
   }
 
   async function startStep(plan, index) {
-    if (getUpdatePaused()) return;
-    plans.update(chatId, p => { p.state = 'running'; p.goalStarted = true; p.steps[index].state = 'running'; });
+    if (getUpdatePaused() || !plan || !Array.isArray(plan.steps) || index < 0 || index >= plan.steps.length) return;
+    plans.update(chatId, p => { p.state = 'running'; p.goalStarted = true; if (p.steps?.[index]) p.steps[index].state = 'running'; });
     const now = plans.get(chatId);
+    if (!now || !now.steps?.[index]) return;
     if (planBrief) turn.plan.evidence = new StepEvidence(workspacePath, requirementOf(now.steps[index]));
     const objective = stepObjective(now, index, planBrief);
     await boundedRpc(runtime, 'goals/create', { agentId: sessionId, request: { objective } });
@@ -345,7 +354,7 @@ export function createTurnOrchestrator(tctx) {
     const cards = [...projector.tools.values()].filter(x => x.calledAt >= (written.stepAt ?? 0) - 50 && x.card?.state === 'done').map(x => x.card);
     const summary = evidence?.receipt
       ? 'Verified ' + evidence.receipt.path + (evidence.receipt.line === undefined ? ' with Read.' : ' at line ' + evidence.receipt.line + '.')
-      : stepSummary(cards, written.step.split(/\n\s*\n/).filter(Boolean).at(-1) ?? written.step);
+      : stepSummary(cards, String(written.step ?? '').split(/\n\s*\n/).filter(Boolean).at(-1) ?? String(written.step ?? ''));
     plans.update(chatId, p => {
       const step = p.steps[at];
       step.state = 'done';
@@ -377,7 +386,7 @@ export function createTurnOrchestrator(tctx) {
       try { await runtime.gw.rpc('session/prompt', { request: { requestId: `queued-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: item.text }] } }); }
       catch { emit({ type: 'queued-release', messages: [{ id: item.id, text: item.text }] }); continue; }
       const t0 = Date.now();
-      while (!turn.parentOpen && Date.now() - t0 < 4000 && !turn.finished) await new Promise(r => after(50, r));
+      while (!turn.parentOpen && Date.now() - t0 < 4000 && !turn.finished && !turn.stopping) await new Promise(r => after(50, r));
       while (turn.parentOpen && !turn.finished && !turn.stopping) await new Promise(r => after(100, r));
     }
   }
@@ -459,7 +468,7 @@ export function createTurnOrchestrator(tctx) {
             turn.advancing = true;
             let more = false;
             try { more = await advancePlan(); } catch (e) { emit({ type: 'delta', own: true, text: `\n\nThe plan stopped: ${plainGoalError(e)}\n` }); }
-            turn.advancing = false;
+            finally { turn.advancing = false; }
             if (more && !turn.finished && !turn.stopping) { turn.settleTimer = after(700, armSettle); return; }
           }
           if (turn.goalRun && current && (!turn.plan?.evidence?.requirement || turn.plan.evidence.receipt || current.phase !== 'complete')) {
@@ -470,7 +479,7 @@ export function createTurnOrchestrator(tctx) {
         await finishTurn(null);
       } catch (err) {
         log(`agent · settle error: ${err?.message ?? err}`);
-        await finishTurn(err?.message ?? 'Internal turn error');
+        await Promise.resolve(finishTurn(err?.message ?? 'Internal turn error')).catch(e => log(`agent · finishTurn error: ${e?.message ?? e}`));
       }
     });
   }

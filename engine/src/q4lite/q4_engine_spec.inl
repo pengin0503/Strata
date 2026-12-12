@@ -4,13 +4,16 @@
 namespace strata::q4lite {
 
 bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
+    if (!p_ || !m_ || !p_->mix) { err = "forward: engine not initialized"; return false; }
+    if (!ids) { err = "forward: null ids"; return false; }
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
-    if (!I.batch && pos_ + N > opt.max_ctx) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }   // (a batched step checks every slot's position in forward_batch / forward_segments)
+    if (!I.batch && pos_ > opt.max_ctx - N) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }   // (a batched step checks every slot's position in forward_batch / forward_segments)
     if (!I.batch && opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up); a batched step does it per slot
     if (m_->tracker && !m_->tracker->tick(N, I.s, err)) return false;   // Q4-ELASTIC: the usage counts are read, hot experts swapped in between two forward() calls (also in batched steps: the counts cover the rows of every slot)
-    if (n_logits > N || n_logits > opt.logits_rows) { err = "forward: n_logits too large"; return false; }
+    if (n_logits < 0 || n_logits > N || n_logits > opt.logits_rows) { err = "forward: n_logits out of range"; return false; }
+    if (I.seg && n_logits > static_cast<int>(I.sg_lrow.size())) { err = "forward: n_logits exceeds segment row table"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int D = c.D, HD = c.hcD();
     cudaStream_t s = I.s;
@@ -282,9 +285,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cudaGraph_t g = nullptr;
             cudaError_t e = cudaStreamEndCapture(s, &g);
             if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("window graph end: ") + cudaGetErrorString(e); return false; }
+            if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
             e = cudaGraphInstantiate(&ge, g, 0);
             cudaGraphDestroy(g);
-            if (e != cudaSuccess) { err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
+            if (e != cudaSuccess) { ge = nullptr; err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
             return true;
         };
         bool ok = true;
@@ -559,9 +563,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     return true;
 }
 
-bool Q4Engine::window_ok(int N) const { return m_ && p_->mix && p_->cur == 0 && p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
+bool Q4Engine::window_ok(int N) const { return m_ && p_ && p_->mix && p_->cur == 0 && p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows && p_->mix->window_graph_ok(N); }
 
 bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample) {
+    if (!p_ || !m_ || !ids) { err = "spec_launch: invalid engine or null ids"; return false; }
     Impl& I = *p_;
     if (!window_ok(N)) { err = "spec_launch: no window graphs for N = " + std::to_string(N); return false; }
     if (I.spec_open) { err = "spec_launch: the eager window was not committed"; return false; }
@@ -571,18 +576,19 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
     I.win_sample = sample;
     const bool ok = forward(ids, N, N, nullptr, err, nullptr);
     I.win_sample = false;
-    I.win_n = N;
+    I.win_n = ok ? N : 0;
     return ok;
 }
 
 bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
+    if (!p_ || !m_ || !host || N < 1 || N > opt.logits_rows) { err = "spec_logits: invalid arguments"; return false; }
     Impl& I = *p_;
     return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
 }
 
 bool Q4Engine::spec_logits_filtered(gpu::FilteredLogitsRow* host, int N, float margin, std::string& err) {
+    if (!p_ || !m_ || !host || N < 1 || N > 16 || N > opt.logits_rows) { err = "spec_logits_filtered: invalid N"; return false; }
     Impl& I = *p_;
-    if (!m_ || !host || N < 1 || N > 16 || N > opt.logits_rows) { err = "spec_logits_filtered: invalid N"; return false; }
     if (!I.d_filt && !dalloc(&I.d_filt, 16, "logits filter dev", err)) return false;
     if (!I.h_filt && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_filt), 16 * sizeof(gpu::FilteredLogitsRow)), "logits filter pinned", err)) return false;
     gpu::logits_filter_rows(I.lg, N, m_->cfg.V, margin, I.d_filt, I.s);
@@ -597,10 +603,11 @@ bool Q4Engine::spec_logits_filtered(gpu::FilteredLogitsRow* host, int N, float m
 
 // the commit of a sampling window with the host's accepted count: d_keep and the token that follows the kept rows (the drafter's refresh reads it from the argmax slots) go in
 bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "spec_commit_keep: engine not initialized"; return false; }
     Impl& I = *p_;
     const int N = I.win_n;
     const Q4Cfg& c = m_->cfg;
-    if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
+    if (N < 2 || N > 16 || keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
     static const bool legacy_scalar_h2d = []() {
         const char* e = std::getenv("STRATA_Q4_SPEC_SCALAR_LEGACY_H2D");
@@ -642,6 +649,7 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
 }
 
 void Q4Engine::spec_finish(int keep) {
+    if (!p_ || !p_->mix || keep < 0) return;
     Impl& I = *p_;
     for (int i = 0; i < keep && i < static_cast<int>(I.spec_ids.size()); ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = I.spec_ids[i]; }
     I.mix->window_committed(I.spec_pos0, keep);
@@ -655,6 +663,7 @@ const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
 
 bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err) {
+    if (!p_ || !m_ || !p_->mix || !ids) { err = "forward_spec: invalid engine or null ids"; return false; }
     Impl& I = *p_;
     if (N < 2 || N > 16 || N > opt.max_tokens || N > opt.logits_rows) { err = "forward_spec: N must be 2..16 and within max_tokens / logits_rows"; return false; }
     if (I.spec_open) { err = "forward_spec: the previous window was not committed"; return false; }
@@ -664,7 +673,7 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     I.spec_ids.assign(ids, ids + N);
     I.ple_ctx_save[0] = I.ple_ctx[0];
     I.ple_ctx_save[1] = I.ple_ctx[1];
-    const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
+    const size_t hist_bytes = (I.ple_hist && m_->cfg.ple_conv_k > 1 && m_->cfg.ngram > 0) ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * static_cast<size_t>(m_->cfg.ple_conv_k - 1) * static_cast<size_t>(m_->cfg.ngram) : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
     // Opt-in STRATA_Q4_EAGER_VERIFY_OPT=1 (default OFF, Delta-KLD=0): enable fused window GEMV/HC/router
@@ -679,6 +688,7 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
 }
 
 bool Q4Engine::spec_commit(int n_keep, std::string& err) {
+    if (!p_ || !m_ || !p_->mix) { err = "spec_commit: engine not initialized"; return false; }
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
@@ -693,8 +703,8 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
         // Eliminates redundant D2D restore memcpy, discarded ple_conv_add compute into I.hn, and host pipeline stall.
         static const bool legacy_ple_commit = env_starts_one("STRATA_Q4_SPEC_COMMIT_LEGACY_PLE");
         if (legacy_ple_commit) {
-            const size_t hist_bytes = sizeof(float) * static_cast<size_t>(c.hcD()) * (c.ple_conv_k - 1) * c.ngram;
-            if (!cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
+            const size_t hist_bytes = (c.ple_conv_k > 1 && c.ngram > 0) ? sizeof(float) * static_cast<size_t>(c.hcD()) * static_cast<size_t>(c.ple_conv_k - 1) * static_cast<size_t>(c.ngram) : 0;
+            if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_hist, I.ple_snap, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple restore", err)) return false;
             for (const Layer& Ly : m_->layers)
                 if (Ly.ple.present) {
                     gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
@@ -708,7 +718,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if (n_keep < I.spec_n) {
         I.ple_ctx[0] = I.ple_ctx_save[0];
         I.ple_ctx[1] = I.ple_ctx_save[1];
-        for (int i = 0; i < n_keep; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = I.spec_ids[i]; }
+        for (int i = 0; i < n_keep && i < static_cast<int>(I.spec_ids.size()); ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = I.spec_ids[i]; }
     }
     pos_ = I.spec_pos0 + n_keep;
     I.gdn_pos_dirty = true;   // the next graph decode re-syncs the mixers' host position counters

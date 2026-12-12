@@ -8,15 +8,8 @@
 #include "strata/kernels/zen5_expert_fastpath.hpp"
 
 #include <immintrin.h>
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
-#include <cpuid.h>
-#endif
 
 #include <cmath>
-#include <atomic>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -395,7 +388,7 @@ inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const Act
 
 template<int NT>
 void expert_multi(const uint8_t* blob, const ActQ* const* a1, float* const* out, ExpertScratchMulti& ws) {
-    float g[NT], u[NT];
+    alignas(64) float g[NT], u[NT];
     for (int r = 0; r < FF; ++r) {
         row_dot_multi<NT>(blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU,
                           blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2, a1, SC_GU, g);
@@ -408,7 +401,7 @@ void expert_multi(const uint8_t* blob, const ActQ* const* a1, float* const* out,
         act_quant_q8_1(ws.ff[t], FF, ws.a2[t]);
         a2[t] = &ws.a2[t];
     }
-    float o[NT];
+    alignas(64) float o[NT];
     for (int r = 0; r < H; ++r) {
         row_dot_multi<NT>(blob + O_D_CODES + (size_t) r * ROW_D, blob + O_D_SCALES + (size_t) r * SC_D * 2, a2,
                           SC_D, o);
@@ -436,6 +429,10 @@ void expert_oracle_q8_0(const uint8_t* blob, const ActQ& a1, float* out, ExpertS
 // CpuFeatures::reason, cpu_features, cpu_require_expert_support and the oracle flag live in expert_layout.cpp: this
 // file is compiled for AVX-512, and the code that finds out whether the CPU has AVX-512 must not be in it (#795).
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
+    if (!x || n <= 0) {
+        a.nchunks = 0;
+        return;
+    }
     if (expert_oracle_q8_0_enabled()) {
         quantize_oracle_q8_0(x, n, a);
         return;
@@ -476,11 +473,13 @@ void act_quant_q8_1(const float* x, int n, ActQ& a) {
 }
 
 void s2_expert_vnni(const uint8_t* blob, const float* x, float* out, ExpertScratch& ws) {
+    if (!blob || !x || !out) return;
     act_quant_q8_1(x, H, ws.a1);
     s2_expert_vnni_q(blob, ws.a1, out, ws);
 }
 
 void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScratch& ws) {
+    if (!blob || !out) return;
     if (expert_oracle_q8_0_enabled()) {
         expert_oracle_q8_0(blob, a1, out, ws);
         return;
@@ -512,6 +511,9 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
 
 
 void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, int r1) {
+    if (!blob || !ff) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     const bool do_pf = zen5_nta_on() || zen5_l2_tile_on();
     for (int r = r0; r < r1; ++r) {
         if (do_pf && r + 1 < r1) {
@@ -527,6 +529,9 @@ void s2_expert_gu_rows(const uint8_t* blob, const ActQ& a1, float* ff, int r0, i
 }
 
 void s2_expert_down_rows(const uint8_t* blob, const ActQ& a2, float* out, int r0, int r1) {
+    if (!blob || !out) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     const bool do_pf = zen5_nta_on() || zen5_l2_tile_on();
     for (int r = r0; r < r1; ++r) {
         if (do_pf && r + 1 < r1) {
@@ -540,7 +545,7 @@ void s2_expert_down_rows(const uint8_t* blob, const ActQ& a2, float* out, int r0
 namespace {
 template<int NT>
 void gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, float* const* ff, int r0, int r1) {
-    float g[NT], u[NT];
+    alignas(64) float g[NT], u[NT];
     const bool do_pf = zen5_nta_on() || zen5_l2_tile_on();
     const int step = zen5_l2_tile_on()
                          ? strata::kernels::plan_zen5_l2_tile((size_t) (2 * ROW_GU + 4 * SC_GU), r1 - r0, NT, sizeof(ActQ)).tile_rows
@@ -563,7 +568,7 @@ void gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, float* const* ff,
 }
 template<int NT>
 void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* out, int r0, int r1) {
-    float o[NT];
+    alignas(64) float o[NT];
     const bool do_pf = zen5_nta_on() || zen5_l2_tile_on();
     const int step = zen5_l2_tile_on()
                          ? strata::kernels::plan_zen5_l2_tile((size_t) (ROW_D + 2 * SC_D), r1 - r0, NT, sizeof(ActQ)).tile_rows
@@ -586,6 +591,9 @@ void down_rows_multi(const uint8_t* blob, const ActQ* const* a2, float* const* o
 
 void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* ff, int r0,
                              int r1) {
+    if (!blob || !a1 || !ff || n_tokens <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     switch (n_tokens) {
         case 1: gu_rows_multi<1>(blob, a1, ff, r0, r1); break;
         case 2: gu_rows_multi<2>(blob, a1, ff, r0, r1); break;
@@ -600,6 +608,9 @@ void s2_expert_gu_rows_multi(const uint8_t* blob, const ActQ* const* a1, int n_t
 
 void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n_tokens, float* const* out, int r0,
                                int r1) {
+    if (!blob || !a2 || !out || n_tokens <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     switch (n_tokens) {
         case 1: down_rows_multi<1>(blob, a2, out, r0, r1); break;
         case 2: down_rows_multi<2>(blob, a2, out, r0, r1); break;
@@ -667,7 +678,7 @@ inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks,
 }
 template<int NT>
 void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
-    float res[NT];
+    alignas(64) float res[NT];
     const bool do_pf = zen5_nta_on() || zen5_l2_tile_on();
     const int step = zen5_l2_tile_on()
                          ? strata::kernels::plan_zen5_l2_tile(row_bytes, r1 - r0, NT, sizeof(ActQ)).tile_rows
@@ -689,6 +700,9 @@ void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const
 
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1) {
+    if (!w || !a || !out || nt <= 0 || nblocks <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     switch (nt) {
         case 1: q2g_rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
         case 2: q2g_rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
@@ -703,7 +717,8 @@ void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const
 
 void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,
                           ExpertScratchMulti& ws) {
-    if (expert_oracle_q8_0_enabled() || n_tokens < 1 || n_tokens > MAXT) {
+    if (!blob || !a1 || !out || n_tokens <= 0) return;
+    if (expert_oracle_q8_0_enabled() || n_tokens > MAXT) {
         for (int t = 0; t < n_tokens; ++t) s2_expert_vnni_q(blob, *a1[t], out[t], ws.single);
         return;
     }
@@ -728,7 +743,8 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
     // and hides the discrepancy entirely; feeding it a raw f32 input makes the comparison one between two
     // DIFFERENT computations, and the gap measured here was 1.19e-02 - three times P2.S3's tolerance, and
     // read as a kernel bug when it was a fixture bug.
-    float xq[H];
+    if (!blob || !x_in || !out) return;
+    alignas(64) float xq[H];
     const float* x = x_in;
     if (quant_acts) {
         ActQ a1;
@@ -736,7 +752,7 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
         for (int i = 0; i < H; ++i) xq[i] = a1.scale[i / QKA] * (float) a1.q[i];
         x = xq;
     }
-    float ff[FF];
+    alignas(64) float ff[FF];
     for (int r = 0; r < FF; ++r) {
         const uint8_t* gc = blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU;
         const uint8_t* gs = blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2;

@@ -39,13 +39,27 @@ __device__ __forceinline__ void store_activation(uint16_t* dst, int i, float x) 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_GR_DPP_WAVE32 1
+#else
+#define STRATA_GR_DPP_WAVE32 0
+#endif
+
 __device__ __forceinline__ float warp_sumf(float v) {
+#if STRATA_GR_DPP_WAVE32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
     return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+#endif
 }
 
 __device__ __forceinline__ float block_sumf(float v, float* scratch) {
@@ -381,6 +395,15 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         std::fprintf(stderr, "gr_read launch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "gr_read: %s\n", cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
+#endif
 }
 
 static inline bool no_multi_gr() {
@@ -410,6 +433,15 @@ void gr_read_multi(const float* R, const float* w_norm, const uint16_t* w_down, 
             std::fprintf(stderr, "gr_read_multi launch: %s\n", cudaGetErrorString(e));
             std::exit(1);
         }
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (stream == nullptr) {
+            const cudaError_t se = cudaDeviceSynchronize();
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "gr_read_multi: %s\n", cudaGetErrorString(se));
+                std::exit(1);
+            }
+        }
+#endif
         return;
     }
     const size_t hc_dim = (size_t) s.hc * (size_t) s.n_embd;
@@ -437,6 +469,15 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
         std::fprintf(stderr, "gr_write launch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "gr_write: %s\n", cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
+#endif
 }
 
 void gr_write_multi(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
@@ -449,6 +490,15 @@ void gr_write_multi(const float* R, const float* block_out, const float* inject,
             std::fprintf(stderr, "gr_write_multi launch: %s\n", cudaGetErrorString(e));
             std::exit(1);
         }
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (stream == nullptr) {
+            const cudaError_t se = cudaDeviceSynchronize();
+            if (se != cudaSuccess) {
+                std::fprintf(stderr, "gr_write_multi: %s\n", cudaGetErrorString(se));
+                std::exit(1);
+            }
+        }
+#endif
         return;
     }
     const size_t hc_dim = (size_t) s.hc * (size_t) s.n_embd;

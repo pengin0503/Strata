@@ -20,6 +20,7 @@ constexpr int GW_KP = S + 8;       // the scan's padded FP16 k / q rows
 constexpr int GW_AHEAD = 3;        // the scan warms the cache this many chunks ahead
 constexpr int64_t kGdnWmmaMin = 64;
 constexpr int64_t kGdnW12MinT = kGdnWmmaMin;
+static_assert(S == 128 && GW_NW == 8, "gdn_wmma kernels assume S == 128 (GW_NW == 8, Wave32)");
 
 inline int gdn_chunked_env() {   // -1 unset, else the number
     static const int v = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
@@ -173,6 +174,8 @@ __device__ __forceinline__ typename GwTraits<BF16>::vec16_t gw_ld(const typename
 __device__ __forceinline__ void gw_lds_wait() {
 #if defined(STRATA_GDN_WMMA)
     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    __threadfence_block();
 #endif
 }
 // WGP-safe LDS-only barrier matching wmma_gemm.cu: prevents ROCm clang from reordering LDS ops or dropping
@@ -619,16 +622,28 @@ __global__ void __launch_bounds__(128, 2) gdn_wmma_scan_split_kernel(float* __re
 constexpr int64_t kGdnSplitTileT = 2048;
 static_assert(kGdnSplitTileT % GW_CK == 0, "kGdnSplitTileT must be a multiple of GW_CK");
 void* gdn_split_tp_buf(size_t bytes, hipStream_t s) {
+    if (bytes == 0) return nullptr;
+    int cur_dev = 0;
+    if (hipGetDevice(&cur_dev) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
     static thread_local void* ptr = nullptr;
     static thread_local size_t cap = 0;
-    if (bytes > cap) {
+    static thread_local int dev = -1;
+    if (bytes > cap || cur_dev != dev) {
         if (ptr) {
-            (void) hipStreamSynchronize(s);
-            (void) hipFree(ptr);
+            if (dev >= 0 && dev != cur_dev) {
+                (void) hipSetDevice(dev);
+                (void) hipDeviceSynchronize();
+                (void) hipFree(ptr);
+                (void) hipSetDevice(cur_dev);
+            } else {
+                (void) hipStreamSynchronize(s);
+                (void) hipFree(ptr);
+            }
         }
-        ptr = nullptr; cap = 0;
+        ptr = nullptr; cap = 0; dev = -1;
         if (hipMalloc(&ptr, bytes) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
         cap = bytes;
+        dev = cur_dev;
     }
     return ptr;
 }
@@ -704,7 +719,8 @@ inline uint8_t gdn_gfx_wmma_arch_bits(int dev) {
 }
 bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
                   float eps, float* y, uint16_t* y16, int64_t T, hipStream_t s, int64_t ld16) {
-    if (T < kGdnWmmaMin || ld16 % 8 != 0) return false;
+    if (!state || !h || !gate || !beta || !z || !gamma || !y || !y16) return false;
+    if (T < kGdnWmmaMin || ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return false;
     const uint8_t arch_bits = gdn_gfx_wmma_arch_bits(dev);
@@ -746,11 +762,11 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     }();
     static const int64_t gfx11_min_t = [] {
         const char* v = std::getenv("STRATA_GDN_CHUNKED_MIN");
-        return v ? (int64_t) std::atoll(v) : (int64_t) 2048;
+        return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 2048;
     }();
-    if (!on || T < kGdnWmmaMin) return false;
+    if (!on || T < kGdnWmmaMin || !history || !qkv || !conv_w || !hbuf || !state || !gate || !beta || !z || !gamma || !y || !y16) return false;
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
-    if (ld16 % 8 != 0) return false;
+    if (ld16 < (int64_t) HV * S || ld16 % 8 != 0) return false;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return false;
     const uint8_t arch_bits = gdn_gfx_wmma_arch_bits(dev);
@@ -789,6 +805,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
 __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16) {
+    static_assert(S == 128, "gdn_out_norm_kernel assumes S == 128 (4 warps/waves of 32)");
     __shared__ float wsum[4];
     const int64_t t = blockIdx.x;
     const int head = blockIdx.y, col = threadIdx.x;

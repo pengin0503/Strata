@@ -171,20 +171,16 @@ uint8_t* alloc_nopin_ram(size_t bytes) noexcept {
                                ? ((bytes + kHugeAlign - 1u) & ~(kHugeAlign - 1u))
                                : bytes;
     void* p = nullptr;
-    size_t advise_bytes = rounded;
-    if (posix_memalign(&p, kHugeAlign, rounded) != 0 || p == nullptr) {
-        p = std::malloc(bytes);
-        advise_bytes = bytes;
-    }
-    if (p != nullptr) {
+    if (posix_memalign(&p, kHugeAlign, rounded) == 0 && p != nullptr) {
 #ifdef MADV_HUGEPAGE
-        (void) ::madvise(p, advise_bytes, MADV_HUGEPAGE);
+        (void) ::madvise(p, rounded, MADV_HUGEPAGE);
 #endif
 #ifdef MADV_RANDOM
-        (void) ::madvise(p, advise_bytes, MADV_RANDOM);
+        (void) ::madvise(p, rounded, MADV_RANDOM);
 #endif
+        return static_cast<uint8_t*>(p);
     }
-    return static_cast<uint8_t*>(p);
+    return static_cast<uint8_t*>(std::malloc(bytes));
 #else
     return static_cast<uint8_t*>(std::malloc(bytes));
 #endif
@@ -203,28 +199,38 @@ void free_nopin_ram(uint8_t* ptr) noexcept {
 struct ScopedRoFd {
     int fd = -1;
     explicit ScopedRoFd(int f = -1) noexcept : fd(f) {}
-    ~ScopedRoFd() { if (fd >= 0) ::close(fd); }
+    ~ScopedRoFd() { reset(); }
+    void reset(int f = -1) noexcept {
+        if (fd >= 0) ::close(fd);
+        fd = f;
+    }
     ScopedRoFd(const ScopedRoFd&) = delete;
     ScopedRoFd& operator=(const ScopedRoFd&) = delete;
 };
 
 bool open_ro_fd(const char* path, ScopedRoFd& out_fd, uint64_t& out_size) noexcept {
-    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (path == nullptr || path[0] == '\0') return false;
+    int fd = -1;
+    do {
+        fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         ::close(fd);
         return false;
     }
     (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-    out_fd.fd = fd;
+    out_fd.reset(fd);
     out_size = static_cast<uint64_t>(st.st_size);
     return true;
 }
 
 bool pread_exact(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) noexcept {
     if (total_bytes == 0) return true;
-    if (dst == nullptr) return false;
+    if (fd < 0 || dst == nullptr) return false;
+    constexpr uint64_t kMaxOff = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (offset > kMaxOff || total_bytes > kMaxOff - offset) return false;
     constexpr size_t kChunk = 4u * 1024u * 1024u;
     uint64_t done = 0;
     while (done < total_bytes) {
@@ -241,6 +247,9 @@ bool pread_exact(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) no
 
 bool stream_fd_into_ram(int fd, uint64_t offset, uint64_t total_bytes, uint8_t* dst) noexcept {
     if (total_bytes == 0) return true;
+    if (fd < 0 || dst == nullptr) return false;
+    constexpr uint64_t kMaxOff = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (offset > kMaxOff || total_bytes > kMaxOff - offset) return false;
     (void) ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(total_bytes), POSIX_FADV_WILLNEED);
     const bool ok = pread_exact(fd, offset, total_bytes, dst);
     // Drop duplicate kernel page-cache residency after copying into non-pinned RAM (protects 32 GiB DDR5 headroom).

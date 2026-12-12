@@ -125,7 +125,9 @@ function finiteNum(value, fallback = 0) {
 }
 
 function parseFiniteNonNegative(value) {
-  if (value === null || value === undefined || value === '') return null;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'boolean' || typeof value === 'symbol' || typeof value === 'object' || typeof value === 'function') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return null;
   return round2(n);
@@ -336,6 +338,15 @@ export function normalizeTelemetry(sample = {}, defaultTotalRamGiB = TOTAL_DDR5_
     freeRamGiB = round2(Math.max(0, totalRamGiB - ramUsedGiB));
   }
 
+  const secondaryVramUsedGiB =
+    sample?.secondaryVramUsedGiB !== undefined && sample?.secondaryVramUsedGiB !== null
+      ? parseFiniteNonNegative(sample.secondaryVramUsedGiB)
+      : undefined;
+  const secondaryVramCapGiB =
+    sample?.secondaryVramCapGiB !== undefined && sample?.secondaryVramCapGiB !== null
+      ? parseFiniteNonNegative(sample.secondaryVramCapGiB)
+      : undefined;
+
   return {
     valid: true,
     totalRamGiB,
@@ -344,6 +355,8 @@ export function normalizeTelemetry(sample = {}, defaultTotalRamGiB = TOTAL_DDR5_
     vramUsedGiB,
     pagefileUsedGiB,
     ioReadMBps,
+    ...(secondaryVramUsedGiB !== undefined ? { secondaryVramUsedGiB } : {}),
+    ...(secondaryVramCapGiB !== undefined ? { secondaryVramCapGiB } : {}),
   };
 }
 
@@ -368,13 +381,21 @@ export function checkInvariants(telemetry, reservedFreeRamGiB = DEFAULT_RESERVED
   }
 
   const safeReserved = parseFiniteNonNegative(reservedFreeRamGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB;
-  const vramOk = telemetry.vramUsedGiB <= VRAM_CAP_GIB;
+  const primaryVramOk = telemetry.vramUsedGiB <= VRAM_CAP_GIB;
+  const secondaryVramOk =
+    telemetry.secondaryVramUsedGiB === undefined ||
+    telemetry.secondaryVramCapGiB === undefined ||
+    telemetry.secondaryVramUsedGiB === null ||
+    telemetry.secondaryVramCapGiB === null ||
+    telemetry.secondaryVramUsedGiB <= telemetry.secondaryVramCapGiB;
+  const vramOk = primaryVramOk && secondaryVramOk;
   const pagefileOk = telemetry.pagefileUsedGiB === PAGEFILE_CAP_GIB;
   const ioReadOk = telemetry.ioReadMBps === IO_READ_CAP_MBPS;
   const marginGiB = round2(telemetry.freeRamGiB - safeReserved);
   const reservedRamOk = marginGiB >= 0;
 
-  if (!vramOk) violations.push('vram_cap_exceeded');
+  if (!primaryVramOk) violations.push('vram_cap_exceeded');
+  if (!secondaryVramOk) violations.push('secondary_vram_cap_exceeded');
   if (!pagefileOk) violations.push('pagefile_nonzero');
   if (!ioReadOk) violations.push('io_read_nonzero');
   if (!reservedRamOk) violations.push('reserved_free_ram_breach');
@@ -411,8 +432,9 @@ export function evaluateHysteresisState(options = {}) {
     nowMs = 0,
     recoveryCandidateSinceMs = null,
     recoveryHoldMs = DEFAULT_RECOVERY_HOLD_MS,
-    bands = HYSTERESIS_BANDS_GIB,
+    bands: rawBands = HYSTERESIS_BANDS_GIB,
   } = options && typeof options === 'object' ? options : {};
+  const bands = rawBands && typeof rawBands === 'object' ? { ...HYSTERESIS_BANDS_GIB, ...rawBands } : HYSTERESIS_BANDS_GIB;
   const state = STATE_ORDER.includes(currentState) ? currentState : GOVERNOR_STATES.NORMAL;
 
   const safeNowMs = Number(nowMs);
@@ -573,6 +595,13 @@ export function planDegradationLadder(options = {}) {
   let nextCpuWorkers = parsePositiveInt(cpuWorkers, DEFAULT_CPU_WORKERS);
   let kvProposal = null;
 
+  const releasedSet = alreadyReleasedWorkerIds instanceof Set
+    ? alreadyReleasedWorkerIds
+    : new Set(Array.isArray(alreadyReleasedWorkerIds) ? alreadyReleasedWorkerIds : []);
+  const offloadedSet = alreadyOffloadedSlotIds instanceof Set
+    ? alreadyOffloadedSlotIds
+    : new Set(Array.isArray(alreadyOffloadedSlotIds) ? alreadyOffloadedSlotIds : []);
+
   const isGuardedOrHigher = STATE_ORDER.indexOf(state) >= STATE_ORDER.indexOf(GOVERNOR_STATES.GUARDED);
   const isDegradedOrHigher = STATE_ORDER.indexOf(state) >= STATE_ORDER.indexOf(GOVERNOR_STATES.DEGRADED);
   const isCritical = state === GOVERNOR_STATES.CRITICAL;
@@ -589,7 +618,7 @@ export function planDegradationLadder(options = {}) {
         const kind = String(w.kind ?? '').toLowerCase();
         if (kind !== 'voice' && kind !== 'ocr' && kind !== 'vision') return false;
         if (w.idle !== true) return false;
-        return !alreadyReleasedWorkerIds.has(w.id ?? w);
+        return !releasedSet.has(w.id ?? w);
       }),
     );
 
@@ -622,7 +651,7 @@ export function planDegradationLadder(options = {}) {
         if (!slot || typeof slot !== 'object') return false;
         if (slot.active === true) return false;
         if (slot.offloaded === true) return false;
-        return !alreadyOffloadedSlotIds.has(slot.id ?? slot);
+        return !offloadedSet.has(slot.id ?? slot);
       }),
     );
 
@@ -773,10 +802,19 @@ export function createMultitaskGovernor(options = {}) {
       heavyDevReserveGiB,
     });
 
+    let sampledMem = {};
+    if (input.ramUsedGiB === undefined && input.freeRamGiB === undefined) {
+      try {
+        const s = sampleMemoryFn();
+        if (s && typeof s === 'object') sampledMem = s;
+      } catch {
+        sampledMem = {};
+      }
+    }
     const rawTelemetry =
       input.ramUsedGiB !== undefined || input.freeRamGiB !== undefined
         ? input
-        : { ...sampleMemoryFn(), ...input };
+        : { ...sampledMem, ...input };
 
     const telemetry = normalizeTelemetry(rawTelemetry, safeTotalRamGiB);
     const invariants = checkInvariants(telemetry, reserveInfo.reservedFreeRamGiB);
@@ -873,7 +911,7 @@ export function createMultitaskGovernor(options = {}) {
             action: 'propose_kv_format_restore',
             fromKvFormat: KV_FORMAT_BLOCK_GTQ,
             toKvFormat: KV_FORMAT_K8V4,
-            ctxTokens: Number(ctxTokens),
+            ctxTokens: parseFiniteNonNegative(ctxTokens) ?? KV_512K_CTX_TOKENS,
             zeroSsdRead: true,
             reason: 'Memory headroom restored; safe to return 512K KV cache to k8v4',
           });
@@ -916,12 +954,12 @@ export function createMultitaskGovernor(options = {}) {
       inferenceProcessPreserved: true,
       reserveMode: reserveInfo.mode,
       reservedFreeRamGiB: reserveInfo.reservedFreeRamGiB,
-      maxAllowedRamUsedGiB: round2(telemetry.totalRamGiB - reserveInfo.reservedFreeRamGiB),
+      maxAllowedRamUsedGiB: round2(Math.max(0, telemetry.totalRamGiB - reserveInfo.reservedFreeRamGiB)),
       telemetry,
       invariants,
       foreground: foregroundAnalysis,
       cpuWorkers: currentCpuWorkers,
-      kvFormat: activeKvFormat,
+      kvFormat: input.kvFormat ?? currentKvFormat,
       kvSwitchProposed,
       releasedWorkerIds: [...releasedWorkerIds],
       offloadedSlots: [...offloadedSlots.entries()].map(([id, snapPath]) => ({ id, snapPath })),

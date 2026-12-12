@@ -30,7 +30,7 @@ struct Layout {
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
-    if (upto < 0 || upto > st.max_cells || upto > std::numeric_limits<int64_t>::max() - (page - 1)) {
+    if (page <= 0 || upto < 0 || upto > st.max_cells || upto > std::numeric_limits<int64_t>::max() - (page - 1)) {
         error = "conversation snapshot: invalid K/V extent";
         return false;
     }
@@ -142,20 +142,22 @@ struct VramKv {
 };
 VramKv& vram_kv() { static VramKv v; return v; }
 size_t park_vram_budget() {
-    static const size_t b = [] {
-        const char* v = std::getenv("STRATA_PARK_VRAM_MIB");
-        const long long mib = v != nullptr ? std::atoll(v) : 0;
-        return mib > 0 ? (size_t) mib << 20 : (size_t) 0;
-    }();
-    return b;
+    const char* v = std::getenv("STRATA_PARK_VRAM_MIB");
+    const long long mib = v != nullptr ? std::atoll(v) : 0;
+    if (mib <= 0 || static_cast<uint64_t>(mib) > (std::numeric_limits<size_t>::max)() >> 20) return 0;
+    return static_cast<size_t>(mib) << 20;
 }
-bool park_trace() { static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr; return on; }
+bool park_trace() {
+    const char* v = std::getenv("STRATA_PARK_TRACE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 void vram_kv_free(VramKvSlot& s) {
+    if (s.p == nullptr) { s.cap = 0; return; }
     int cur = s.dev;
     (void) cudaGetDevice(&cur);
-    if (cur != s.dev) (void) cudaSetDevice(s.dev);
+    if (s.dev >= 0 && cur != s.dev) (void) cudaSetDevice(s.dev);
     (void) cudaFree(s.p);
-    if (cur != s.dev) (void) cudaSetDevice(cur);
+    if (s.dev >= 0 && cur >= 0 && cur != s.dev) (void) cudaSetDevice(cur);
     (void) cudaGetLastError();
     s.p = nullptr; s.cap = 0;
 }
@@ -165,6 +167,7 @@ void vram_kv_release(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); } 
 // 1.5 GB of VRAM stays free beside it.  nullptr, with `why`, otherwise.
 VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
     VramKv& v = vram_kv();
+    if (need == 0) { why = "empty"; return nullptr; }
     const size_t budget = park_vram_budget();
     if (budget == 0) { why = "off"; return nullptr; }
     VramKvSlot* best = nullptr;
@@ -177,10 +180,13 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
             vram_kv_free(*v.slots[i]);
             v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
         }
-        const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
+        constexpr size_t kAlign64M = (size_t) 64 << 20;
+        if (need > (std::numeric_limits<size_t>::max)() - (kAlign64M - 1)) { why = "overflow"; return nullptr; }
+        const size_t want = (need + (kAlign64M - 1)) & ~(kAlign64M - 1);
         if (held > budget || want > budget - held) { why = "budget"; return nullptr; }
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29)) {
+        constexpr size_t kReserve = (size_t) 3 << 29;
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < kReserve || fr - kReserve < want) {
             (void) cudaGetLastError();
             why = "vram";
             return nullptr;
@@ -239,8 +245,8 @@ bool park_async_on() {
 #if defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_PARK_ASYNC");
+    return v != nullptr && v[0] == '1';
 #endif
 }
 bool on_device(const void* p) {
@@ -301,16 +307,13 @@ void drain_queued_on_error() {
 // per-segment synchronous GPU copy calls. Default ON on HIP (STRATA_USE_HIP; set STRATA_PARK_HOST_MEMCPY=0 to opt
 // out); opt-in (=1) on other backends.
 bool park_host_memcpy_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");
+    const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");
 #if defined(STRATA_USE_HIP)
-        if (v == nullptr || v[0] == '\0') return true;
-        return v[0] != '0';
+    if (v == nullptr || v[0] == '\0') return true;
+    return v[0] != '0';
 #else
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
 #endif
-    }();
-    return on;
 }
 
 uint8_t* host_cpu_ptr(const QsaState& st, void* alias, size_t need) {
@@ -326,12 +329,9 @@ uint8_t* host_cpu_ptr(const QsaState& st, void* alias, size_t need) {
 }
 
 int park_copy_threads() {
-    static const int n = [] {
-        const char* v = std::getenv("STRATA_PARK_COPY_THREADS");
-        const int parsed = v != nullptr ? std::atoi(v) : 8;
-        return std::max(1, std::min(16, parsed > 0 ? parsed : 8));
-    }();
-    return n;
+    const char* v = std::getenv("STRATA_PARK_COPY_THREADS");
+    const int parsed = v != nullptr ? std::atoi(v) : 8;
+    return std::max(1, std::min(16, parsed > 0 ? parsed : 8));
 }
 
 struct HostCopySpan {
@@ -470,6 +470,34 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         return false;
     }
     const int64_t whole_cells = (unchanged_tokens / l.page_size) * l.page_size;
+    const auto src = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const int64_t idx_block = strata::kernels::qsa_real_shapes().idx_block;
+    std::array<size_t,5> keeps{};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        // Pre-validate reusable prefixes and source buffers before mutating `image` metadata or buffers.
+        size_t keep = 0;
+        if (i == 4) {
+            if (index && idx_block > 0) {
+                if (!conversation_detail::product(keep, {(uint64_t) (unchanged_tokens / idx_block), (uint64_t) g.idx_key_dim, sizeof(float)})) {
+                    error = "conversation snapshot: reusable prefix overflow";
+                    return false;
+                }
+            }
+        } else if (l.cells > 0) {
+            keep = (sizes[i] / size_t(l.cells)) * size_t(whole_cells);
+        }
+        if (keep > dst[i]->size() || keep > sizes[i]) {
+            error = "conversation snapshot: missing reusable prefix";
+            return false;
+        }
+        if (sizes[i] > keep && src[i] == nullptr) {
+            error = "conversation snapshot: missing state buffer";
+            return false;
+        }
+        keeps[i] = keep;
+    }
     image.format = l.format;
     image.cells = l.cells;
     image.heads = g.n_head_kv;
@@ -477,9 +505,6 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.page_size = l.page_size;
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
-    const auto src = pools(st);
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
@@ -489,19 +514,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
-                                  : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
-        if (keep > dst[i]->size()) {
-            if (any_queued_d2h) drain_queued_on_error();
-            error = "conversation snapshot: missing reusable prefix";
-            return false;
-        }
+        const size_t keep = keeps[i];
         if (fast_host && i < 4) {
-            if (sizes[i] > keep && src[i] == nullptr) {
-                if (any_queued_d2h) drain_queued_on_error();
-                error = "conversation snapshot: missing state buffer";
-                return false;
-            }
             const bool trace = park_trace_on();
             const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
@@ -527,13 +541,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             ParkAsync& a = park_async();
             if (a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
-                const bool fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
+                const bool fits = src[i] != nullptr && sizes[i] > 0 && sizes[i] <= s.cap && s.used <= s.cap - sizes[i] &&
                                   (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
                 if (fits) {
                     const size_t at0 = s.used;
                     const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
                     if (e != cudaSuccess) {
                         if (any_queued_d2h) drain_queued_on_error();
+                        image.dev_tag = 0;
                         error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e);
                         return false;
                     }
@@ -567,7 +582,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
         const auto t0 = tick();
         // (kv_mode 0: the pools are device memory by construction, so no pointer-attribute query)
-        const bool staged = a.active && src[i] != nullptr && sizes[i] > keep && a.used + (sizes[i] - keep) <= a.cap &&
+        const size_t delta = sizes[i] - keep;
+        const bool staged = a.active && src[i] != nullptr && delta > 0 && delta <= a.cap && a.used <= a.cap - delta &&
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
@@ -669,7 +685,8 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
-    static const bool on = [] { const char* e = std::getenv("STRATA_KV_COPY_RESIDENT"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
+    const char* e = std::getenv("STRATA_KV_COPY_RESIDENT");
+    const bool on = e != nullptr && e[0] != '\0' && e[0] != '0';
     const auto& mf = from.map;
     const auto& mt = to.map;
     if (!on || from.kv_mode != 1 || to.kv_mode != 1 || from.n_slots != to.n_slots || mf.n_slots != mt.n_slots ||
@@ -677,6 +694,7 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
         !mt.slot_block || !mf.slot_stamp || !mt.slot_stamp || !mf.slot_ref || !mt.slot_ref || !mf.ctl || !mt.ctl)
         return true;
     const auto s = strata::kernels::qsa_real_shapes();
+    if (s.page_size <= 0 || from.n_slots > (std::numeric_limits<int64_t>::max)() / s.page_size) return true;
     Layout lr{};
     if (!layout(from, g, from.n_slots * s.page_size, false, lr, error)) return false;   // the slots' pages: n_slots pages a pool
     const auto src = pools(from, true);

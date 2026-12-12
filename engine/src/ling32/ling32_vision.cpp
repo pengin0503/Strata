@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <thread>
 
@@ -68,7 +69,8 @@ bool VisionWeights::load(const std::string& path, std::string& err, bool header_
         c.patch = static_cast<int>(vc.at("patch_size").i());
         c.merge = static_cast<int>(vc.at("spatial_merge_size").i());
         c.temporal = static_cast<int>(vc.at("temporal_patch_size").i());
-        c.pos_side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(vc.at("num_position_embeddings").i()))));
+        const int64_t npos = vc.at("num_position_embeddings").i();
+        c.pos_side = npos > 0 ? static_cast<int>(std::lround(std::sqrt(static_cast<double>(npos)))) : 0;
         if (const json::JVal* v = m.get("image_token_id")) c.image_token = static_cast<int>(v->i());
         if (const json::JVal* v = m.get("vision_start_token_id")) c.start_token = static_cast<int>(v->i());
         if (const json::JVal* v = m.get("vision_end_token_id")) c.end_token = static_cast<int>(v->i());
@@ -93,15 +95,18 @@ bool VisionWeights::load(const std::string& path, std::string& err, bool header_
             T[t.at("name").str()] = ti;
         }
     } catch (const std::exception& e) { err = std::string("vision manifest: ") + e.what(); return false; }
-    if (c.hidden % c.heads != 0 || c.merge != 2 || c.temporal != 2) { err = "vision config not supported"; return false; }
+    if (c.depth <= 0 || c.hidden <= 0 || c.heads <= 0 || c.ffn <= 0 || c.patch <= 0 || c.pos_side <= 0 ||
+        c.hidden % c.heads != 0 || (c.hidden / c.heads) < 4 || ((c.hidden / c.heads) % 4) != 0 ||
+        c.merge != 2 || c.temporal != 2) { err = "vision config not supported"; return false; }
     {   // the language model's hidden width is the projector's output width
         const char* last = qwen ? "model.visual.merger.linear_fc2.bias" : "linear_proj.2.bias";
         auto it = T.find(last);
         if (it == T.end() || it->second.shape.size() != 1) { err = std::string("vision file lacks ") + last; return false; }
         c.out_dim = static_cast<int>(it->second.shape[0]);
+        if (c.out_dim <= 0) { err = "vision file has invalid projector output dim"; return false; }
         if (qwen) {
             auto f1 = T.find("model.visual.merger.linear_fc1.bias");
-            if (f1 == T.end() || f1->second.shape.size() != 1) { err = "vision file lacks model.visual.merger.linear_fc1.bias"; return false; }
+            if (f1 == T.end() || f1->second.shape.size() != 1 || f1->second.shape[0] <= 0) { err = "vision file lacks model.visual.merger.linear_fc1.bias"; return false; }
             c.mid_dim = static_cast<int>(f1->second.shape[0]);
         }
     }
@@ -110,9 +115,14 @@ bool VisionWeights::load(const std::string& path, std::string& err, bool header_
         auto it = T.find(n);
         if (it == T.end()) { err = "vision file lacks tensor " + n; return false; }
         int64_t ne = 1;
-        for (int64_t d : it->second.shape) ne *= d;
+        for (int64_t d : it->second.shape) {
+            if (d <= 0 || ne > (std::numeric_limits<int64_t>::max() / d)) { err = "tensor " + n + " has invalid shape"; return false; }
+            ne *= d;
+        }
         if (it->second.fmt != fmt || ne != numel) { err = "tensor " + n + ": expected " + fmt + " with " + std::to_string(numel) + " values, file has " + it->second.fmt + " " + std::to_string(ne); return false; }
-        if (base + it->second.off + static_cast<uint64_t>(ne) * (it->second.fmt == "F32" ? 4u : 2u) > rd.file_size()) { err = "tensor " + n + " lies past the end of the file (truncated download?)"; return false; }
+        const uint64_t elem_b = it->second.fmt == "F32" ? 4u : 2u;
+        const uint64_t nbytes = static_cast<uint64_t>(ne) * elem_b;
+        if (base > rd.file_size() || it->second.off > rd.file_size() - base || nbytes > rd.file_size() - base - it->second.off) { err = "tensor " + n + " lies past the end of the file (truncated download?)"; return false; }
         out = &it->second;
         return true;
     };
@@ -159,7 +169,7 @@ bool VisionWeights::load(const std::string& path, std::string& err, bool header_
 
 // ================================================================================================ picture preparation
 bool vision_smart_resize(int h, int w, int factor, int64_t min_px, int64_t max_px, int& oh, int& ow, bool reader_rule) {
-    if (h < 1 || w < 1 || std::max(h, w) / static_cast<double>(std::min(h, w)) > 200.0) return false;
+    if (h < 1 || w < 1 || factor < 1 || std::max(h, w) / static_cast<double>(std::min(h, w)) > 200.0) return false;
     if (reader_rule) {   // tools/vision/own/image_resize.cpp smart_resize, the same float32 expressions
         const float wf = static_cast<float>(w), hf = static_cast<float>(h), af = static_cast<float>(factor);
         int w_bar = std::max(factor, static_cast<int>(std::round(wf / af)) * factor);
@@ -179,15 +189,17 @@ bool vision_smart_resize(int h, int w, int factor, int64_t min_px, int64_t max_p
         return true;
     }
     auto rnd = [](double v) { return static_cast<int>(std::nearbyint(v)); };   // Python round(): half to even
-    int hb = rnd(h / static_cast<double>(factor)) * factor, wb = rnd(w / static_cast<double>(factor)) * factor;
-    if (static_cast<int64_t>(hb) * wb > max_px) {
+    int hb = std::max(factor, rnd(h / static_cast<double>(factor)) * factor);
+    int wb = std::max(factor, rnd(w / static_cast<double>(factor)) * factor);
+    const int64_t area = static_cast<int64_t>(hb) * wb;
+    if (max_px > 0 && area > max_px) {
         const double beta = std::sqrt(static_cast<double>(h) * w / static_cast<double>(max_px));
         hb = std::max(factor, static_cast<int>(std::floor(h / beta / factor)) * factor);
         wb = std::max(factor, static_cast<int>(std::floor(w / beta / factor)) * factor);
-    } else if (static_cast<int64_t>(hb) * wb < min_px) {
+    } else if (min_px > 0 && area < min_px) {
         const double beta = std::sqrt(static_cast<double>(min_px) / (static_cast<double>(h) * w));
-        hb = static_cast<int>(std::ceil(h * beta / factor)) * factor;
-        wb = static_cast<int>(std::ceil(w * beta / factor)) * factor;
+        hb = std::max(factor, static_cast<int>(std::ceil(h * beta / factor)) * factor);
+        wb = std::max(factor, static_cast<int>(std::ceil(w * beta / factor)) * factor);
     }
     oh = hb;
     ow = wb;
@@ -211,6 +223,7 @@ struct Taps {
 };
 Taps make_taps(int in_size, int out_size) {
     Taps t;
+    if (in_size <= 0 || out_size <= 0) return t;
     const double scale = static_cast<double>(in_size) / out_size, fs = scale < 1.0 ? 1.0 : scale, support = 2.0 * fs;
     t.ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
     t.bounds.assign(static_cast<size_t>(out_size) * 2, 0);
@@ -223,7 +236,7 @@ Taps make_taps(int in_size, int out_size) {
         if (xmin < 0) xmin = 0;
         int xmax = static_cast<int>(center + support + 0.5);
         if (xmax > in_size) xmax = in_size;
-        xmax -= xmin;
+        xmax = std::clamp(xmax - xmin, 0, t.ksize);
         double ww = 0;
         std::fill(k.begin(), k.begin() + t.ksize, 0.0);
         for (int x = 0; x < xmax; ++x) {
@@ -249,6 +262,7 @@ inline uint8_t clip8(int64_t v) {
 }  // namespace
 
 void vision_pil_resize_rgb(const uint8_t* src, int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh) {
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) { dst.clear(); return; }
     thread_local std::vector<uint8_t> mid;
     const uint8_t* cur = src;
     int cw = sw;
@@ -287,11 +301,13 @@ void vision_pil_resize_rgb(const uint8_t* src, int sw, int sh, std::vector<uint8
 }
 
 bool vision_prepare_rgb(const VisionCfg& c, const uint8_t* rgb, int w, int h, PreparedImage& out, std::string& err) {
+    if (!rgb || w < 1 || h < 1 || c.patch <= 0 || c.merge <= 0 || c.temporal <= 0) { err = "vision: invalid image buffer or config"; return false; }
     int oh = 0, ow = 0;
     if (!vision_smart_resize(h, w, c.patch * c.merge, c.min_pixels, c.max_pixels, oh, ow, c.qwen)) { err = "picture " + std::to_string(w) + "x" + std::to_string(h) + ": aspect ratio above 200"; return false; }
     if (c.qwen) {   // the reader's resize_pad_ceil (tools/vision/own/image_resize.cpp): fit inside the target keeping the aspect ratio, centre, black borders (the GGUF build and the Mac pad, they do not stretch)
         const double r = std::min(static_cast<double>(ow) / static_cast<double>(w), static_cast<double>(oh) / static_cast<double>(h));
-        const int nw = std::min(ow, static_cast<int>(std::ceil(static_cast<double>(w) * r))), nh = std::min(oh, static_cast<int>(std::ceil(static_cast<double>(h) * r)));
+        const int nw = std::clamp(static_cast<int>(std::ceil(static_cast<double>(w) * r)), 1, ow);
+        const int nh = std::clamp(static_cast<int>(std::ceil(static_cast<double>(h) * r)), 1, oh);
         std::vector<uint8_t> fit;
         vision_pil_resize_rgb(rgb, w, h, fit, nw, nh);
         if (nw == ow && nh == oh) {
@@ -312,11 +328,14 @@ bool vision_prepare_rgb(const VisionCfg& c, const uint8_t* rgb, int w, int h, Pr
     out.pix.assign(static_cast<size_t>(gh) * gw * PV, 0.0f);
     // rescale (a double multiply by 1/255 rounded to float32) and normalise in float32, like the processor; the temporal axis holds the same frame twice
     float lut[3][256];
-    for (int ch = 0; ch < 3; ++ch)
+    for (int ch = 0; ch < 3; ++ch) {
+        const float mean_c = std::isfinite(c.mean[ch]) ? c.mean[ch] : 0.0f;
+        const float stdv_c = (std::isfinite(c.stdv[ch]) && std::abs(c.stdv[ch]) > 1e-12f) ? c.stdv[ch] : 1.0f;
         for (int v = 0; v < 256; ++v) {
             const float a = c.qwen ? static_cast<float>(v) / 255.0f : static_cast<float>(static_cast<double>(v) * (1.0 / 255.0));   // (Qwen: the reader's own float32 expression)
-            lut[ch][v] = (a - c.mean[ch]) / c.stdv[ch];
+            lut[ch][v] = (a - mean_c) / stdv_c;
         }
+    }
     for (int br = 0; br < gh / M; ++br)
         for (int bc = 0; bc < gw / M; ++bc)
             for (int dy = 0; dy < M; ++dy)
@@ -347,6 +366,7 @@ bool vision_prepare_file(const VisionCfg& c, const std::string& path, PreparedIm
     size_t n;
     while ((n = std::fread(tmp, 1, sizeof(tmp), f)) > 0) buf.insert(buf.end(), tmp, tmp + n);
     std::fclose(f);
+    if (buf.empty() || buf.size() > static_cast<size_t>(std::numeric_limits<int>::max())) { err = "cannot decode " + path + ": empty or oversized file"; return false; }
     int w = 0, h = 0, comp = 0;
     uint8_t* px = stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &comp, 3);
     if (!px) { err = "cannot decode " + path + ": " + stbi_failure_reason(); return false; }
@@ -532,6 +552,7 @@ void micro_dispatch(bool avx, int mr, const float* A, int64_t lda, const float* 
 
 // C[m, n] = (add ? C[m, n] : 0) + bias[n] + sum_k A[m, k] * W(n, k).  Parallel over the 16-wide column panels.
 void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const float* bias, float* C, int64_t ldc, bool add, int threads) {
+    if (M <= 0 || N <= 0 || K <= 0 || !A || !W.p || !C) return;
     if (add) {
         // C += A W^T + bias: the product is summed on its own (small numbers) and added to C once.  Summing the terms into C itself would round every partial sum at the scale of the residual
         // stream, whose few outlier channels are large: that cost the CPU encoder a factor 3 in accuracy against the GPU one.
@@ -579,6 +600,8 @@ void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const
 }
 
 void layer_norm_rows(const float* x, const float* w, const float* b, float* y, int rows, int D, float eps, int threads) {
+    if (!x || !w || !b || !y || rows <= 0 || D <= 0) return;
+    const double safe_eps = (std::isfinite(eps) && eps > 0.0f) ? static_cast<double>(eps) : 1e-6;
     parallel_for((rows + 31) / 32, threads, [&](int blk, int) {
         for (int r = blk * 32; r < std::min(rows, blk * 32 + 32); ++r) {
             const float* xr = x + static_cast<size_t>(r) * D;
@@ -587,7 +610,8 @@ void layer_norm_rows(const float* x, const float* w, const float* b, float* y, i
             const double mu = s / D;
             double v = 0;
             for (int i = 0; i < D; ++i) v += (xr[i] - mu) * (xr[i] - mu);
-            const float inv = static_cast<float>(1.0 / std::sqrt(v / D + eps));
+            const double denom = (v >= 0.0 ? v / D : 0.0) + safe_eps;
+            const float inv = (std::isfinite(denom) && denom > 0.0) ? static_cast<float>(1.0 / std::sqrt(denom)) : 0.0f;
             float* yr = y + static_cast<size_t>(r) * D;
             for (int i = 0; i < D; ++i) yr[i] = static_cast<float>(xr[i] - mu) * inv * w[i] + b[i];
         }
@@ -601,9 +625,17 @@ inline float gelu_erf_f(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.7071
 
 bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::vector<float>& out, std::string& err, int threads, VisionCheckpoints* ck) {
     const VisionCfg& c = W.c;
-    if (img.pix.empty() || img.gh % c.merge || img.gw % c.merge) { err = "vision: empty or misaligned picture"; return false; }
+    if (img.pix.empty() || img.gh <= 0 || img.gw <= 0 || c.merge <= 0 || c.patch <= 0 ||
+        c.hidden <= 0 || c.heads <= 0 || c.depth <= 0 || c.pos_side <= 0 || c.ffn <= 0 ||
+        c.hidden % c.heads != 0 || (c.hidden / c.heads) < 4 || ((c.hidden / c.heads) % 4) != 0 ||
+        img.gh % c.merge || img.gw % c.merge) { err = "vision: empty or misaligned picture"; return false; }
+    if (W.blk.size() < static_cast<size_t>(c.depth) || W.patch_w.empty() || W.patch_b.empty() ||
+        W.pos.empty() || W.merger_w.empty() || W.merger_b.empty() || W.lp0_w.empty() || W.lp2_w.empty()) {
+        err = "vision: weights not loaded"; return false;
+    }
     if (threads <= 0) threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     const int S = img.gh * img.gw, D = c.hidden, H = c.heads, hd = c.head_dim(), F = c.ffn, PV = c.patch_vals();
+    if (PV <= 0 || img.pix.size() < static_cast<size_t>(S) * static_cast<size_t>(PV)) { err = "vision: pixel buffer shorter than expected"; return false; }
     const int gh = img.gh, gw = img.gw, M2 = c.merge;
     thread_local std::vector<float> x, h, qkv, att, mlp;
     x.resize(static_cast<size_t>(S) * D);
@@ -617,7 +649,7 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
         const int side = c.pos_side;
         auto lin = [&](int i, int n, double& idx, int& fl, int& ce, double& d) {
             idx = n > 1 ? i * (static_cast<double>(side - 1) / (n - 1)) : 0.0;
-            fl = static_cast<int>(idx);
+            fl = std::clamp(static_cast<int>(idx), 0, side - 1);
             ce = std::min(fl + 1, side - 1);
             d = idx - fl;
         };
@@ -697,11 +729,19 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
             float inv[QB];
             for (int r = 0; r < qn; ++r) {
                 float* s = &sc[static_cast<size_t>(r) * S];
-                float mx = s[0];
-                for (int j = 1; j < S; ++j) mx = std::max(mx, s[j]);
-                float sum = 0;
-                for (int j = 0; j < S; ++j) { s[j] = std::exp((s[j] - mx) * scale); sum += s[j]; }
-                inv[static_cast<size_t>(r)] = 1.0f / sum;
+                float mx = -std::numeric_limits<float>::infinity();
+                for (int j = 0; j < S; ++j) if (std::isfinite(s[j]) && s[j] > mx) mx = s[j];
+                float sum = 0.0f;
+                if (std::isfinite(mx)) {
+                    for (int j = 0; j < S; ++j) {
+                        const float e = std::isfinite(s[j]) ? std::exp((s[j] - mx) * scale) : 0.0f;
+                        s[j] = e;
+                        sum += e;
+                    }
+                } else {
+                    std::fill(s, s + S, 0.0f);
+                }
+                inv[static_cast<size_t>(r)] = (std::isfinite(sum) && sum > 0.0f) ? (1.0f / sum) : 0.0f;
             }
             float* O = &att[static_cast<size_t>(q0) * D + hh * hd];
             gemm(qn, hd, S, sc.data(), S, WSrc{&qkv[static_cast<size_t>(2) * D + hh * hd], false, true, 3 * D}, nullptr, O, D, false, 1);
@@ -745,7 +785,10 @@ bool vision_expand_pads(const VisionCfg& c, const std::vector<int>& ids, const s
     if (pads != tokens_per_image.size()) { err = std::to_string(tokens_per_image.size()) + " pictures for " + std::to_string(pads) + " image placeholders"; return false; }
     out.clear();
     size_t reserve_n = ids.size() + (newline_id >= 0 ? tokens_per_image.size() : 0);
-    for (int tcnt : tokens_per_image) reserve_n += static_cast<size_t>(tcnt > 0 ? tcnt - 1 : 0);
+    for (int tcnt : tokens_per_image) {
+        if (tcnt < 0) { err = "vision: negative token count for image placeholder"; return false; }
+        reserve_n += static_cast<size_t>(tcnt > 0 ? tcnt - 1 : 0);
+    }
     out.reserve(reserve_n);
     size_t k = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -761,6 +804,7 @@ bool vision_expand_pads(const VisionCfg& c, const std::vector<int>& ids, const s
 }
 
 bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err) {
+    if (c.merge <= 0) { err = "vision: invalid spatial merge size"; return false; }
     const int n = static_cast<int>(ids.size());
     for (int a = 0; a < 3; ++a) out.p[a].assign(static_cast<size_t>(n), 0);
     int next = 0;
@@ -776,8 +820,10 @@ bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, con
         int j = i;
         while (j < n && ids[static_cast<size_t>(j)] == c.image_token) ++j;
         if (k >= grids.size()) { err = "the prompt has more image runs than pictures"; return false; }
+        if (grids[k].first < 0 || grids[k].second < 0 || grids[k].first % c.merge != 0 || grids[k].second % c.merge != 0) { err = "picture " + std::to_string(k + 1) + ": invalid vision grid"; return false; }
         const int lh = grids[k].first / c.merge, lw = grids[k].second / c.merge;
-        if (j - i != lh * lw) { err = "picture " + std::to_string(k + 1) + ": the prompt has " + std::to_string(j - i) + " image-pad tokens, the picture needs " + std::to_string(lh * lw); return false; }
+        const int64_t expected_toks = static_cast<int64_t>(lh) * static_cast<int64_t>(lw);
+        if (static_cast<int64_t>(j - i) != expected_toks) { err = "picture " + std::to_string(k + 1) + ": the prompt has " + std::to_string(j - i) + " image-pad tokens, the picture needs " + std::to_string(expected_toks); return false; }
         const int t = next;
         for (int r = 0; r < lh; ++r)
             for (int cc = 0; cc < lw; ++cc) {
@@ -798,6 +844,7 @@ bool vision_mrope_positions(const VisionCfg& c, const std::vector<int>& ids, con
 // Qwen's processor layout (what strata's GENI path does for the same model): a picture of lh x lw merged tokens at position p has t = p, h = p + row, w = p + col; the text after it starts at
 // p + max(lh, lw).  Text: the three axes equal the running position.
 bool vision_mrope_positions_qwen(const VisionCfg& c, const std::vector<int>& ids, const std::vector<std::pair<int, int>>& grids, MmPositions& out, std::string& err) {
+    if (c.merge <= 0) { err = "vision: invalid spatial merge size"; return false; }
     const int n = static_cast<int>(ids.size());
     for (int a = 0; a < 3; ++a) out.p[a].assign(static_cast<size_t>(n), 0);
     int next = 0;
@@ -813,8 +860,10 @@ bool vision_mrope_positions_qwen(const VisionCfg& c, const std::vector<int>& ids
         int j = i;
         while (j < n && ids[static_cast<size_t>(j)] == c.image_token) ++j;
         if (k >= grids.size()) { err = "the prompt has more image runs than pictures"; return false; }
+        if (grids[k].first < 0 || grids[k].second < 0 || grids[k].first % c.merge != 0 || grids[k].second % c.merge != 0) { err = "picture " + std::to_string(k + 1) + ": invalid vision grid"; return false; }
         const int lh = grids[k].first / c.merge, lw = grids[k].second / c.merge;
-        if (j - i != lh * lw) { err = "picture " + std::to_string(k + 1) + ": the prompt has " + std::to_string(j - i) + " image-pad tokens, the picture needs " + std::to_string(lh * lw); return false; }
+        const int64_t expected_toks = static_cast<int64_t>(lh) * static_cast<int64_t>(lw);
+        if (static_cast<int64_t>(j - i) != expected_toks) { err = "picture " + std::to_string(k + 1) + ": the prompt has " + std::to_string(j - i) + " image-pad tokens, the picture needs " + std::to_string(expected_toks); return false; }
         for (int r = 0; r < lh; ++r)
             for (int cc = 0; cc < lw; ++cc) {
                 const size_t idx = static_cast<size_t>(i + r * lw + cc);

@@ -81,9 +81,7 @@ uint64_t umwait_cycles() {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
-}  // namespace
 
-namespace {
 alignas(64) std::atomic<int> g_host_core{(int) HostCore::First};
 
 bool zen5_adaptive_spin_on() noexcept {
@@ -247,20 +245,20 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     {
         const char* limit = nullptr;
         n_ = pick_workers(env_known, &limit);
-    if (zen5_phys_cap_on()) {
-        const int phys = topo_.p_cores > 0
-                             ? topo_.p_cores
-                             : (int) topo_.worker_cores.size() + (topo_.host_core >= 0 ? 1 : 0);
-        const int max_threads = (std::min)(8, (std::max)(1, phys));
-        const int max_workers = (std::max)(1, max_threads - (host_works_ ? 1 : 0));
-        if (n_ > max_workers) {
-            std::fprintf(stderr,
-                         "strata cpu pool: STRATA_ZEN5_PHYS_CAP=1: capped workers %d -> %d (total %d threads <= %d physical cores)\n",
-                         n_, max_workers, max_workers + (host_works_ ? 1 : 0), max_threads);
-            n_ = max_workers;
-            limit = "STRATA_ZEN5_PHYS_CAP=1 (<=8 physical-core threads)";
+        if (zen5_phys_cap_on()) {
+            const int phys = topo_.p_cores > 0
+                                 ? topo_.p_cores
+                                 : (int) topo_.worker_cores.size() + (topo_.host_core >= 0 ? 1 : 0);
+            const int max_threads = (std::min)(8, (std::max)(1, phys));
+            const int max_workers = (std::max)(1, max_threads - (host_works_ ? 1 : 0));
+            if (n_ > max_workers) {
+                std::fprintf(stderr,
+                             "strata cpu pool: STRATA_ZEN5_PHYS_CAP=1: capped workers %d -> %d (total %d threads <= %d physical cores)\n",
+                             n_, max_workers, max_workers + (host_works_ ? 1 : 0), max_threads);
+                n_ = max_workers;
+                limit = "STRATA_ZEN5_PHYS_CAP=1 (<=8 physical-core threads)";
+            }
         }
-    }
         if (limit != nullptr) plan_limit_ = limit;
     }
     plan_cores_ = wplan.cores;
@@ -407,10 +405,13 @@ ExpertPool::~ExpertPool() {
         g_numa_plan = NumaSplitPlan{};
         g_numa_owner = nullptr;
     }
-    stop_.store(true, std::memory_order_release);
-    // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
+    pf_abort_.store(true, std::memory_order_release);
+    stop_.store(true, std::memory_order_seq_cst);
+    // Bump the epoch so a PARKED/SLEEPING worker notices the stop flag rather than sleeping through it.
     publish();
-    for (auto& t : threads_) t.join();
+    for (auto& t : threads_) {
+        if (t.joinable()) t.join();
+    }
 }
 
 void ExpertPool::publish() {
@@ -428,7 +429,7 @@ void ExpertPool::publish() {
         }
 #elif defined(__linux__)
         if (fast_wake_) {
-            const int wake_n = stop_.load(std::memory_order_relaxed)
+            const int wake_n = stop_.load(std::memory_order_acquire)
                                    ? INT_MAX
                                    : (per_worker_ ? n_ : (std::max)(1, (std::min)(njobs_, n_)));
             linux_futex_wake(&epoch_, wake_n);
@@ -479,7 +480,7 @@ void ExpertPool::worker(int id) {
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
-            if (stop_.load(std::memory_order_relaxed)) return;
+            if (stop_.load(std::memory_order_acquire)) return;
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
             if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
                 _umonitor((void*) &epoch_);
@@ -538,7 +539,7 @@ void ExpertPool::worker(int id) {
             wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
             sleepers_.fetch_add(1, std::memory_order_seq_cst);
             sleep_cv_.wait(lk, [&] {
-                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_acquire);
             });
             sleepers_.fetch_sub(1, std::memory_order_relaxed);
             wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
@@ -575,6 +576,7 @@ int ExpertPool::claim(uint32_t epoch) {
 }
 
 int ExpertPool::claim_slice(uint32_t epoch, int slice) {
+    if (slice < 0 || slice >= numa_n_ || !nsync_) return -1;
     NodeSync& ns = nsync_[(size_t) slice];
     uint64_t h = ns.head.load(std::memory_order_acquire);
     for (;;) {
@@ -615,11 +617,12 @@ std::string ExpertPool::numa_counters() const {
 }
 
 int ExpertPool::numa_plan_phase(int per, int nb) {
+    if (numa_n_ <= 0 || per <= 0 || nb <= 0 || !nsync_) return 0;
     int base = 0;
     for (int k = 0; k < numa_n_; ++k) {
         NodeSync& ns = nsync_[(size_t) k];
-        ns.row0 = per * k / numa_n_;
-        ns.h = per * (k + 1) / numa_n_ - ns.row0;
+        ns.row0 = (int) ((int64_t) per * k / numa_n_);
+        ns.h = (int) ((int64_t) per * (k + 1) / numa_n_) - ns.row0;
         ns.rows = (int64_t) nb * ns.h;
         // about three tasks per thread of the slice's node; an explicit --pool-tasks is shared between the slices
         const int64_t want = tasks_ == 0 ? 3 * (int64_t) slice_threads_[(size_t) k] : (int64_t) (std::max)(1, tasks_ / 2);
@@ -710,6 +713,7 @@ void ExpertPool::wait_parked(const char* what) {
 }
 
 void ExpertPool::wait_done(int n) {
+    if (n <= 0) return;
     hstate_.store(kWaitDone, std::memory_order_relaxed);
     if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;

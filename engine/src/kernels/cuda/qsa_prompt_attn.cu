@@ -558,10 +558,12 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
                            void* stream) {
 #if defined(__HIPCC__)
+    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s;
+    (void) scratch; (void) scratch_floats; (void) attn; (void) n_q; (void) stream;
     return false;
 #else
     if (n_q <= 0) return true;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
+    if (!q || !attn || !scratch || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
         pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr)
         return false;
@@ -611,7 +613,7 @@ namespace {
 #if defined(__HIPCC__)
 inline bool qsa_prompt_attn_matrix_cores_requested_dev(int dev) {
     const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
-    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) &&
+    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_acquire) &&
            (mode >= 1 || rdna3_bf16_fa_on() || (arch == 1 && qsa_prefill_fuse_gfx11_on()) ||
             (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
 }
@@ -644,7 +646,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
                                  void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+    if (n_q <= 0 || q == nullptr || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
@@ -658,6 +660,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+    if (!q || !attn) return false;
 #if defined(STRATA_HIP_GFX906)
     return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
 #elif defined(__HIPCC__)

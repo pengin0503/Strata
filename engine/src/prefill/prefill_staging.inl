@@ -46,7 +46,8 @@ struct Stager {
                                                                       : cudaEventDisableTiming) != cudaSuccess) return false;
         }
         cudaGetDevice(&device);
-        for (int t = 0; t < nthreads; ++t)
+        const int n_workers = std::max(1, nthreads);
+        for (int t = 0; t < n_workers; ++t)
             threads.emplace_back([this] {
                 // --aux-cpus: the copy threads go to the spare CPUs with the other helpers; STRATA_AUX_STAGER=0 leaves them where
                 // they were created (a small spare set would then hold all of them: it limits the copy rate of a long read)
@@ -83,7 +84,8 @@ struct Stager {
                 // pp-opt: a run of up to `batch` consecutive jobs (batch <= kRing, so the earliest unfinished run
                 // never waits for a buffer of its own)
                 int k = 1;
-                const int j = claim(seen, batch, k);
+                const int want = std::clamp(batch, 1, std::min(kMaxBatch, kRing));
+                const int j = claim(seen, want, k);
                 if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
                 for (int i = j; i < j + k; ++i) {
                     // The copies run ahead of the DMAs, so most of these threads spend most of a prompt waiting here: sleep
@@ -110,17 +112,25 @@ struct Stager {
                 uint8_t* rd[kMaxBatch];
                 size_t nr = 0;
                 core::ExpertSource* from = nullptr;
+                auto flush_blobs = [&] {
+                    if (nr > 0 && !from->copy_blobs(rl, re, rd, nr)) {
+                        std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
+                        std::abort();
+                    }
+                    nr = 0;
+                };
                 for (int i = j; i < j + k; ++i) {
                     if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
                     const Job& jb = jobs[(size_t) i];
-                    if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
+                    if (jb.from == nullptr) {
+                        if (jb.src && jb.bytes > 0) std::memcpy(buf[i % kRing], jb.src, jb.bytes);
+                        continue;
+                    }
+                    if (nr > 0 && jb.from != from) flush_blobs();
                     from = jb.from;
                     rl[nr] = jb.l; re[nr] = jb.e; rd[nr] = buf[i % kRing]; ++nr;
                 }
-                if (nr > 0 && !from->copy_blobs(rl, re, rd, nr)) {
-                    std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
-                    std::abort();
-                }
+                flush_blobs();
                 for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -140,6 +150,10 @@ struct Stager {
     /// A layer's jobs; the previous layer's are finished (finish()).
     void start(std::vector<Job>&& js) {
         if (js.empty()) return;
+        if (js.size() > 0xffffu) {
+            std::fprintf(stderr, "prefill: stager job count %zu exceeds 65535\n", js.size());
+            std::abort();
+        }
         std::lock_guard<std::mutex> lk(mu);
         jobs = std::move(js);
         if (ready_cap < jobs.size()) {
@@ -158,7 +172,7 @@ struct Stager {
     }
     /// Layer-major prefill: job j's bytes are not needed after all (the routing skipped the expert) - a thread that has not
     /// started it yet marks it ready without reading.  Never waited for, so its buffer's content does not matter.
-    void skip(int j) { skipped[(size_t) j].store(1, std::memory_order_release); }
+    void skip(int j) { if (j >= 0 && (size_t) j < ready_cap) skipped[(size_t) j].store(1, std::memory_order_release); }
     /// Layer-major prefill, before wait(j): the launching thread stages its jobs in increasing order, so a job below j
     /// it has not issued was skipped and never gets a DMA - the watermark moves to j.  A skipped job is never issued,
     /// so without this a routed job after about a ring's depth of skipped ones waits for `issued` forever.
@@ -293,14 +307,14 @@ struct PeerPrefill {
         cudaGetDevice(&prev);
         cudaSetDevice(dev);
         if (s) cudaStreamSynchronize(s);
+        if (s_out) cudaStreamSynchronize(s_out);
+        if (s_cp) cudaStreamSynchronize(s_cp);
         ctx.reset();
         up_ring.release();
         for (void* p : owned) cudaFree(p);
         if (ev_done) cudaEventDestroy(ev_done);
-        if (s_out) cudaStreamSynchronize(s_out);
         for (cudaEvent_t e : ev_grp) if (e) cudaEventDestroy(e);
         for (cudaEvent_t e : ev_dm) if (e) cudaEventDestroy(e);
-        if (s_cp) cudaStreamSynchronize(s_cp);
         for (cudaEvent_t e : pcopied) if (e) cudaEventDestroy(e);
         for (cudaEvent_t e : pused) if (e) cudaEventDestroy(e);
         if (s_cp) cudaStreamDestroy(s_cp);
@@ -332,7 +346,7 @@ struct PinnedUpload {
     size_t n = 0;
     cudaEvent_t ev = nullptr;
     void init(size_t count) {
-        if (p || force_pageable()) return;
+        if (p || count == 0 || force_pageable()) return;
         if (cudaHostAlloc((void**) &p, count * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();
             p = nullptr;
@@ -348,6 +362,8 @@ struct PinnedUpload {
         }
     }
     bool upload(void* dst, const int32_t* src, size_t count, cudaStream_t s) {
+        if (count == 0) return true;
+        if (!dst || !src) return false;
         const size_t bytes = count * sizeof(int32_t);
         if (!p || count > n) return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
         if (cudaEventSynchronize(ev) != cudaSuccess) return false;   // the previous upload is out of the buffer
@@ -389,7 +405,7 @@ struct PrefillWarmer {
                     j = std::move(queue.front());
                     queue.erase(queue.begin());
                 }
-                src->warm(j.layer, j.experts.data(), (int64_t) j.experts.size());
+                if (src) src->warm(j.layer, j.experts.data(), (int64_t) j.experts.size());
                 warmed.fetch_add((int64_t) j.experts.size(), std::memory_order_relaxed);
             }
         });

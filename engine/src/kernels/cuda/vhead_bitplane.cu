@@ -28,6 +28,9 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "vhead_bitplane requires Wave32 on 
 #endif
 
 #ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
 // WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
 #define STRATA_HIP_LDS_BARRIER()                                        \
     do {                                                                \
@@ -36,6 +39,9 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "vhead_bitplane requires Wave32 on 
         __builtin_amdgcn_s_barrier();                                   \
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
     } while (0)
+#else
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 #endif
 
 #include <algorithm>
@@ -80,20 +86,42 @@ struct Q81Block {
 };
 static_assert(sizeof(Q81Block) == 36);
 
-// Pure RDNA3 Wave32 DPP butterfly primitives (gfx1101: permlanex16 + row_xmask mov_dpp, zero LDS traffic).
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+#define STRATA_VHEAD_SM80 1
+#else
+#define STRATA_VHEAD_SM80 0
+#endif
+
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
+// RDNA3 Wave32 DPP butterfly primitives on gfx1101 (permlanex16 + row_xmask mov_dpp, zero LDS traffic),
+// with __shfl_xor_sync fallback for CUDA (sm_86 / NVIDIA).
 template <int O>
 __device__ __forceinline__ int vhead_shfl_xor_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ float vhead_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(vhead_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ double vhead_shfl_xor_f64(double v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     int h[2];
     memcpy(h, &v, sizeof(double));
     h[0] = vhead_shfl_xor_i32<O>(h[0]);
@@ -101,6 +129,9 @@ __device__ __forceinline__ double vhead_shfl_xor_f64(double v) {
     double out;
     memcpy(&out, h, sizeof(double));
     return out;
+#else
+    return __shfl_xor_sync(kWarpFullMask, v, O);
+#endif
 }
 
 __device__ __forceinline__ int32_t float_to_ordered(float f) {
@@ -120,7 +151,36 @@ __device__ __forceinline__ unsigned long long pack_val_row(float val, int32_t ro
     return ((unsigned long long) float_to_u32_ordered(val) << 32) | (unsigned long long) (0xFFFFFFFFu - (uint32_t) row);
 }
 
-// SM80 PTX mma.sync helpers stripped for RX 7800 XT (gfx1101) exclusive build.
+__device__ __forceinline__ void atomic_max_float(int32_t* addr, float val) {
+    atomicMax(addr, float_to_ordered(val));
+}
+
+__device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
+    const uint32_t v = (uint32_t) (p & 0x000Fu) |
+                       ((uint32_t) (p & 0x00F0u) << 4) |
+                       ((uint32_t) (p & 0x0F00u) << 8) |
+                       ((uint32_t) (p & 0xF000u) << 12);
+    return v | ((v & 0x08080808u) * 0x1Eu);
+}
+
+#if STRATA_VHEAD_SM80
+__device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_s8_m16n8k16(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+#endif
 
 // ---- Load-time lossless tiled repack kernels ----
 
@@ -361,15 +421,192 @@ __global__ void __launch_bounds__(128, 4) vhead_prep_kernel(const Q81Block* __re
 // ---- Stage 1 Screen: High-occupancy K-chunked INT8 TC streaming over hi_tiled (~5 KB smem -> 4-6 CTAs/SM!) ----
 // 4 warps (128 threads) per block, 64 output rows per block, non-persistent full grid (matching dense_i8_tc's
 // 621 GB/s bandwidth utilization!), writing L2-resident tile_hi[T][n_tiles] with zero candidate-list atomics.
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128, 2)
+#else
+#define STRATA_VHEAD_STAGE1_LB __launch_bounds__(128)
+#endif
+
 template <bool IS_Q6K, int MAX_NTILES>
-__global__ void __launch_bounds__(128, 2) vhead_stage1_tc_kernel(
+__global__ void STRATA_VHEAD_STAGE1_LB vhead_stage1_tc_kernel(
     const void* __restrict__ hi_tiled, const uint16_t* __restrict__ d_tiled, const float* __restrict__ rho,
     const Q81Block* __restrict__ xq, const float* __restrict__ x_norm, const float* __restrict__ x_sum,
     int n_in, int n_out, int T,
     int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi) {
-    // SM80 PTX INT8 TC Stage 1 stripped for RX 7800 XT (gfx1101) exclusive build; vhead_bitplane_supported() returns false.
+#if STRATA_VHEAD_SM80
+    constexpr int WARPS = 4;
+    constexpr int MAX_T = MAX_NTILES * 8;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int nb32 = n_in >> 5;
+    const int n_scales = IS_Q6K ? (n_in >> 4) : nb32;
+    const int n_tiles = (n_out + 15) >> 4;
+    const int tile = (int) blockIdx.x * WARPS + warp;
+    if (tile >= n_tiles) return;
+
+    // K-chunked 256-elem (8 block_q8_1) shared memory: only ~5.1 KB (T<=8) or ~10.2 KB (T<=16) -> max occupancy!
+    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    __shared__ float s_dx[MAX_T * 8];
+    __shared__ float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
+    __shared__ float s_xnorm[MAX_T];
+
+    if (tid < MAX_T) s_xnorm[tid] = tid < T ? x_norm[tid] : 0.0f;
+
+    const int r_base = tile << 4;
+    const int r0 = r_base + g;
+    const int r1 = r_base + 8 + g;
+    const bool v0 = r0 < n_out;
+    const bool v1 = r1 < n_out;
+
+    float acc[MAX_NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < MAX_NTILES; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    const uint2* hi2_base = reinterpret_cast<const uint2*>(hi_tiled) + (size_t) tile * nb32 * 32u + lane;
+    const uint32_t* hi1_base = reinterpret_cast<const uint32_t*>(hi_tiled) + (size_t) tile * n_scales * 32u + lane;
+    const uint16_t* dt_base = d_tiled + (size_t) tile * n_scales * 16u;
+
+    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
+        // Cooperatively load MAX_T * 8 Q81Blocks into ~5 KB smem, pre-scaling dx and xsum ONCE!
+        for (int idx = tid; idx < MAX_T * 8; idx += 128) {
+            const int t = idx >> 3;
+            const int b = idx & 7;
+            if (t < T) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b];
+                const float dx = __low2float(blk.ds);
+                s_dx[idx] = IS_Q6K ? (4.0f * dx) : (16.0f * dx);
+                if constexpr (IS_Q6K) {
+                    s_xsum[t * 16 + 2 * b + 0] = 2.0f * x_sum[(size_t) t * n_scales + (k_blk0 + b) * 2 + 0];
+                    s_xsum[t * 16 + 2 * b + 1] = 2.0f * x_sum[(size_t) t * n_scales + (k_blk0 + b) * 2 + 1];
+                } else {
+                    s_xsum[idx] = 8.0f * x_sum[(size_t) t * n_scales + (k_blk0 + b)];
+                }
+                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+                dst4[0] = make_uint4(src32[0], src32[1], src32[2], src32[3]);
+                dst4[1] = make_uint4(src32[4], src32[5], src32[6], src32[7]);
+            } else {
+                s_dx[idx] = 0.0f;
+                if constexpr (IS_Q6K) {
+                    s_xsum[t * 16 + 2 * b + 0] = 0.0f;
+                    s_xsum[t * 16 + 2 * b + 1] = 0.0f;
+                } else {
+                    s_xsum[idx] = 0.0f;
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + idx * 32);
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        if constexpr (!IS_Q6K) {
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint2 pk = __ldg(hi2_base + (size_t) (k_blk0 + b) * 32u);
+                const uint32_t a0 = unpack_s4x4((uint16_t) (pk.x & 0xFFFFu));
+                const uint32_t a1 = unpack_s4x4((uint16_t) (pk.x >> 16));
+                const uint32_t a2 = unpack_s4x4((uint16_t) (pk.y & 0xFFFFu));
+                const uint32_t a3 = unpack_s4x4((uint16_t) (pk.y >> 16));
+                const uint16_t* db = dt_base + (size_t) (k_blk0 + b) * 16u;
+                const float dw0 = __half2float(__ushort_as_half(__ldg(db + g)));
+                const float dw1 = __half2float(__ushort_as_half(__ldg(db + 8 + g)));
+
+#pragma unroll
+                for (int nt = 0; nt < MAX_NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + tig * 4);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+
+                    const int t0 = nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    acc[nt][0] = fmaf(dw0, fmaf(s_dx[t0 * 8 + b], (float) d[0], s_xsum[t0 * 8 + b]), acc[nt][0]);
+                    acc[nt][1] = fmaf(dw0, fmaf(s_dx[t1 * 8 + b], (float) d[1], s_xsum[t1 * 8 + b]), acc[nt][1]);
+                    acc[nt][2] = fmaf(dw1, fmaf(s_dx[t0 * 8 + b], (float) d[2], s_xsum[t0 * 8 + b]), acc[nt][2]);
+                    acc[nt][3] = fmaf(dw1, fmaf(s_dx[t1 * 8 + b], (float) d[3], s_xsum[t1 * 8 + b]), acc[nt][3]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int sb = 0; sb < 16; ++sb) {
+                const int b = sb >> 1;
+                const int half16 = sb & 1;
+                const int gsub = k_blk0 * 2 + sb;
+                const uint32_t pk = __ldg(hi1_base + (size_t) gsub * 32u);
+                const uint32_t a0 = unpack_s4x4((uint16_t) (pk & 0xFFFFu));
+                const uint32_t a1 = unpack_s4x4((uint16_t) (pk >> 16));
+                const uint16_t* db = dt_base + (size_t) gsub * 16u;
+                const float dw0 = __half2float(__ushort_as_half(__ldg(db + g)));
+                const float dw1 = __half2float(__ushort_as_half(__ldg(db + 8 + g)));
+
+#pragma unroll
+                for (int nt = 0; nt < MAX_NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + half16 * 16 + tig * 4);
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k16(d, a0, a1, b0);
+
+                    const int t0 = nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    acc[nt][0] = fmaf(dw0, fmaf(s_dx[t0 * 8 + b], (float) d[0], s_xsum[t0 * 16 + sb]), acc[nt][0]);
+                    acc[nt][1] = fmaf(dw0, fmaf(s_dx[t1 * 8 + b], (float) d[1], s_xsum[t1 * 16 + sb]), acc[nt][1]);
+                    acc[nt][2] = fmaf(dw1, fmaf(s_dx[t0 * 8 + b], (float) d[2], s_xsum[t0 * 16 + sb]), acc[nt][2]);
+                    acc[nt][3] = fmaf(dw1, fmaf(s_dx[t1 * 8 + b], (float) d[3], s_xsum[t1 * 16 + sb]), acc[nt][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float rho0 = v0 ? __ldg(rho + r0) : 0.0f;
+    const float rho1 = v1 ? __ldg(rho + r1) : 0.0f;
+
+#pragma unroll
+    for (int nt = 0; nt < MAX_NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig;
+        const int t1 = t0 + 1;
+        const int ts[2] = {t0, t1};
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int tc = ts[c];
+            const bool active = tc < T;
+            const float xn = active ? s_xnorm[tc] : 0.0f;
+            const float ap0 = acc[nt][c];
+            const float rad0 = rho0 * xn;
+            const float lo0 = (active && v0) ? (ap0 - rad0) : -1e30f;
+            const float hi0 = (active && v0) ? (ap0 + rad0) : -1e38f;
+            const float ap1 = acc[nt][2 + c];
+            const float rad1 = rho1 * xn;
+            const float lo1 = (active && v1) ? (ap1 - rad1) : -1e30f;
+            const float hi1 = (active && v1) ? (ap1 + rad1) : -1e38f;
+
+            float tile_lo = fmaxf(lo0, lo1);
+            float tile_hi = fmaxf(hi0, hi1);
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<4>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<4>(tile_hi));
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<8>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<8>(tile_hi));
+            tile_lo = fmaxf(tile_lo, vhead_shfl_xor_f32<16>(tile_lo));
+            tile_hi = fmaxf(tile_hi, vhead_shfl_xor_f32<16>(tile_hi));
+            if (active && g == 0) {
+                d_tile_hi[(size_t) tc * (size_t) n_tiles + (size_t) tile] = tile_hi;
+                if (tile_lo > ordered_to_float(*reinterpret_cast<volatile int32_t*>(d_max_lo + tc))) {
+                    atomic_max_float(d_max_lo + tc, tile_lo);
+                }
+            }
+        }
+    }
+#else
     (void) hi_tiled; (void) d_tiled; (void) rho; (void) xq; (void) x_norm; (void) x_sum;
     (void) n_in; (void) n_out; (void) T; (void) d_max_lo; (void) d_tile_hi;
+#endif
 }
 
 // ---- Exact dot helpers for Stage 2 ----
@@ -480,10 +717,32 @@ __global__ void __launch_bounds__(32, 1) vhead_extract_tokens_kernel(const unsig
     }
 }
 
+int current_cc() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static std::atomic<int> cc_cache[32] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) { (void) cudaGetLastError(); return 0; }
+    int cc = cc_cache[dev].load(std::memory_order_relaxed);
+    if (cc == 0) {
+        int mj = 0, mn = 0;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        cc = mj * 10 + mn;
+        cc_cache[dev].store(cc, std::memory_order_relaxed);
+    }
+    return cc;
+#endif
+}
+
 }  // namespace
 
 bool vhead_bitplane_supported() {
-    return false;  // SM80 PTX Stage-1 bit-plane head is disabled on RX 7800 XT (gfx1101)
+    return current_cc() >= 80;
 }
 
 bool vhead_bitplane_enabled() {

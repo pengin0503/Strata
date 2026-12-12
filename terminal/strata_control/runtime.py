@@ -56,15 +56,38 @@ WINDOWS = os.name == "nt"
 _STARTED_HOSTS: dict[str, subprocess.Popen] = {}
 
 
+def _version_sort_key(name: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", name))
+
+
 def _preserve_rocm_ld_library_path(env: dict[str, str]) -> dict[str, str]:
-    """On Linux, keep $ROCM_PATH/lib & lib64 (or /opt/rocm/lib & lib64) on LD_LIBRARY_PATH without duplicating."""
+    """On Linux, keep ROCm ($ROCM_PATH, /opt/rocm, or latest /opt/rocm-*) and CUDA ($CUDA_HOME, /usr/local/cuda)
+    library directories on LD_LIBRARY_PATH without duplicating or clobbering existing entries."""
     if not sys.platform.startswith("linux"):
         return env
-    rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip() or "/opt/rocm"
-    rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
-    if rocm_dirs:
+    rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip()
+    if not rocm_root:
+        if os.path.isdir("/opt/rocm"):
+            rocm_root = "/opt/rocm"
+        else:
+            opt = Path("/opt")
+            try:
+                versioned = sorted(
+                    (c for c in opt.glob("rocm-*") if c.is_dir()),
+                    key=lambda c: (_version_sort_key(c.name), c.name),
+                    reverse=True,
+                )
+            except OSError:
+                versioned = []
+            rocm_root = str(versioned[0]) if versioned else "/opt/rocm"
+    extra_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
+    cuda_root = (env.get("CUDA_HOME") or os.environ.get("CUDA_HOME") or env.get("CUDA_PATH") or os.environ.get("CUDA_PATH") or "").strip() or "/usr/local/cuda"
+    for d in (os.path.join(cuda_root, "lib64"), os.path.join(cuda_root, "lib")):
+        if os.path.isdir(d) and d not in extra_dirs:
+            extra_dirs.append(d)
+    if extra_dirs:
         existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-        merged = existing + [d for d in rocm_dirs if d not in existing]
+        merged = existing + [d for d in extra_dirs if d not in existing]
         env["LD_LIBRARY_PATH"] = os.pathsep.join(merged)
     return env
 
@@ -1020,7 +1043,16 @@ class Host:
                     started = winproc.process_started(pid)     # one more try: the child may not be queryable yet
                 if started is not None:
                     payload["started"] = started   # tells this process from a later one with the same number
-        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload) + "\n").encode())
+        profiles._atomic(_child_marker(self.name, self.token), (json.dumps(payload) + "\n").encode("utf-8"))
+
+    def _host_arg(self) -> str:
+        args = self.args or []
+        for idx, tok in enumerate(args):
+            if tok == "--host" and idx + 1 < len(args):
+                return args[idx + 1]
+            if isinstance(tok, str) and tok.startswith("--host="):
+                return tok.split("=", 1)[1]
+        return "127.0.0.1"
 
     def _plan(self) -> tuple[dict, list[str], Path, bytes]:
         from strata_cli.cli import _launch_plan
@@ -1213,7 +1245,7 @@ class Host:
                     key = (child.pid, ready["instance_id"])
                     if self.probe_key != key:
                         self.probe_key, self.probe_result = key, None
-                        host = self.args[self.args.index("--host") + 1]
+                        host = self._host_arg()
                         threading.Thread(target=self._verify_ready,
                                          args=(ready, key, host, self.source_bytes,
                                                self.expected_attestation,
@@ -1310,7 +1342,15 @@ class Host:
         if WINDOWS:
             from serve import winjob
             if not winjob.terminate():
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True)
+                try:
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(child.pid)],
+                        capture_output=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
             try:
                 child.kill()
             except OSError:
@@ -1438,7 +1478,7 @@ class Host:
                 "current_profile_revision": self.revision,
                 "candidate_profile_revision": plan["profile_revision"],
                 "current_source_config": str(self.source), "candidate_source_config": str(source),
-                "current_source_sha256": hashlib.sha256(self.source_bytes).hexdigest(),
+                "current_source_sha256": hashlib.sha256(self.source_bytes or b"").hexdigest(),
                 "candidate_source_sha256": hashlib.sha256(source_bytes).hexdigest(),
                 "source_switch": switched, "source_migration": migrated,
                 "rollback_snapshot_required": migrated,
@@ -1486,7 +1526,7 @@ class Host:
                     raise readiness.ReadinessError("probe_invalid_ready_file")
                 if not _ready_pid_is_child(ready.get("pid"), self.child.pid) or ready.get("instance_id") != current["instance_id"]:
                     raise readiness.ReadinessError("probe_instance_mismatch")
-                host = self.args[self.args.index("--host") + 1]
+                host = self._host_arg()
                 result = readiness.verify(ready, self.source_bytes, expected_host=host,
                                           expected_instance=current["instance_id"],
                                           expected_attestation=self.expected_attestation, timeout=timeout,
@@ -1634,7 +1674,7 @@ class Host:
             self._mark_child("no_child")           # (#4250) before the state exists: a host lost from here on, before it starts a server, is recoverable
             self.state_fd = _write_new(self.state_path, (json.dumps({"schema_version": 1, "profile": self.name,
                                                                      "socket": bound_address, "token": self.token,
-                                                                     "host_pid": os.getpid()}) + "\n").encode())
+                                                                     "host_pid": os.getpid()}) + "\n").encode("utf-8"))
             self.starting = True
             threading.Thread(target=self._startup, name="strata-owner-startup", daemon=True).start()
             while self.running:
@@ -1686,7 +1726,7 @@ class Host:
                     except (OSError, ValueError):
                         response = {"ok": False, "error": "invalid_control_request", "exit_code": 2}
                     try:
-                        connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode())
+                        connection.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
                     except OSError:
                         pass
         finally:
@@ -1696,32 +1736,60 @@ class Host:
                     self._stop_child()
                 self._close_owner_pipe()
             if listener is not None:
-                listener.close()
+                try:
+                    listener.close()
+                except OSError:
+                    pass
             if WINDOWS and self.state_fd is not None:
                 # an open file cannot be deleted on Windows: the lease ends just before the state file does
-                _unlock_file(self.state_fd)
-                os.close(self.state_fd)
+                try:
+                    _unlock_file(self.state_fd)
+                except OSError:
+                    pass
+                try:
+                    os.close(self.state_fd)
+                except OSError:
+                    pass
                 self.state_fd = None
             try:
                 current = _read_state(self.name)
                 if current and current.get("token") == self.token:
                     self.state_path.unlink(missing_ok=True)
-            except ProfileError:
+            except (ProfileError, OSError):
                 pass
             if not owner_transport.WINDOWS:
                 # POSIX leaves a socket file behind; Windows leaves nothing (the listener's close
                 # releases the port). `Listener.close()` already unlinks the POSIX path, so this is
                 # a second, defensive attempt for the path the caller recorded.
-                Path(self.socket_path).unlink(missing_ok=True)
+                try:
+                    Path(self.socket_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
             if self.ready_path is not None:
-                self.ready_path.unlink(missing_ok=True)
-            _child_marker(self.name, self.token).unlink(missing_ok=True)
+                try:
+                    self.ready_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                _child_marker(self.name, self.token).unlink(missing_ok=True)
+            except OSError:
+                pass
             for snapshot in tuple(self.rollback_snapshots):
                 self._retire_snapshot(snapshot)
             if self.state_fd is not None:
-                os.close(self.state_fd)
-            _unlock_file(activity_lease)
-            os.close(activity_lease)
+                try:
+                    os.close(self.state_fd)
+                except OSError:
+                    pass
+                self.state_fd = None
+            try:
+                _unlock_file(activity_lease)
+            except OSError:
+                pass
+            try:
+                os.close(activity_lease)
+            except OSError:
+                pass
         return self.exit_status
 
 

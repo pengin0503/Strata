@@ -540,7 +540,7 @@ export function useComposerDraft(
         persistTimer.current = null;
         if (pendingDraftRef.current) {
           writeSavedDraft(pendingDraftRef.current.key, pendingDraftRef.current.value);
-          syncDraftToResume(pendingDraftRef.current.key, pendingDraftRef.current.value);
+          try { syncDraftToResume(pendingDraftRef.current.key, pendingDraftRef.current.value); } catch { }
           pendingDraftRef.current = null;
         }
       }
@@ -561,7 +561,7 @@ export function useComposerDraft(
     if (immediate) {
       pendingDraftRef.current = null;
       writeSavedDraft(draftKey, value);
-      syncDraftToResume(draftKey, value);
+      try { syncDraftToResume(draftKey, value); } catch { }
       return;
     }
     pendingDraftRef.current = { key: draftKey, value };
@@ -569,7 +569,7 @@ export function useComposerDraft(
       persistTimer.current = null;
       pendingDraftRef.current = null;
       writeSavedDraft(draftKey, value);
-      syncDraftToResume(draftKey, value);
+      try { syncDraftToResume(draftKey, value); } catch { }
     }, 250);
   }, [draftKey]);
 

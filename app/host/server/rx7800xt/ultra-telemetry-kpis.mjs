@@ -138,7 +138,7 @@ export function createSanitizeStats() {
 }
 
 export function mergeSanitizeStats(target, source) {
-  if (!source) return;
+  if (!target || !source) return;
   target.sanitizedFieldsCount += source.sanitizedFieldsCount || 0;
   target.truncatedArraysCount += source.truncatedArraysCount || 0;
   target.droppedInvalidCount += source.droppedInvalidCount || 0;
@@ -151,10 +151,15 @@ export function mergeSanitizeStats(target, source) {
  */
 export function sanitizeFiniteNumber(
   value,
-  { min = 0, max = Number.MAX_SAFE_INTEGER, clampOutOfRange = false, stats = null } = {},
+  opts = {},
 ) {
-  if (value === null || value === undefined || value === '') return null;
-  if (typeof value === 'boolean' || typeof value === 'symbol' || typeof value === 'object') {
+  const { min: rawMin = 0, max: rawMax = Number.MAX_SAFE_INTEGER, clampOutOfRange = false, stats = null } =
+    opts && typeof opts === 'object' ? opts : {};
+  const min = Number.isFinite(rawMin) ? rawMin : 0;
+  const max = Number.isFinite(rawMax) && rawMax >= min ? rawMax : Number.MAX_SAFE_INTEGER;
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  if (typeof value === 'boolean' || typeof value === 'symbol' || typeof value === 'object' || typeof value === 'function') {
     if (stats) stats.sanitizedFieldsCount += 1;
     return null;
   }
@@ -175,7 +180,7 @@ export function sanitizeFiniteNumber(
   }
   if (num > max) {
     if (stats) stats.sanitizedFieldsCount += 1;
-    return clampOutOfRange ? max : max;
+    return max;
   }
   return Object.is(num, -0) ? 0 : num;
 }
@@ -185,7 +190,7 @@ export function sanitizeFiniteNumber(
  */
 export function sanitizeString(value, maxLength = INPUT_LIMITS.MAX_STRING_LENGTH, stats = null) {
   if (value === null || value === undefined) return '';
-  if (typeof value === 'symbol' || typeof value === 'object') {
+  if (typeof value === 'symbol' || typeof value === 'object' || typeof value === 'function') {
     if (stats) stats.sanitizedFieldsCount += 1;
     return '';
   }
@@ -292,6 +297,7 @@ function pickTopMissReason(missReasonCounts) {
 
 export function worstLevel(levels) {
   let worst = 'UNKNOWN';
+  if (!Array.isArray(levels)) return worst;
   for (const lvl of levels) {
     if ((LEVEL_RANK[lvl] ?? 0) > (LEVEL_RANK[worst] ?? 0)) {
       worst = lvl;
@@ -755,6 +761,31 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
   );
   const vramUsedMib = rawUsedMib !== null ? rawUsedMib : rawUsedGib !== null ? rawUsedGib * 1024 : null;
 
+  // Optional heterogeneous secondary GPU (e.g. RTX 3060 12 GiB CUDA) VRAM accounting
+  let secondaryVramSummary = null;
+  if (Array.isArray(input.secondaryGpus) && input.secondaryGpus.length > 0) {
+    const capped = input.secondaryGpus.slice(0, 16);
+    let secUsed = 0;
+    let secTotal = 0;
+    let secCount = 0;
+    for (const g of capped) {
+      if (!g || typeof g !== 'object') continue;
+      const u = sanitizeFiniteNumber(g.vramUsedMiB ?? g.vramUsedMib, { min: 0, max: INPUT_LIMITS.MAX_SAFE_MIB, stats });
+      const t = sanitizeFiniteNumber(g.vramTotalMiB ?? g.vramTotalMib, { min: 0, max: INPUT_LIMITS.MAX_SAFE_MIB, stats });
+      if (u !== null) secUsed += u;
+      if (t !== null) secTotal += t;
+      secCount += 1;
+    }
+    if (secCount > 0) {
+      secondaryVramSummary = {
+        secondaryGpuCount: secCount,
+        secondaryVramUsedMib: round2(secUsed),
+        secondaryVramTotalMib: round2(secTotal),
+        combinedVramUsedMib: vramUsedMib !== null ? round2(vramUsedMib + secUsed) : null,
+      };
+    }
+  }
+
   const residentExperts = sanitizeFiniteNumber(input.residentExperts, {
     min: 0,
     max: INPUT_LIMITS.MAX_SAFE_COUNT,
@@ -896,6 +927,7 @@ export function evaluateVramPackingKpi(raw = {}, stats = null) {
     expertResidencyPct,
     residentExperts: residentExperts === null ? null : Math.round(residentExperts),
     totalExperts: totalExperts === null ? null : Math.round(totalExperts),
+    ...(secondaryVramSummary ? { multiGpu: secondaryVramSummary } : {}),
     alert,
   };
 }

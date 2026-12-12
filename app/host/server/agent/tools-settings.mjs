@@ -10,7 +10,8 @@
  * (runs the person's command; asks first in Manual and is refused in Plan). A person's own tool server (a web address or a program)
  * is added as `mcp__custom-<name>__...` and asks first in Manual like any connected tool.
  */
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GROUP_IDS, TOOL_GROUPS } from './tools-catalog.mjs';
 import { SHELLS, clampTimeoutSec } from './custom-command-run.mjs';
@@ -116,9 +117,14 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       else if (t.kind === 'command') commands[key] = { description: t.about, command: t.command, cwd: t.cwd, shell: t.shell, timeoutSec: t.timeoutSec };
     }
     mkdirSync(join(dataDir, 'agent'), { recursive: true });
-    const tmp = `${filePath}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ instructions, commands }, null, 1));
-    renameSync(tmp, filePath);
+    const tmp = `${filePath}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify({ instructions, commands }, null, 1));
+      renameSync(tmp, filePath);
+    } catch (error) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
     return { instructions: Object.keys(instructions).length, commands: Object.keys(commands).length };
   }
 
@@ -126,7 +132,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
 
   function view() {
     const s = state();
-    const probe = browser();
+    const probe = browser?.() ?? { found: false, name: null };
     return {
       groups: TOOL_GROUPS.map(g => ({ id: g.id, name: g.name, about: g.about, area: g.area, asks: g.asks, enabled: !s.off.includes(g.id) })),
       search: { provider: s.search.provider, keySet: !!s.search.key },
@@ -196,7 +202,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
           if (provider !== s.search.provider) s.search = { provider, key: '' };   // a key belongs to its service
         }
         if (change.search.key !== undefined) {
-          const key = String(change.search.key).trim();
+          const key = typeof change.search.key === 'string' ? change.search.key.trim() : '';
           if (!key || key.length > 500 || /[\s\0]/.test(key)) throw new Error('That key does not look right. Paste it again without spaces.');
           s.search = { ...s.search, key };
         }
@@ -232,6 +238,7 @@ export function createAgentTools({ read, write, dataDir, browser = () => ({ foun
       return view();
     },
     editCustom(id, body) {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Give the tool a short name: letters, numbers, spaces or hyphens.');
       const s = state();
       const at = s.custom.findIndex(t => t.id === id);
       if (at < 0) throw new Error('That tool is not in your list.');

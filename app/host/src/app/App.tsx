@@ -82,8 +82,12 @@ function AppShell() {
         bootOnce();
     }, []);
     useEffect(() => {
-        window.addEventListener('keydown', handleAppShortcut);
-        return () => window.removeEventListener('keydown', handleAppShortcut);
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
+            handleAppShortcut(e);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
     }, []);
     const compact = useMedia('(max-width: 1279px)');
     const mobile = useMedia('(max-width: 767px)');
@@ -154,7 +158,7 @@ function ConnectionBar() {
             setConnectingElapsed(false);
             return;
         }
-        const timer = setTimeout(() => setConnectingElapsed(true), 1800);
+        const timer = setTimeout(() => { if (mountedRef.current) setConnectingElapsed(true); }, 1800);
         return () => clearTimeout(timer);
     }, [connection]);
     if (connection === 'live' || (connection === 'connecting' && !connectingElapsed))
@@ -274,7 +278,7 @@ class AppBoundary extends Component<{
     render() {
         if (!this.state.failed)
             return this.props.children;
-        return <div className="app-recovery"><h1 className="h2">{tr("Strata couldn\u2019t show this screen")}</h1><p>{tr("Your saved conversations and settings are still available.")}</p><Btn variant="primary" onClick={() => { void bootstrap().then(() => { if (this.#mounted) this.setState({ failed: false }); }); }}>{tr("Retry")}</Btn></div>;
+        return <div className="app-recovery"><h1 className="h2">{tr("Strata couldn\u2019t show this screen")}</h1><p>{tr("Your saved conversations and settings are still available.")}</p><Btn variant="primary" onClick={() => { void bootstrap().then(() => { if (this.#mounted) this.setState({ failed: false }); }).catch(() => undefined); }}>{tr("Retry")}</Btn></div>;
     }
 }
 
@@ -291,7 +295,7 @@ function HelperWindow() {
     useEffect(() => {
       const controller = new AbortController();
       const search = new URLSearchParams({ sessionId, helperId });
-      let timer: ReturnType<typeof setTimeout>;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       async function read() {
         const reqController = new AbortController();
         const onParentAbort = () => reqController.abort(controller.signal.reason);
@@ -311,7 +315,9 @@ function HelperWindow() {
           clearTimeout(reqTimeout);
           controller.signal.removeEventListener('abort', onParentAbort);
         }
-        timer = setTimeout(() => void read(), 1000);
+        if (!controller.signal.aborted) {
+          timer = setTimeout(() => void read(), 1000);
+        }
       }
       void read();
       return () => { controller.abort(); clearTimeout(timer); };

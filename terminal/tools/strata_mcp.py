@@ -381,10 +381,14 @@ def proc_kill_tree(pid, ident) -> bool:
         return False
     if WIN:
         tree = proc_tree_snapshot(pid)                  # before taskkill: it walks parent ids, and a break in the chain hides the rest
-        r = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True,
-                           creationflags=CREATE_NO_WINDOW)
+        try:
+            r = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], capture_output=True,
+                               timeout=15, creationflags=CREATE_NO_WINDOW)
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
         kill_snapshot(tree)
-        return r.returncode == 0 or not proc_alive(pid, ident)
+        return ok or not proc_alive(pid, ident)
     pgid = int(pid)
     sent = False
     for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
@@ -533,14 +537,12 @@ def port_accepts(port: int, host="127.0.0.1", timeout=0.4) -> bool:
 
 def port_free(port: int, host="127.0.0.1") -> bool:
     import socket
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.bind((host, port))
-        return True
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((host, port))
+            return True
     except OSError:
         return False
-    finally:
-        s.close()
 
 
 # ------------------------------------------------------------------------------------------------ validation
@@ -1378,10 +1380,10 @@ class Strata:
                 g["usable"] = g["problem"] is None
         except Exception:                               # noqa: BLE001
             amd = []
+        if not WIN and not amd:                         # Linux KFD topology first: gives exact HIP ordinals, gfx arch, and usable flag
+            amd = kfd_gpus()
         if not WIN and not amd and shutil.which("rocm-smi"):
             amd = rocm_smi_gpus()
-        if not WIN and not amd:                         # no setup module, no rocm-smi (ROCm from a Python venv): the kernel's own list
-            amd = kfd_gpus()
         # A PC whose only NVIDIA cards are Pascal / Volta (two GTX 1080s) and that has no AMD card Strata can use: setup runs them with the
         # CUDA 12 engine (old_gpus_opt_in), so the app must not call it "no supported graphics card" and start both cards Off (#3655).
         # A PC with a newer card keeps recommending that one; naming an old card is still the opt-in.
@@ -2428,15 +2430,19 @@ def rocm_smi_gpus() -> list:
     if not isinstance(d, dict):
         return []
     out = []
-    for i, (card, v) in enumerate(sorted(d.items())):
+    def _card_key(kv):
+        suffix = kv[0][4:]
+        return (0, int(suffix)) if suffix.isdigit() else (1, kv[0])
+    for card, v in sorted(d.items(), key=_card_key):
         if not isinstance(v, dict) or not card.lower().startswith("card"):
             continue
         total = next((v[k] for k in v if "total" in k.lower() and "vram" in k.lower()), 0)
         try:
-            vram = int(total) / 2**30
-        except (TypeError, ValueError):
+            total_f = float(total)
+            vram = (total_f / 2**30) if (math.isfinite(total_f) and total_f > 0) else 0.0
+        except (TypeError, ValueError, OverflowError):
             vram = 0.0
-        out.append({"index": i, "name": v.get("Card Series") or v.get("Card SKU") or card, "vram_gb": round(vram, 1),
+        out.append({"index": len(out), "name": v.get("Card Series") or v.get("Card SKU") or card, "vram_gb": round(vram, 1),
                     "vendor": "amd", "usable": None, "problem": "listed by rocm-smi (setup checks the card itself)"})
     return out
 
@@ -2850,7 +2856,6 @@ class Tools:
                 context = context or (s.mac().recommend_context(hw.get("ram_gb") or 0) if s.mac() else 32768)
         if context is None:
             usable = s.engine_gpus(hw)
-            vram = max((g["vram_gb"] for g in usable), default=12)
             if md.get("inkling"):
                 from strata_control import inkling_family
                 context = inkling_family.DEFAULT_CONTEXT
@@ -2997,7 +3002,12 @@ class Tools:
                 "create_venv": s.python_override is None and not s.venv_python().exists(),
                 "args": args, "result": str(s.state_dir / "install-result.json")}
         spec_path = s.state_dir / "install-job.json"
-        spec_path.write_text(json.dumps(spec, indent=1), encoding="utf-8")
+        spec_tmp = spec_path.with_suffix(".json.tmp")
+        try:
+            spec_tmp.write_text(json.dumps(spec, indent=1), encoding="utf-8")
+            os.replace(spec_tmp, spec_path)
+        finally:
+            spec_tmp.unlink(missing_ok=True)
         s.save_state("install-result", None)
         env = _preserve_rocm_env(dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"))
         p = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--install-job", str(spec_path)],

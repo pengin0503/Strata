@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(128, 4) count_route_kernel(const int* __restri
 }
 
 void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s) {
-    if (n_pairs <= 0 || n_exp <= 0) return;
+    if (!ridx || !d_cnt || n_pairs <= 0 || n_exp <= 0 || il < 0) return;
     // Wave32-granular block sizing avoids idle waves during decode (n_pairs <= 32 -> 1 Wave32).
     const int blk = n_pairs <= 32 ? 32 : (n_pairs <= 64 ? 64 : 128);
     count_route_kernel<<<(n_pairs + blk - 1) / blk, blk, 0, s>>>(ridx, n_pairs, il * n_exp, n_exp, d_cnt);
@@ -42,7 +42,11 @@ constexpr int kRescueSlots = 48;
 
 uint64_t elastic_safe_cap_mib() {
     static const uint64_t cap = []() -> uint64_t {
-        const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+        const char* cap_env = nullptr;
+#if !defined(__HIP_PLATFORM_AMD__)
+        cap_env = std::getenv("STRATA_CUDA_SAFE_CAP_MIB");
+#endif
+        if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
         if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
         if (cap_env == nullptr || cap_env[0] == '\0') return 0ull;
         char* endp = nullptr;
@@ -97,10 +101,15 @@ bool usage_load(const std::string& path, size_t n, uint64_t total, std::vector<f
     uint32_t hdr[3];
     uint64_t tb = 0;
     float tk = 0;
-    bool ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == kUsageMagic && hdr[1] == 1 && hdr[2] == n && std::fread(&tb, 8, 1, f) == 1 && tb == total && std::fread(&tk, 4, 1, f) == 1;
+    bool ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == kUsageMagic && hdr[1] == 1 && hdr[2] == n && std::fread(&tb, 8, 1, f) == 1 && tb == total && std::fread(&tk, 4, 1, f) == 1 && std::isfinite(tk) && tk >= 0.0f;
     if (ok) {
         lt.resize(n);
         ok = std::fread(lt.data(), 4, n, f) == n;
+        if (ok) {
+            for (float& v : lt) {
+                if (!std::isfinite(v) || v < 0.0f) v = 0.0f;
+            }
+        }
     }
     std::fclose(f);
     if (ok) tokens = tk;
@@ -119,10 +128,14 @@ bool usage_save(const std::string& path, const std::vector<float>& lt, uint64_t 
     if (!f) return false;
     const uint32_t hdr[3] = {kUsageMagic, 1u, static_cast<uint32_t>(lt.size())};
     bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(&total, 8, 1, f) == 1 && std::fwrite(&tokens, 4, 1, f) == 1 && std::fwrite(lt.data(), 4, lt.size(), f) == lt.size();
+    ok = (std::fflush(f) == 0) && ok;
     ok = (std::fclose(f) == 0) && ok;
     if (!ok) { std::remove(tmp.c_str()); return false; }
+#ifdef _WIN32
     std::remove(path.c_str());
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
+#endif
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+    return true;
 }
 }  // namespace
 
@@ -193,6 +206,7 @@ struct ElasticExperts::Impl {
 
     // writes the table from the current prefix and uploads it asynchronously on stream `s` (or xfer_stream + sync when s == nullptr)
     bool publish(uint64_t prefix, std::string& err, cudaStream_t s = nullptr) {
+        if (n_exp_total <= 0) return true;
         const uint8_t* vbase = range.base();
         for (int64_t k = 0; k < n_exp_total; ++k) {
             const size_t z = static_cast<size_t>(k);
@@ -277,6 +291,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     I.quiet = opt.quiet;
     if (!core::vmm_available()) { err = "elastic experts need the driver's virtual memory API (cuMemCreate / cuMemMap): not available on this card or driver"; return false; }
     gran_ = core::vmm_granularity();
+    if (gran_ == 0) { err = "elastic experts: invalid zero VMM granularity"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const Q4Cfg& cfg = model.cfg;
     I.total = f.section_bytes(4);
@@ -420,7 +435,8 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     if (!I.range.reserve(static_cast<uint64_t>(total_chunks_) * gran_)) { err = "could not reserve the expert address range"; return false; }
 
     size_t freeb = 0, totalb = 0;
-    cudaMemGetInfo(&freeb, &totalb);
+    e = cudaMemGetInfo(&freeb, &totalb);
+    if (e != cudaSuccess) { err = cu_msg(e, "cudaMemGetInfo"); return false; }
     uint64_t safe_cap_applied = 0;
     const uint64_t avail = elastic_avail_vram(freeb, totalb, opt.floor_bytes, opt.vram_cap_bytes, I.total, rescue_reserve, &safe_cap_applied);
     if (safe_cap_applied && !opt.quiet) {
@@ -697,9 +713,11 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
     const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
     double picks = 0, on_card = 0;
     for (size_t k = 0; k < n; ++k) {
-        const float d = delta_dst[k];
-        I.score[k] = I.score[k] * ds + d;
-        I.longterm[k] = I.longterm[k] * dl + d;
+        const float d = (std::isfinite(delta_dst[k]) && delta_dst[k] > 0.0f) ? delta_dst[k] : 0.0f;
+        const float ns = I.score[k] * ds + d;
+        const float nl = I.longterm[k] * dl + d;
+        I.score[k] = std::isfinite(ns) ? ns : 0.0f;
+        I.longterm[k] = std::isfinite(nl) ? nl : 0.0f;
         picks += d;
         if (I.end[k] <= prefix) on_card += d;
     }
@@ -766,6 +784,7 @@ uint64_t ElasticExperts::pinned_bytes() const {
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {
     Impl& I = *p_;
     if (I.n_ssd == 0 && !I.rescue_on) return true;
+    if (n_pairs <= 0 || !d_ridx || il < 0 || !I.m || il >= I.m->cfg.n_layers) return true;
     const auto t0 = std::chrono::steady_clock::now();
     if (static_cast<size_t>(n_pairs) > I.ridx_cap) {
         if (I.ridx_host) cudaFreeHost(I.ridx_host);
@@ -874,6 +893,7 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         for (int i = 0; i < r; ++i) {
             if (comp[i].tag == platform::DirectFile::WAKE_TAG) continue;
             const int slot = static_cast<int>(comp[i].tag);
+            if (slot < 0 || slot >= I.slots) { err = "SSD tier: invalid completion slot index"; return false; }
             const int32_t owner = I.slot_owner[static_cast<size_t>(slot)];
             if (!comp[i].ok || owner < 0 || comp[i].bytes < static_cast<uint32_t>(I.m->experts[static_cast<size_t>(owner)].body_bytes)) { err = "SSD tier: a read of an expert failed or was short"; return false; }
             ++done;

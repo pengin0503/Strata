@@ -316,10 +316,13 @@ def evaluate_m9_lora(
 ) -> Dict[str, Any]:
     """Run the M9 6-axis 12-prompt JA LoRA A/B evaluation and return compact dict."""
     validate_no_stacking(adapters)
+    if isinstance(max_leakage_per_1k, bool) or not math.isfinite(float(max_leakage_per_1k)):
+        raise ValueError(f"max_leakage_per_1k must be finite, got {max_leakage_per_1k!r}")
+    if isinstance(min_json_parse_pct, bool) or not math.isfinite(float(min_json_parse_pct)):
+        raise ValueError(f"min_json_parse_pct must be finite, got {min_json_parse_pct!r}")
 
-    adapter_label = (
-        adapters[0].strip() if adapters and adapters[0].strip() else "baseline"
-    )
+    non_empty_adapters = [a.strip() for a in adapters if a and a.strip()]
+    adapter_label = non_empty_adapters[0] if non_empty_adapters else "baseline"
 
     total_ja_chars = 0
     total_stray_chars = 0
@@ -477,6 +480,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not isinstance(responses, dict):
             raise ValueError("'responses' must be a JSON object")
         raw_tok = args.tok_s if args.tok_s is not None else data.get("throughput_tok_s", 0.0)
+        if isinstance(raw_tok, bool):
+            raise ValueError("'throughput_tok_s' must be a number, not bool")
         tok_s = float(raw_tok)
         if args.adapters is not None:
             adapters = [a.strip() for a in args.adapters.split(",") if a.strip()]
@@ -491,7 +496,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             throughput_tok_s=tok_s,
             adapters=adapters,
         )
-    except (OSError, json.JSONDecodeError, ValueError, TypeError, NoStackingViolationError) as exc:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     print(out)

@@ -348,6 +348,9 @@ def _cancellable_request(root: str, credential: str | None, prompt: str, timeout
                                 result["error_code"] = "ended_before_cancel"
                                 return
                             event = json.loads(data)
+                            if not isinstance(event, dict):
+                                result["error_code"] = "invalid_stream_event"
+                                return
                             first_ns, _, error = _event_result(event, None, None)
                             if error:
                                 result["error_code"] = error
@@ -442,6 +445,7 @@ def _cancel_phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str,
     companion_ok = True
     worker = None
     companions = None
+    futures = []
     companions_needed = slots if kind == "cancel_queued" else 1 if kind == "cancel_prefill" else 0
     prompt_read_seen = False
     try:
@@ -592,7 +596,7 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
     start = time.monotonic()
     requests = []
     try:
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
             futures = []
             start_gate = threading.Event() if kind == "overload" else None
             try:
@@ -620,7 +624,8 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
     if launches:
         for row in requests:
             # The monotonic clock has meaning only inside this run; expose phase-relative offsets.
-            row["launch_offset_s"] = round((row.pop("_launch_ns") / 1e9) - start, 4)
+            if "_launch_ns" in row:
+                row["launch_offset_s"] = round((row.pop("_launch_ns") / 1e9) - start, 4)
     launch_spread = round((max(launches) - min(launches)) / 1e9, 4) if launches else None
     latencies = [r["latency_s"] for r in requests if r["ok"]]
     ttfts = [r["ttft_s"] for r in requests if r["ok"] and r["ttft_s"] is not None]
@@ -669,7 +674,12 @@ def _phase(endpoint: Endpoint, telemetry: Endpoint, *, kind: str, count: int,
 def _write_new(path: Path, data: bytes) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        try:
+            stream = os.fdopen(descriptor, "wb")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -998,10 +1008,10 @@ def _metric(value: object) -> float | None:
 
 def _change(baseline: object, candidate: object) -> dict:
     old, new = _metric(baseline), _metric(candidate)
+    pct = 100 * (new / old - 1) if old is not None and new is not None and old > 0 else None
     return {"baseline": old, "candidate": new,
             "delta": round(new - old, 4) if old is not None and new is not None else None,
-            "delta_percent": round(100 * (new / old - 1), 2)
-            if old is not None and new is not None and old > 0 else None}
+            "delta_percent": round(pct, 2) if pct is not None and math.isfinite(pct) else None}
 
 
 def compare(baseline: dict, candidate: dict) -> dict:

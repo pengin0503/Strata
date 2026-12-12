@@ -14,18 +14,28 @@
 namespace strata::kernels {
 namespace {
 
-// Exclusive RX 7800 XT (gfx1101, Wave32, ROCm 10.2 HIP) lane mask & WGP-safe LDS barrier.
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
 constexpr unsigned kRx7800XtCopyBlocks = 120u;   // 2 workgroups/CU across 60 CUs
+#define STRATA_KVS_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#define STRATA_KVS_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "kv_stream.cu requires Wave32 (gfx1101)");
 #endif
 
 __device__ __forceinline__ void kv_stream_lds_barrier() {
-#if defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     __syncthreads();
 #endif
@@ -223,7 +233,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
 }
 
-__global__ void __launch_bounds__(RT, 1) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+__global__ void STRATA_KVS_LB(RT, 1) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
     resolve_body(m, ids, steps, n_q, cap, page_size);
@@ -248,7 +258,7 @@ struct KvCopyGroups {
 static_assert(sizeof(KvCopyGroups) <= 2048, "gfx1101 4KB kernel param limit");
 
 // One block per distinct streamed slot: resolves all ntok[g] contiguous rows of slot g in a single epoch.
-__global__ void __launch_bounds__(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
+__global__ void STRATA_KVS_LB(RT, 1) resolve_groups_kernel(KvResolveMapGroups mg, const int32_t* __restrict__ ids,
                                                             const int32_t* __restrict__ steps, int cap, int page_size) {
     const unsigned g = blockIdx.x;
     if ((int) g >= mg.ng) return;
@@ -259,7 +269,7 @@ __global__ void __launch_bounds__(RT, 1) resolve_groups_kernel(KvResolveMapGroup
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
-__global__ void __launch_bounds__(128, 4) copy_groups_kernel(KvCopyGroups cg) {
+__global__ void STRATA_KVS_LB(128, 4) copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
     if ((int) g >= cg.ng) return;
     const int need = cg.ctl[g][2];
@@ -283,7 +293,7 @@ __global__ void __launch_bounds__(128, 4) copy_groups_kernel(KvCopyGroups cg) {
 }
 
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
-__global__ void __launch_bounds__(128, 4) copy_kernel(KvStreamMap m, Runs r) {
+__global__ void STRATA_KVS_LB(128, 4) copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
@@ -300,7 +310,7 @@ __global__ void __launch_bounds__(128, 4) copy_kernel(KvStreamMap m, Runs r) {
     }
 }
 
-__global__ void __launch_bounds__(256, 4) reset_kernel(KvStreamMap m) {
+__global__ void STRATA_KVS_LB(256, 4) reset_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = -1;
     for (long long i = i0; i < m.n_slots; i += st) {
@@ -311,7 +321,7 @@ __global__ void __launch_bounds__(256, 4) reset_kernel(KvStreamMap m) {
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
-__global__ void __launch_bounds__(256, 4) ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
+__global__ void STRATA_KVS_LB(256, 4) ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
         table[i] = (int32_t) (i % n_slots);
@@ -340,7 +350,11 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     validate_map_ptrs(m, "reset");
+#if defined(__HIP_PLATFORM_AMD__)
     reset_kernel<<<kRx7800XtCopyBlocks, 256, 0, (cudaStream_t) stream>>>(m);
+#else
+    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+#endif
     check("reset");
 }
 
@@ -367,7 +381,11 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
+#if defined(__HIP_PLATFORM_AMD__)
     copy_kernel<<<kRx7800XtCopyBlocks, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+#else
+    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+#endif
     check("copy");
 }
 
@@ -415,7 +433,11 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
     const cudaStream_t cs = (cudaStream_t) stream;
     resolve_groups_kernel<<<(unsigned) g.ng, RT, 0, cs>>>(mg, ids, steps, (int) cap, (int) s.page_size);
     check("resolve groups");
+#if defined(__HIP_PLATFORM_AMD__)
     const unsigned copy_x = g.ng <= 1 ? kRx7800XtCopyBlocks : (g.ng == 2 ? 60u : 30u);
+#else
+    const unsigned copy_x = g.ng <= 1 ? 96u : (g.ng == 2 ? 48u : 32u);
+#endif
     copy_groups_kernel<<<dim3(copy_x, (unsigned) g.ng), 128, 0, cs>>>(cg);
     check("copy groups");
 }
@@ -427,7 +449,11 @@ void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void*
                      (long long) n_blocks, (long long) n_slots);
         std::exit(1);
     }
+#if defined(__HIP_PLATFORM_AMD__)
     ring_kernel<<<kRx7800XtCopyBlocks, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks, n_slots);
+#else
+    ring_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(page_table, n_blocks, n_slots);
+#endif
     check("ring table");
 }
 

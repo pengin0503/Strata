@@ -1,44 +1,208 @@
-// src/kernels/cuda/qsa_select_scores_gemm.cuh - RX 7800 XT (gfx1101, Wave32) HIP WMMA,
+// src/kernels/cuda/qsa_select_scores_gemm.cuh - tensor-core (SM80), HIP WMMA (gfx11/gfx12),
 // tail-block, and FP32 SIMT tiled QSA block-scorer kernels.
 // Included by qsa_select.cu inside namespace strata::kernels.
 #pragma once
 
 namespace {
 
-// ---- RX 7800 XT (gfx1101, RDNA3, Wave32) scorer on v_wmma_f32_16x16x16_bf16_w32.
-// For a tile of 16 queries, every block's score is sum over the 4 indexer heads of relu(q_h . k), K = 128.
-// FP32-level accuracy from a three-way bf16 split of both operands (x = hi + mid + lo exact) and the six products
-// of order <= 2, smallest first. On gfx1101 each lane holds all 16 k of its row (A) or column (B) (lanes 16..31
-// repeat lanes 0..15) and D[2*i + (lane >> 4)][lane & 15].
+// ---- QSA select on tensor cores (perf-review, after D-1): the block scores of many queries are one GEMM,
+// rows (query, indexer head) x columns (blocks), K = 128, with relu per head summed. 3xTF32 (each operand split
+// into a TF32 hi and lo part, hi*hi + hi*lo + lo*hi) keeps FP32-level accuracy; the summation order differs from
+// the warp kernel, so a score can move in its last bits and a near-tie can select differently (not bitwise).
+// Blocks < n_bid only; the tail block n_bid (the `dead` key, +1e9) is scored by the warp kernel's own code.
+constexpr int TC_QT = 16;                 // queries per CTA (one m16 tile per indexer head)
+constexpr int TC_NB = 32;                 // blocks per tile (4 warps x n8)
+constexpr int TC_ITER = 4;                // tiles per CTA (the query tile is loaded once)
+constexpr int TC_QS = IDX_HEADS * IDX_DIM + 4;   // query row stride in floats
+constexpr int TC_KS = IDX_DIM + 4;               // key row stride
+
+// TF32 conversion and MMA need sm_80: below it they compile to a trap and qsa_block_scores_tc refuses the device
+#if defined(__HIPCC__)          // AMD: no mma.sync / cp.async; the host keeps the warp kernel (below)
+#define STRATA_SEL_SM80 0
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#define STRATA_SEL_SM80 1
+#else
+#define STRATA_SEL_SM80 0
+#endif
+__device__ __forceinline__ uint32_t tf32_hi(float x) {
+#if STRATA_SEL_SM80
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+#else
+    return __float_as_uint(x);
+#endif
+}
+__device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+#if !STRATA_SEL_SM80
+    __trap();
+#else
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+__global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
+                                                              const float* __restrict__ q_idx,
+                                                              const int32_t* __restrict__ steps, int64_t nq,
+                                                              int64_t max_blocks, int64_t reach,
+                                                              float* __restrict__ out) {
+    extern __shared__ __align__(16) float sm[];
+    float* sQ = sm;                                   // [TC_QT][TC_QS]
+    float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
+    __shared__ int s_nbid[TC_QT];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.y * TC_QT;
+    for (int i = t; i < TC_QT * IDX_HEADS * IDX_DIM / 4; i += 128) {
+        const int r = i / (IDX_HEADS * IDX_DIM / 4), c = i % (IDX_HEADS * IDX_DIM / 4);
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (q0 + r < nq) v = reinterpret_cast<const float4*>(q_idx + (q0 + r) * IDX_HEADS * IDX_DIM)[c];
+        *reinterpret_cast<float4*>(sQ + r * TC_QS + c * 4) = v;
+    }
+    if (t < TC_QT) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    int lo_nbid = 0x7fffffff, hi_nbid = 0;
+    STRATA_HIP_LDS_BARRIER();
+    for (int i = 0; i < TC_QT; ++i) {
+        if (q0 + i >= nq) break;
+        lo_nbid = min(lo_nbid, s_nbid[i]);
+        hi_nbid = max(hi_nbid, s_nbid[i]);
+    }
+    for (int it = 0; it < TC_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.x * TC_ITER + it) * TC_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;      // blocks >= every query's n_bid: nothing to score
+        STRATA_HIP_LDS_BARRIER();                              // the previous tile's reads are done
+        for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
+            const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+            *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
+        }
+        STRATA_HIP_LDS_BARRIER();
+        float acc[IDX_HEADS][4];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
+        const float* kr = sK + (warp * 8 + gid) * TC_KS;
+#pragma unroll 4
+        for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
+            const float kx0 = kr[k0 + tig], kx1 = kr[k0 + tig + 4];
+            uint32_t bh[2], bl[2];
+            bh[0] = tf32_hi(kx0);
+            bh[1] = tf32_hi(kx1);
+            bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
+            bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float* qa = sQ + h * IDX_DIM + k0 + tig;
+                const float x0 = qa[gid * TC_QS], x1 = qa[(gid + 8) * TC_QS];
+                const float x2 = qa[gid * TC_QS + 4], x3 = qa[(gid + 8) * TC_QS + 4];
+                uint32_t ah[4], al[4];
+                ah[0] = tf32_hi(x0); ah[1] = tf32_hi(x1); ah[2] = tf32_hi(x2); ah[3] = tf32_hi(x3);
+                al[0] = tf32_hi(x0 - __uint_as_float(ah[0]));
+                al[1] = tf32_hi(x1 - __uint_as_float(ah[1]));
+                al[2] = tf32_hi(x2 - __uint_as_float(ah[2]));
+                al[3] = tf32_hi(x3 - __uint_as_float(ah[3]));
+                mma_tf32(acc[h], al, bh);
+                mma_tf32(acc[h], ah, bl);
+                mma_tf32(acc[h], ah, bh);
+            }
+        }
+        // relu per head, heads added in order (as the warp kernel), written where the block completed for the query
+        const int64_t bc = b0 + warp * 8 + 2 * tig;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int qr = gid + half * 8;
+            const int64_t qi = q0 + qr;
+            if (qi >= nq) continue;
+            const int nb = s_nbid[qr];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int64_t b = bc + j;
+                if (b >= nb || b >= max_blocks) continue;
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float d = acc[h][half * 2 + j];
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+
+#if defined(__HIPCC__)
+// ---- gfx12 (RDNA4: gfx1200 / gfx1201) scorer on v_wmma_f32_16x16x16_bf16 (wave32).  Same GEMM as above: for a tile of 16
+// queries, every block's score is sum over the 4 indexer heads of relu(q_h . k), K = 128.  FP32-level accuracy from a
+// three-way bf16 split of both operands (x = hi + mid + lo EXACTLY - the top 8, next 8 and last 8 bits of the fp32
+// mantissa, so bf16's fp32-sized exponent range needs no scaling) and the six products of order <= 2, smallest first;
+// like the TF32 kernel it sums in another order than the warp kernel (not bitwise).  The tail block n_bid is the warp
+// kernel's arithmetic (block_scores_tail_kernel).
+//   D = A x B with A = 16 key blocks (row l%16 of a lane, k = 8*(l/16)+i), B = 16 queries (column l%16, same k):
+//   a lane ends up with 8 consecutive blocks of ONE query, written as one run.  No LDS for keys: a lane reads its
+//   32-byte slice of the key row from global (the 16 query tiles of a launch re-read them from L2); the queries are
+//   split once per CTA into LDS.
+// gfx11 (RDNA3 / RDNA3.5) has the same instruction with another fragment layout: a lane holds all 16 k of its row
+// (A) or column (B) - lanes 16..31 repeat lanes 0..15 - and D[2i + l/16][l%16]; SEL_KL is the k per lane, SEL_KOFF(g)
+// the first, SEL_ROW(i, g) the D row of element i.  Same products, same order per element as on gfx12.
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define STRATA_SEL_GFX12 1
+#define STRATA_SEL_GFX11 0
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
+    defined(__gfx1151__)
+#define STRATA_SEL_GFX12 0
+#define STRATA_SEL_GFX11 1
+#else
+#define STRATA_SEL_GFX12 0
+#define STRATA_SEL_GFX11 0
+#endif
+#if STRATA_SEL_GFX11
 constexpr int SEL_KL = 16;
+#define SEL_KOFF(g) 0
+#define SEL_ROW(i, g) (2 * (i) + (g))
+#else
+constexpr int SEL_KL = 8;
+#define SEL_KOFF(g) ((g) * 8)
+#define SEL_ROW(i, g) ((g) * 8 + (i))
+#endif
 typedef short sel_s8 __attribute__((ext_vector_type(SEL_KL)));
 typedef float sel_f8 __attribute__((ext_vector_type(8)));
 typedef uint32_t sel_u4 __attribute__((ext_vector_type(SEL_KL / 2)));
 constexpr int WQT = 16;                    // queries per CTA (the N of one WMMA)
-constexpr int WITER = 4;                   // key tiles per warp (4 warps * WITER * 16 blocks per CTA)
+constexpr int WITER = 4;                   // key tiles per warp (the CTA covers 4 warps * WITER * 16 blocks)
 constexpr int WQS = IDX_DIM + 8;           // bf16 elements per LDS row: 272 bytes, conflict-free 16-byte reads
 
 __device__ __forceinline__ sel_f8 wmma_bf16(const sel_s8& a, const sel_s8& b, const sel_f8& c) {
+#if STRATA_SEL_GFX12
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#elif STRATA_SEL_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#else
+    __trap();
+    return c;
+#endif
 }
-
-// Three-way exact bf16 split of x (upper 16 bits of each uint32_t hold the bf16 word).
+// the bf16 pieces of x as fp32 bit patterns whose upper 16 bits are the bf16 (lower 16 are zero)
 __device__ __forceinline__ void split3(float x, uint32_t& hi, uint32_t& mid, uint32_t& lo) {
     hi = __float_as_uint(x) & 0xffff0000u;
-    const float r1 = x - __uint_as_float(hi);
+    const float r1 = x - __uint_as_float(hi);                   // exact
     mid = __float_as_uint(r1) & 0xffff0000u;
-    lo = __float_as_uint(r1 - __uint_as_float(mid)) & 0xffff0000u;
+    lo = __float_as_uint(r1 - __uint_as_float(mid)) & 0xffff0000u;   // exact: at most 8 significant bits left
 }
-
-__device__ __forceinline__ uint32_t pack_bf16x2(uint32_t a, uint32_t b) {
+__device__ __forceinline__ uint32_t pack_bf16x2(uint32_t a, uint32_t b) {   // low half = a's bf16, high half = b's
+#if STRATA_SEL_GFX12 || STRATA_SEL_GFX11
     return __builtin_amdgcn_perm(b, a, 0x07060302u);
+#else
+    return (a >> 16) | (b & 0xffff0000u);
+#endif
 }
 
 __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* __restrict__ pooled,
-                                                                   const float* __restrict__ q_idx,
-                                                                   const int32_t* __restrict__ steps, int64_t nq,
-                                                                   int64_t max_blocks, int64_t reach,
-                                                                   float* __restrict__ out) {
+                                                                const float* __restrict__ q_idx,
+                                                                const int32_t* __restrict__ steps, int64_t nq,
+                                                                int64_t max_blocks, int64_t reach,
+                                                                float* __restrict__ out) {
     __shared__ __align__(16) uint16_t sq[3][IDX_HEADS][WQT][WQS];   // hi / mid / lo, [head][query][dim]
     __shared__ int s_nbid[WQT];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l16 = lane & 15, g = lane >> 4;
@@ -66,10 +230,13 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* 
     const int nb_q = s_nbid[l16];
     for (int it = 0; it < WITER; ++it) {
         const int64_t b0 = (((int64_t) blockIdx.x * WITER + it) * 4 + warp) * 16;
-        if (b0 >= reach || b0 >= hi_nbid) break;
+        if (b0 >= reach || b0 >= hi_nbid) break;          // warp-uniform; later tiles start higher
         const int64_t row = b0 + l16;
         const bool rv = row < hi_nbid && row < max_blocks;
-        const float* kp = pooled + (rv ? row : 0) * IDX_DIM;
+        const float* kp = pooled + (rv ? row : 0) * IDX_DIM + SEL_KOFF(g);
+        // acc: the hi*hi products; cor: the five smaller ones (<= 2^-8 of it). Kept apart and added once at the end: a
+        // correction summed into the big accumulator is rounded to ITS ulp at every one of the 48 steps (measured: 8e-7
+        // of the score scale; apart, near the warp kernel's)
         sel_f8 acc[IDX_HEADS], cor[IDX_HEADS];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h] = cor[h] = sel_f8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -92,14 +259,13 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* 
                 am[j] = pack_bf16x2(mb[2 * j], mb[2 * j + 1]);
                 al[j] = pack_bf16x2(lb[2 * j], lb[2 * j + 1]);
             }
-            const sel_s8 Ah = __builtin_bit_cast(sel_s8, ah);
-            const sel_s8 Am = __builtin_bit_cast(sel_s8, am);
-            const sel_s8 Al = __builtin_bit_cast(sel_s8, al);
+            const sel_s8 Ah = __builtin_bit_cast(sel_s8, ah), Am = __builtin_bit_cast(sel_s8, am),
+                         Al = __builtin_bit_cast(sel_s8, al);
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
-                const sel_s8 Bh = *reinterpret_cast<const sel_s8*>(&sq[0][h][l16][kk * 16]);
-                const sel_s8 Bm = *reinterpret_cast<const sel_s8*>(&sq[1][h][l16][kk * 16]);
-                const sel_s8 Bl = *reinterpret_cast<const sel_s8*>(&sq[2][h][l16][kk * 16]);
+                const sel_s8 Bh = *reinterpret_cast<const sel_s8*>(&sq[0][h][l16][kk * 16 + SEL_KOFF(g)]);
+                const sel_s8 Bm = *reinterpret_cast<const sel_s8*>(&sq[1][h][l16][kk * 16 + SEL_KOFF(g)]);
+                const sel_s8 Bl = *reinterpret_cast<const sel_s8*>(&sq[2][h][l16][kk * 16 + SEL_KOFF(g)]);
                 cor[h] = wmma_bf16(Al, Bh, cor[h]);
                 cor[h] = wmma_bf16(Ah, Bl, cor[h]);
                 cor[h] = wmma_bf16(Am, Bm, cor[h]);
@@ -108,10 +274,11 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* 
                 acc[h] = wmma_bf16(Ah, Bh, acc[h]);
             }
         }
+        // relu per head, heads added in order (as the warp kernel); this lane: query qi, blocks b0 + SEL_ROW(i, g)
         if (qi < nq) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int64_t b = b0 + (2 * i + g);
+                const int64_t b = b0 + SEL_ROW(i, g);
                 if (b >= nb_q || b >= max_blocks) continue;
                 float score = 0.0f;
 #pragma unroll
@@ -124,9 +291,18 @@ __global__ void __launch_bounds__(128, 2) block_scores_wmma_kernel(const float* 
     }
 }
 
-// RX 7800 XT (gfx1101) always supports native Wave32 BF16 WMMA and is not RDNA2 (gfx103x).
-inline bool sel_gfx12_device() { return true; }
-inline bool sel_gfx103_device() { return false; }
+// the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
+bool sel_gfx12_device() {
+    const auto* p = qsa_current_device_props();
+    return p != nullptr && p->is_gfx12_or_gfx11_wmma;
+}
+
+// RDNA2 (gfx1030-gfx1036): the FP32 tiled scorer's tiling measured there
+bool sel_gfx103_device() {
+    const auto* p = qsa_current_device_props();
+    return p != nullptr && p->is_gfx103;
+}
+#endif  // __HIPCC__
 
 // Tail block n_bid of each query: exact Wave32 DPP reduction over IDX_DIM = 128 (4 floats/lane).
 __global__ void __launch_bounds__(32, 8) block_scores_tail_kernel(const float* __restrict__ dead,

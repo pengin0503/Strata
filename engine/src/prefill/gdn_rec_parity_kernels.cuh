@@ -1,18 +1,27 @@
 // src/prefill/gdn_rec_parity_kernels.cuh - device kernels and per-device capability cache for gdn_rec_parity.cu.
 // Included inside the anonymous namespace of gdn_rec_parity.cu.
-// RX 7800 XT (gfx1101, Wave32, 60 CUs, ROCm 10.2 / HIP) optimized.
+// Supports AMD RX 7800 XT (gfx1101, Wave32, 60 CUs, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+).
 #pragma once
 
 constexpr int S = 128, HK = 16, HV = 48, C = 10240;   // head size, key heads, value heads, q|k|v width
 constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 void ck(hipError_t e, const char* what) {
     if (e != hipSuccess) {
         std::fprintf(stderr, "%s: %s\n", what, hipGetErrorString(e));
         std::exit(2);
     }
 }
+#else
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
+        std::exit(2);
+    }
+}
+#endif
 
 struct GdnDevCaps {
     bool valid = false;
@@ -35,6 +44,7 @@ inline const GdnDevCaps& gdn_dev_caps(int dev) {
     int expected = 0;
     if (state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
         GdnDevCaps c{};
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
             c.valid = true;
@@ -48,6 +58,31 @@ inline const GdnDevCaps& gdn_dev_caps(int dev) {
         } else {
             (void) hipGetLastError();
         }
+#else
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            c.valid = true;
+            c.major = prop.major;
+            c.minor = prop.minor;
+            c.sms = prop.multiProcessorCount;
+            std::snprintf(c.name, sizeof(c.name), "%s", prop.name);
+            int optin = 0, smem_sm = 0, reserved = 0;
+            if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess)
+                c.optin_smem = optin;
+            else
+                (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess)
+                c.smem_per_sm = smem_sm;
+            else
+                (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess)
+                c.reserved_smem = reserved;
+            else
+                (void) cudaGetLastError();
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
         caps[dev] = c;
         state[dev].store(2, std::memory_order_release);
         return caps[dev];
@@ -56,17 +91,24 @@ inline const GdnDevCaps& gdn_dev_caps(int dev) {
     return caps[dev];
 }
 
-// Pure RDNA3 Wave32 (gfx1101) DPP/permlanex16 warp primitives.
+// RDNA3 Wave32 (gfx1101) DPP/permlanex16 warp primitives on HIP, standard warp shuffle/sync on CUDA.
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
     return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
 }
 
 __device__ __forceinline__ unsigned long long warp_sum_u64(unsigned long long v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     uint32_t lo = (uint32_t) (v & 0xffffffffull);
     uint32_t hi = (uint32_t) (v >> 32);
     auto pair_add = [](uint32_t a_lo, uint32_t a_hi, uint32_t b_lo, uint32_t b_hi, uint32_t& o_lo, uint32_t& o_hi) {
@@ -87,9 +129,15 @@ __device__ __forceinline__ unsigned long long warp_sum_u64(unsigned long long v)
         pair_add(lo, hi, plo, phi, lo, hi);
     }
     return ((unsigned long long) hi << 32) | lo;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
 }
 
 __device__ __forceinline__ float warp_incl_scan_f32(float v, int lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x111, 0xF, 0xF, true));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x112, 0xF, 0xF, true));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x114, 0xF, 0xF, true));
@@ -98,14 +146,30 @@ __device__ __forceinline__ float warp_incl_scan_f32(float v, int lane) {
     const float carry = __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0xffffffffu, 0xffffffffu, false, false));
     if (lane >= 16) v += carry;
     return v;
+#else
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const float u = __shfl_up_sync(0xffffffffu, v, o);
+        if (lane >= o) v += u;
+    }
+    return v;
+#endif
 }
 
 __device__ __forceinline__ float warp_bcast_f32(float v, int src_lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane));
+#else
+    return __shfl_sync(0xffffffffu, v, src_lane);
+#endif
 }
 
 __device__ __forceinline__ void wave_sync() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     __builtin_amdgcn_wave_barrier();
+#else
+    __syncwarp();
+#endif
 }
 
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -169,17 +233,48 @@ __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_cols_pipe_kernel(float* __
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
 
-// Direct coalesced LDS staging for RDNA3 (no PTX cp.async).
+// Direct coalesced LDS staging for RDNA3/HIP; cp.async + L2 prefetch on CUDA sm_80+ (including sm_86).
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+#define STRATA_GDN_CP_ASYNC 1
+#else
+#define STRATA_GDN_CP_ASYNC 0
+#endif
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
+#if STRATA_GDN_CP_ASYNC
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
+#else
     *smem = *gmem;
+#endif
 }
 __device__ __forceinline__ void gdn_cp16(float* smem, const float* gmem) {
+#if STRATA_GDN_CP_ASYNC
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
+#else
     *reinterpret_cast<float4*>(smem) = *reinterpret_cast<const float4*>(gmem);
+#endif
 }
-__device__ __forceinline__ void gdn_cp_commit() {}
-__device__ __forceinline__ void gdn_cp_wait_prev() {}
-__device__ __forceinline__ void gdn_cp_wait_all() {}
-__device__ __forceinline__ void gdn_pf_l2(const float* p) { (void) p; }
+__device__ __forceinline__ void gdn_cp_commit() {
+#if STRATA_GDN_CP_ASYNC
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void gdn_cp_wait_prev() {
+#if STRATA_GDN_CP_ASYNC
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+__device__ __forceinline__ void gdn_cp_wait_all() {
+#if STRATA_GDN_CP_ASYNC
+    asm volatile("cp.async.wait_all;\n" ::);
+#endif
+}
+__device__ __forceinline__ void gdn_pf_l2(const float* p) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#else
+    (void) p;
+#endif
+}
 
 constexpr int GDN_TB = 8, VPK = HV / HK;
 __global__ void __launch_bounds__(CB * RG, 2) gdn_rec_kh_kernel(float* __restrict__ state, const float* __restrict__ h,
@@ -438,6 +533,15 @@ __global__ void __launch_bounds__(128 * VPK, 1) gdn_chunk_scan_kernel(float* __r
         float ngam = 0.0f, nbet = 0.0f, nglast = 0.0f;
         if (more) {
             load_vgb(ch + 1, n_t0, nn, nv4, ngam, nbet, nglast);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            const int64_t f_t0 = n_t0 + GCH;
+            const int t = threadIdx.x >> 3, l = threadIdx.x & 7;
+            if (t < GCH && f_t0 + t < T) gdn_pf_l2(h + (f_t0 + t) * C + (l < 4 ? HK * S : 0) + qh * S + 32 * (l & 3));
+            if (tid < GCH) {
+                gdn_pf_l2(tm + (((int64_t) (ch + 1) * HV + vh) * GCH + tid) * GCH);
+                gdn_pf_l2(pm + (((int64_t) (ch + 1) * HV + vh) * GCH + tid) * GCH);
+            }
+#endif
         }
         float x[4] = {0.f, 0.f, 0.f, 0.f}, qs[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 4
@@ -512,6 +616,7 @@ __global__ void __launch_bounds__(128 * VPK, 1) gdn_chunk_scan_kernel(float* __r
         for (int y = 0; y < 4; ++y) state[(size_t) (4 * rq + xx) * rs + (size_t) vh * S + c0 + vv + y] = s[xx][y];
 }
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 float* gdn_chunk_scratch() {
     static float* bufs[64] = {};
     int dev = 0;
@@ -599,6 +704,92 @@ hipError_t gdn_rec_tc(float* state, const float* h, const float* gate, const flo
     }
     return hipSuccess;
 }
+#else
+float* gdn_chunk_scratch() {
+    static float* bufs[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    if (bufs[dev] == nullptr) {
+        const size_t n = (size_t) (GSB / GCH) * HV * (2 * GCH * GCH + GCH);
+        if (cudaMalloc((void**) &bufs[dev], n * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            bufs[dev] = nullptr;
+        }
+    }
+    return bufs[dev];
+}
+
+cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                            cudaStream_t s) {
+    if (T <= 0) return cudaSuccess;
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            cudaGetLastError();
+            return cudaErrorNotSupported;
+        }
+        const GdnDevCaps& caps = gdn_dev_caps(dev);
+        if (!caps.valid) return cudaErrorNotSupported;
+        static const bool any_sms = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
+        if (caps.major < 8 || (!any_sms && caps.sms < HK * (S / GDV)) || (size_t) caps.optin_smem < kChunkScanSmem)
+            return cudaErrorNotSupported;
+    }
+    float* scratch = gdn_chunk_scratch();
+    if (scratch == nullptr) return cudaErrorMemoryAllocation;
+    const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
+    const size_t tsz = (size_t) nb * HV * GCH * GCH;
+    float *tm = scratch, *pm = tm + tsz, *gm = pm + tsz;
+    {
+        static std::atomic<bool> attrs[64]{};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
+            cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
+            cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+            attrs[dev].store(true, std::memory_order_release);
+        }
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
+        gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
+    }
+    return cudaSuccess;
+}
+
+#include "gdn_tc.cuh"
+cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
+                       cudaStream_t s) {
+    if (T <= 0) return cudaSuccess;
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            cudaGetLastError();
+            return cudaErrorNotSupported;
+        }
+        const GdnDevCaps& caps = gdn_dev_caps(dev);
+        if (!caps.valid || caps.major < 8 || caps.sms < HV || (size_t) caps.optin_smem < kTcScanSmem<false>)
+            return cudaErrorNotSupported;
+    }
+    const GtcScratch sc = gdn_tc_scratch();
+    if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
+    {
+        static std::atomic<bool> attrs[64]{};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && !attrs[dev].load(std::memory_order_acquire)) {
+            cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
+            attrs[dev].store(true, std::memory_order_release);
+        }
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+    }
+    return cudaSuccess;
+}
+#endif
 
 __global__ void __launch_bounds__(S, 4) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, const float* __restrict__ y,
@@ -679,16 +870,34 @@ __global__ void __launch_bounds__(256, 4) count_diff(const uint32_t* a, const ui
     if ((threadIdx.x & 31) == 0 && d) atomicAdd(out, d);
 }
 
-// ------------------------------------------------------------------ holding CUs (fewer_sms) on RDNA3/HIP
+// ------------------------------------------------------------------ holding SMs/CUs (fewer_sms)
 __device__ __forceinline__ uint64_t gtime() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return (uint64_t) __builtin_amdgcn_s_memrealtime();
+#else
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
 }
 __device__ __forceinline__ int sm_id() {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return (int) __smid();
+#else
+    unsigned id;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(id));
+    return (int) id;
+#endif
 }
 __device__ __forceinline__ void nap(unsigned ns) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     const unsigned iters = ns > 1024u ? 16u : ((ns + 63u) >> 6);
     for (unsigned i = 0; i < iters; ++i) __builtin_amdgcn_s_sleep(1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(ns);
+#else
+    (void) ns;
+#endif
 }
 constexpr uint64_t kHoldLimitNs = 1000000000ull, kWaitLimitNs = 500000000ull;
 __global__ void __launch_bounds__(1) hold_sm(unsigned long long* sitting, const volatile unsigned* release, unsigned gen, int* where,

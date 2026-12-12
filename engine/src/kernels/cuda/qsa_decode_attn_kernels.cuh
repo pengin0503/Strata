@@ -698,8 +698,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 #pragma unroll
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
             float pp[NC][16];
-#pragma unroll
             const int qflip = lane & 4;
+#pragma unroll
             for (int h = 0; h < G; ++h) {
                 const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
                 const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
@@ -725,8 +725,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 float k8[8];
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
                 float part[16];
-#pragma unroll
                 const int qflip = lane & 4;
+#pragma unroll
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
                     const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);

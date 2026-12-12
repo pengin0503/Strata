@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { useImeKeys } from '../lib/ime-keys';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Brand } from './Brand';
 import { Btn, ErrorNotice, Icon, Select } from './ui';
@@ -22,7 +23,7 @@ import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
 import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, HY4_FAMILY, INKLING_FAMILY, ORNITH_FAMILY } from '../lib/native-catalog';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
-function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
+function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process') return; if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); if (!items.length) return; const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
 const steps = ['Welcome', 'Your model', 'Prepare', 'Make it yours'];
 export function GuidedSetup() {
@@ -56,16 +57,17 @@ export function GuidedSetup() {
     const [plan, setPlan] = useState<Record<string, any> | null>(null), [tour, setTour] = useState(0), [folderOpen, setFolderOpen] = useState(false);
     const [pending, setPending] = useState(false), [checkingPlan, setCheckingPlan] = useState(false), [error, setError] = useState(''), [calibrate, setCalibrate] = useState(saved?.calibrate ?? true);
     const mounted = useRef(true), writes = useRef(Promise.resolve()), leaving = useRef(false), saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null), titleRef = useRef<HTMLHeadingElement>(null);
-    useEffect(() => () => { mounted.current = false; if (saveTimer.current) clearTimeout(saveTimer.current); }, []);
+    useEffect(() => { mounted.current = true; return () => { mounted.current = false; if (saveTimer.current) clearTimeout(saveTimer.current); }; }, []);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0];
     const isHy4Selected = selectedFamily?.family === HY4_FAMILY || selectedFamily?.family === INKLING_FAMILY;
     const version = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
-    const installed = native?.installed?.models.find(m => m.model === version?.id);
+    const installed = (native?.installed?.models ?? []).find(m => m.model === version?.id);
     const contextList = native?.catalog?.contexts ?? [131072];
     const context = pickedContext ?? defaultContext(contextList);
-    const installJob = native?.jobs.find(j => j.id === installJobId) ?? (step === 3 ? native?.jobs.find(j => j.kind === 'install' && j.state === 'running' && j.guided && j.model === version?.model) : undefined), tuneJob = native?.jobs.find(j => j.id === tuneJobId) ?? (step === 4 ? native?.jobs.find(j => (j.kind === 'tune' || (isHy4Selected && j.kind === 'load')) && j.state === 'running' && j.guided && j.model === version?.id) : undefined);
-    const active = native?.jobs.find(j => j.state === 'running');
-    const ready = native?.instances.some(i => i.model === version?.id && i.status === 'ready');
+    const jobs = native?.jobs ?? [];
+    const installJob = jobs.find(j => j.id === installJobId) ?? (step === 3 ? jobs.find(j => j.kind === 'install' && j.state === 'running' && j.guided && j.model === version?.model) : undefined), tuneJob = jobs.find(j => j.id === tuneJobId) ?? (step === 4 ? jobs.find(j => (j.kind === 'tune' || (isHy4Selected && j.kind === 'load')) && j.state === 'running' && j.guided && j.model === version?.id) : undefined);
+    const active = jobs.find(j => j.state === 'running');
+    const ready = (native?.instances ?? []).some(i => i.model === version?.id && i.status === 'ready');
     const folder = directory || native?.downloadDirectory || native?.installed?.data_folder || setup?.app.modelsDir || '';
     const choices: Choices = { step, family: selectedFamily?.family, size: version?.id, context, vision, directory, profile, installJobId, tuneJobId, calibrate };
     function persist(next: number, patch: Partial<Choices> = {}, dismissed = false) {
@@ -164,14 +166,17 @@ export function GuidedSetup() {
                 await advance(4, { installJobId: '', tuneJobId: '' });
                 return;
             }
-            setPlan(await api.post('/api/native/plan', values));
+            const nextPlan = await api.post<Record<string, any>>('/api/native/plan', values);
+            if (!mounted.current) return;
+            setPlan(nextPlan);
             await advance(3, { installJobId: '', tuneJobId: '' });
         });
     }
     async function download() {
         await perform(async () => {
             const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: values });
-            setInstallJobId(result.id);
+            if (!mounted.current) return;
+            if (result?.id) setInstallJobId(result.id);
             await persist(3, { installJobId: result.id });
         });
     }
@@ -180,7 +185,8 @@ export function GuidedSetup() {
             const result = isHy4Selected
                 ? await nativeAction<NativeJob>('operations', { kind: 'load', args: { guided: true, model: version?.id, vision: version?.images && vision ? 'yes' : 'no', multiple: false } })
                 : await nativeAction<NativeJob>('operations', { kind: 'tune', args: { guided: true, model: version?.id, profile, calibrate, vision: version?.images && vision ? 'yes' : 'no', multiple: false } });
-            setTuneJobId(result.id);
+            if (!mounted.current) return;
+            if (result?.id) setTuneJobId(result.id);
             await persist(4, { tuneJobId: result.id });
         });
     }
@@ -259,12 +265,12 @@ export function GuidedSetup() {
    <div className="onboard-stage-heading"><h1 ref={titleRef} tabIndex={-1} data-initial-focus>{tr(title)}</h1>{tr(step === 2 ? <p>{tr("You can always change your models later.")}</p> : step === 4 && tuneJob?.state === 'running' ? <p>{tr("We\u2019re measuring, applying your preference, and getting ready to chat.")}</p> : null)}</div>
    {tr(step === 2 ? <div className="onboard-model-stage">
     {tr(selectedFamily ? <>
-     <div className="onboard-model-top"><div className="onboard-model-picker"><span className="onboard-control-label">{tr("Model")}</span><div><span className="onboard-model-symbol"><Icon name="models" size={23}/></span><Select ariaLabel={tr("Setup model")} value={selectedFamily.family} options={families.map(f => ({ value: f.family, label: f.title }))} onChange={value => chooseNative(value, '')}/></div></div><div className="onboard-context"><span className="onboard-control-label">{tr("Conversation context")}</span><Select ariaLabel={tr("Setup conversation context")} value={String(context)} options={contextList.map(n => ({ value: String(n), label: `${n / 1024}K` }))} onChange={value => { const n = Number(value); if (Number.isFinite(n) && n > 0) { setContextTouched(true); setContext(n); } }}/></div></div>
-     {tr(contextIsTight(topCardGb, context, 'int8', version?.context_fit) ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("This much context takes about {0} GB of graphics memory and leaves little room for the model on this card. Strata will try it; if it does not start, choose a shorter context.", [contextCacheGb(context, 'int8', version?.context_fit).toFixed(1)])}</p> : null)}
+     <div className="onboard-model-top"><div className="onboard-model-picker"><span className="onboard-control-label">{tr("Model")}</span><div><span className="onboard-model-symbol"><Icon name="models" size={23}/></span><Select ariaLabel={tr("Setup model")} value={selectedFamily.family} options={families.map(f => ({ value: f.family, label: f.title }))} onChange={value => chooseNative(value, '')}/></div></div><div className="onboard-context"><span className="onboard-control-label">{tr("Conversation context")}</span><Select ariaLabel={tr("Setup conversation context")} value={String(context)} options={contextList.filter(n => Number.isFinite(n) && n > 0).map(n => ({ value: String(n), label: n % 1024 === 0 ? `${n / 1024}K` : `${Math.round(n / 1024)}K` }))} onChange={value => { const n = Number(value); if (Number.isFinite(n) && n > 0) { setContextTouched(true); setContext(n); } }}/></div></div>
+     {tr(contextIsTight(topCardGb, context, 'int8', version?.context_fit) ? <p className="small muted native-spill-note"><Icon name="warning" size={16}/>{tr("This much context takes about {0} GB of graphics memory and leaves little room for the model on this card. Strata will try it; if it does not start, choose a shorter context.", [(() => { const g = contextCacheGb(context, 'int8', version?.context_fit); return (Number.isFinite(g) ? g : 0).toFixed(1); })()])}</p> : null)}
      <OnboardingMemory hardware={hardware} native={native?.hardware}/>{tr(!version || version.needsNewerEngine ? <p className="small muted">{tr("This model needs a newer engine. Update your engine or import a local GGUF for this model.")}</p> : null)}
      <div className="onboard-version-heading"><strong>{tr("Choose a version")}</strong><span>{tr(version ? `${catalogVersionLabel(version)} selected` : '')}</span></div>
      <div className="onboard-versions" role="radiogroup" aria-label={tr("Model version")} onKeyDown={radioKeys}>{tr(cards.map(v => versionCard(v)))}</div>
-     {tr(others.length ? <div className="onboard-more-versions"><VersionPicker versions={others} selectedId={version?.id ?? ''} hardware={hardware ? { ram_gb: native?.hardware?.ram_gb ?? hardware.memory.totalGb, vram_gb: cardRoomGb((native?.hardware?.gpus ?? []).filter(g => g.usable !== false)) } : null} downloaded={readyIds} showRecommended={false} moreLabel="More versions" onSelect={id => { setSize(id); setPlan(null); }} onOwnGguf={() => void ownModel()}/></div> : null)}
+     {tr(others.length ? <div className="onboard-more-versions"><VersionPicker versions={others} selectedId={version?.id ?? ''} hardware={hardware ? { ram_gb: (Number.isFinite(native?.hardware?.ram_gb) ? native!.hardware!.ram_gb! : hardware.memory?.totalGb ?? 0), vram_gb: cardRoomGb((native?.hardware?.gpus ?? []).filter(g => g && g.usable !== false)) } : null} downloaded={readyIds} showRecommended={false} moreLabel="More versions" onSelect={id => { setSize(id); setPlan(null); }} onOwnGguf={() => void ownModel()}/></div> : null)}
      <div className="onboard-folder"><Icon name="folder" size={20}/><div><strong>{tr(directory ? 'Your model folder' : 'Already downloaded the model?')}</strong><small>{tr(directory || "Choose the folder and we'll start your models with Strata.")}</small></div><Btn size="sm" onClick={() => setFolderOpen(v => !v)}>{tr(folderOpen ? 'Close' : directory ? 'Change' : 'Choose folder')}</Btn></div>
      {tr(folderOpen ? <OnboardingFolder directory={folder} onChoose={(path, ggufFiles) => ggufFiles > 0 && !/strata/i.test(path.split(/[\\/]/).filter(Boolean).pop() ?? '') ? void ownModel(path) : void perform(async () => { await nativeAction('directory', { directory: path }); setDirectory(path); setFolderOpen(false); setPlan(null); })}/> : null)}
     </> : catalogLoading(native) ? <div className="onboard-engine-connect" role="status" aria-live="polite" data-loading="true"><Icon name="gauge" size={24}/><strong>{tr("Checking what your computer can run…")}</strong><small className="muted">{readingSlow ? tr("Still checking. On the first start this can take up to a minute.") : tr("This takes a few seconds.")}</small><div className="onboard-progress" data-indeterminate><span /></div></div> : <div className="onboard-engine-connect"><Icon name="models" size={24}/><strong>{tr("Connect your Strata installation")}</strong><Btn onClick={() => void skip(false, 'Engine')}>{tr("Connect engine")}</Btn></div>)}
@@ -279,7 +285,7 @@ export function GuidedSetup() {
      <div className="onboard-resource-options" role="radiogroup" aria-label={tr("Computer resource preference")} onKeyDown={radioKeys}>{tr(([{ id: 'work', icon: 'computer', title: 'Leave room for my work', hint: 'Keeps 5-8 GB of memory free for other programs.', badge: 'Everyday choice' }, { id: 'performance', icon: 'bolt', title: 'Use full performance', hint: 'Focus this computer on your AI.', badge: '100% priority' }] as const).map(option => <button key={option.id} role="radio" tabIndex={profile === option.id ? 0 : -1} aria-checked={profile === option.id} data-selected={profile === option.id} onClick={() => setProfile(option.id)}><span className="onboard-resource-option-top"><span className="onboard-resource-option-icon"><Icon name={option.icon} size={22}/></span><span className="onboard-version-radio">{tr(profile === option.id ? <Icon name="check" size={12}/> : null)}</span></span><strong>{tr(option.title)}</strong><p>{tr(option.hint)}</p><small>{tr(option.badge)}</small></button>))}</div>
      <details className="onboard-resource-honesty"><summary>{tr("How resource sharing works")}</summary><p>{tr("We reserve GPU memory and limit CPU expert workers to leave headroom for other apps. Actual usage varies with your model. Model RAM requirements and system safety reserves still apply.")}</p></details></> : null)}
      {tr(version?.images ? <label className="onboard-picture onboard-load-vision"><OnboardingCheckbox checked={vision} onChange={setVision}/><Icon name="image" size={20}/><span><strong>{tr("Read pictures when this model loads")}</strong><small>{tr("Understand photos and screenshots. Vision files are already downloaded.")}</small></span></label> : null)}
-     {tr(!isHy4Selected ? (native?.capabilities.calibration ? <label className="onboard-calibration"><OnboardingCheckbox checked={calibrate} onChange={setCalibrate}/><Icon name="gauge" size={20}/><span><strong>{tr("Find the fastest settings for this PC")}</strong><small>{tr("One-time measurement \u00B7 about 5\u201310 minutes. Your computer will be busy.")}</small></span></label> : <p className="onboard-calibration-note">{tr("We\u2019ll apply your preference and run a short speed check.")}</p>) : null)}
+     {tr(!isHy4Selected ? (native?.capabilities?.calibration ? <label className="onboard-calibration"><OnboardingCheckbox checked={calibrate} onChange={setCalibrate}/><Icon name="gauge" size={20}/><span><strong>{tr("Find the fastest settings for this PC")}</strong><small>{tr("One-time measurement \u00B7 about 5\u201310 minutes. Your computer will be busy.")}</small></span></label> : <p className="onboard-calibration-note">{tr("We\u2019ll apply your preference and run a short speed check.")}</p>) : null)}
      {tr(tuneJob && ['error', 'cancelled'].includes(tuneJob.state) ? <ErrorNotice message={tuneJob.error ?? (isHy4Selected ? 'Loading stopped. Your model files are safe.' : 'Tuning stopped. Your model files are safe.')} next={tr(isHy4Selected ? 'Try again.' : 'Try again, or turn off the longer measurement above.')}/> : null)}
     </>)}
    </div>)}
@@ -302,25 +308,26 @@ function OnboardingFolder({ directory, onChoose }: {
     directory: string;
     onChoose: (path: string, ggufFiles: number) => void;
 }) {
-    const mounted = useRef(true), browseSeq = useRef(0);
-    useEffect(() => () => { mounted.current = false; }, []);
+    const mounted = useRef(true), browseSeq = useRef(0), abortRef = useRef<AbortController | null>(null);
+    const ime = useImeKeys();
+    useEffect(() => { mounted.current = true; return () => { mounted.current = false; abortRef.current?.abort(); }; }, []);
     const [path, setPath] = useState(directory), [folder, setFolder] = useState<LocalModelFolder | null>(null), [pending, setPending] = useState(false), [error, setError] = useState('');
-    async function browse(input: string, initial = false) { const seq = ++browseSeq.current; setPending(true); setError(''); try {
+    async function browse(input: string, initial = false) { abortRef.current?.abort(); const ac = new AbortController(); abortRef.current = ac; const seq = ++browseSeq.current; setPending(true); setError(''); try {
         let value: LocalModelFolder;
         try {
-            value = await api.get<LocalModelFolder>(`/api/local-models/browse?directory=${encodeURIComponent(input)}`);
+            value = await api.get<LocalModelFolder>(`/api/local-models/browse?directory=${encodeURIComponent(input)}`, ac.signal);
         }
         catch (e) {
-            if (!initial)
+            if (ac.signal.aborted || !initial)
                 throw e;
-            value = await api.get<LocalModelFolder>('/api/local-models/browse');
+            value = await api.get<LocalModelFolder>('/api/local-models/browse', ac.signal);
         }
         if (!mounted.current || seq !== browseSeq.current) return;
         setFolder(value);
         setPath(value.directory);
     }
     catch (e) {
-        if (!mounted.current || seq !== browseSeq.current) return;
+        if (ac.signal.aborted || !mounted.current || seq !== browseSeq.current) return;
         setFolder(null);
         setError(e instanceof Error ? e.message : String(e));
     }
@@ -328,5 +335,6 @@ function OnboardingFolder({ directory, onChoose }: {
         if (mounted.current && seq === browseSeq.current) setPending(false);
     } }
     useEffect(() => { void browse(directory, true); }, []);
-    return <section className="onboard-folder-browser" aria-label={tr("Choose your model folder")}><form onSubmit={e => { e.preventDefault(); void browse(path); }}><input className="st-input" aria-label={tr("Existing model folder")} value={path} onKeyDown={e => { if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault(); }} onChange={e => { setPath(e.target.value); setFolder(null); }} placeholder={tr("Full folder path")} spellCheck={false}/><Btn type="submit" size="sm" disabled={pending || !path.trim()}>{tr(pending ? 'Checking…' : 'Open')}</Btn></form><p>{tr("Choose the Strata data folder that holds your model downloads. Matching files are reused; missing files are prepared automatically.")}</p><div className="onboard-folder-shortcuts">{folder?.shortcuts?.map(item => <Btn key={item.path} size="sm" disabled={pending} onClick={() => void browse(item.path)}>{tr(item.name)}</Btn>)}</div><div className="onboard-folder-files">{tr(folder?.parent ? <button onClick={() => void browse(folder.parent!)}><Icon name="folder" size={16}/>{tr(" Up a folder")}</button> : null)}{folder?.entries.filter(e => e.kind === 'folder').slice(0, 30).map(e => <button key={e.path} onClick={() => void browse(e.path)}><Icon name="folder" size={16}/>{tr(e.name)}<Icon name="chevron" size={12}/></button>)}{tr(folder ? <small>{tr(folder.entries.filter(e => e.kind === 'model').length)}{tr(" GGUF files in this folder. Nested downloads are checked by the installer.")}</small> : null)}</div>{tr(folder ? <Btn variant="primary" size="sm" disabled={pending} onClick={() => onChoose(folder.directory, folder.entries.filter(e => e.kind === 'model').length)}>{tr("Use this folder")}</Btn> : null)}{tr(error ? <ErrorNotice message={error}/> : null)}</section>;
+    const entries = folder?.entries ?? [];
+    return <section className="onboard-folder-browser" aria-label={tr("Choose your model folder")}><form onSubmit={e => { e.preventDefault(); void browse(path); }}><input className="st-input" aria-label={tr("Existing model folder")} value={path} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }} onChange={e => { setPath(e.target.value); setFolder(null); }} placeholder={tr("Full folder path")} spellCheck={false}/><Btn type="submit" size="sm" disabled={pending || !path.trim()}>{tr(pending ? 'Checking…' : 'Open')}</Btn></form><p>{tr("Choose the Strata data folder that holds your model downloads. Matching files are reused; missing files are prepared automatically.")}</p><div className="onboard-folder-shortcuts">{folder?.shortcuts?.map(item => <Btn key={item.path} size="sm" disabled={pending} onClick={() => void browse(item.path)}>{tr(item.name)}</Btn>)}</div><div className="onboard-folder-files">{tr(folder?.parent ? <button onClick={() => void browse(folder.parent!)}><Icon name="folder" size={16}/>{tr(" Up a folder")}</button> : null)}{entries.filter(e => e.kind === 'folder').slice(0, 30).map(e => <button key={e.path} onClick={() => void browse(e.path)}><Icon name="folder" size={16}/>{tr(e.name)}<Icon name="chevron" size={12}/></button>)}{tr(folder ? <small>{tr(entries.filter(e => e.kind === 'model').length)}{tr(" GGUF files in this folder. Nested downloads are checked by the installer.")}</small> : null)}</div>{tr(folder ? <Btn variant="primary" size="sm" disabled={pending} onClick={() => onChoose(folder.directory, entries.filter(e => e.kind === 'model').length)}>{tr("Use this folder")}</Btn> : null)}{tr(error ? <ErrorNotice message={error}/> : null)}</section>;
 }

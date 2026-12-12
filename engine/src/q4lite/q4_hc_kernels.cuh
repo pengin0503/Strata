@@ -7,6 +7,16 @@ namespace {
 
 #if defined(STRATA_HIP_LDS_BARRIER)
 #define Q4_HC_LDS_BARRIER() STRATA_HIP_LDS_BARRIER()
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define Q4_HC_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define Q4_HC_LDS_BARRIER() do { \
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10)); \
+    __builtin_amdgcn_s_barrier(); \
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+} while (0)
 #else
 #define Q4_HC_LDS_BARRIER() __syncthreads()
 #endif
@@ -29,7 +39,8 @@ static __device__ __forceinline__ uint2 q4_hc_ldcg_u2(const uint2* p) {
 
 template <int M>
 static __device__ __forceinline__ float hc_shfl_xor(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    static_assert((M >= 1 && M <= 15) || M == 16, "hc_shfl_xor mask must be 1..16");
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
@@ -43,13 +54,13 @@ static __device__ __forceinline__ float hc_shfl_xor(float v) {
 template <int L>
 static __device__ __forceinline__ float hc_quad_bcast(float v) {
     static_assert(L >= 0 && L <= 3, "quad broadcast lane must be 0..3");
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     constexpr int kCtrl = (L << 6) | (L << 4) | (L << 2) | L;
     return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), kCtrl, 0xF, 0xF, false));
 #elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl(v, L, 32);
+    return __shfl(v, L, 4);
 #else
-    return __shfl_sync(0xFFFFFFFFu, v, L);
+    return __shfl_sync(0xFFFFFFFFu, v, L, 4);
 #endif
 }
 
@@ -726,12 +737,15 @@ __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint
     const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
     eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
-    const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
     if (a & 2) {
-        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
-        ww[0] = __funnelshift_r(w0, w1, 16);
-        ww[1] = __funnelshift_r(w1, w2, 16);
+        // Read strictly [a .. a+7] (16b + aligned 32b + 16b) so idx0 == 248 never reads 2 bytes past the 262-byte superblock.
+        const uint32_t lo16 = *reinterpret_cast<const uint16_t*>(a);
+        const uint32_t mid32 = *reinterpret_cast<const uint32_t*>(a + 2);
+        const uint32_t hi16 = *reinterpret_cast<const uint16_t*>(a + 6);
+        ww[0] = lo16 | (mid32 << 16);
+        ww[1] = (mid32 >> 16) | (hi16 << 16);
     } else {
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(a);
         ww[0] = wp[0];
         ww[1] = wp[1];
     }

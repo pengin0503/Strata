@@ -115,15 +115,15 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
     const int kvh = h / G, hl = h % G;
     const int d = threadIdx.x;
     float M = -FLT_MAX;
-    for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, part_m[(kvh * n_chunks + c) * G + hl]);
+    for (int c = 0; c < n_chunks; ++c) M = fmaxf(M, part_m[((size_t) kvh * (size_t) n_chunks + (size_t) c) * G + hl]);
     float L = 0.0f, acc = 0.0f;
     for (int c = 0; c < n_chunks; ++c) {
-        const int slot = kvh * n_chunks + c;
+        const size_t slot = (size_t) kvh * (size_t) n_chunks + (size_t) c;
         const float m = part_m[slot * G + hl];
         if (m == -FLT_MAX || !isfinite(m)) continue;
         const float w = safe_expf_fast(m - M);
         L = fmaf(part_l[slot * G + hl], w, L);
-        acc = fmaf(part_acc[((size_t) slot * G + hl) * HD + d], w, acc);
+        acc = fmaf(part_acc[(slot * G + hl) * HD + d], w, acc);
     }
     attn[(size_t) h * HD + d] = (L > 0.0f && isfinite(L)) ? (acc / L) : 0.0f;
 }
@@ -142,7 +142,12 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const flo
 //     The skip is a select on the loaded m instead of a branch, so the loads cannot move back behind it.  The values
 //     selected are the very fmaf's attn_merge_kernel computes (same operands, same order), and a skipped chunk leaves
 //     L and acc as they were, as its `continue` does.
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+// RDNA3 (gfx1101): U=8 cuts live VGPRs by 24/thread (raising occupancy to 4+ WG/WGP) with bitwise-identical sequential chunk order.
+constexpr int kMergeU = 8;
+#else
 constexpr int kMergeU = 16;
+#endif
 
 template <int U, bool TAIL>
 __device__ __forceinline__ void merge_max_block(const float* __restrict__ pm, int c0, int n_act, float& M) {
@@ -178,7 +183,11 @@ __device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, co
 }
 
 template <int U>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_v2_kernel(const float* __restrict__ part_acc,
+#else
 __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 3) attn_merge_v2_kernel(const float* __restrict__ part_acc,
+#endif
                                                            const float* __restrict__ part_m,
                                                            const float* __restrict__ part_l, int n_chunks,
                                                            const int32_t* __restrict__ steps,
@@ -189,7 +198,7 @@ __global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 3) attn_merge_v2_kernel(const 
     attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
     // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
     const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
-    const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+    const int n_act = (width > 0 && n_chunks > 0) ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
     const int h = blockIdx.x;                 // global query head
     const int kvh = h / G, hl = h % G;
     const int d = threadIdx.x;
@@ -616,8 +625,8 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || n_q > 65535) {
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || s.page_size <= 0 || cap <= 0 || !q || !attn ||
+        !scratch || !ids || !steps || !pools.page_table || n_q > 65535) {
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
@@ -635,7 +644,8 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
     if (n_q > kQsaAttnMaxSlots) return false;
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || s.page_size <= 0 || cap <= 0 || !q || !attn ||
+        !scratch || !ids || !steps) {
         std::fprintf(stderr, "qsa_decode_attn_slots: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
@@ -721,8 +731,8 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return;
     const QsaAttnPools& pools = rows.p[0];
-    if (rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 ||
-        !scratch || !ids || !steps) {
+    if (rows.n != n_q || n_q > kAttnRowsMax || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv ||
+        s.page_size <= 0 || cap <= 0 || !q || !attn || !scratch || !ids || !steps) {
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
@@ -807,14 +817,15 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 }
 
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
+    if (cap <= 0 || s.n_head <= 0) return 64;
     const int64_t chunks = (cap + CHUNK - 1) / CHUNK;
     return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
 }
 
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream) {
-    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !step ||
-        !pools.page_table) {
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || s.page_size <= 0 || cap <= 0 || !q || !attn ||
+        !scratch || !ids || !step || !pools.page_table) {
         std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

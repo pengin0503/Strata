@@ -321,6 +321,7 @@ void dot_nvfp4_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_
 
 void dot_q2_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     STRATA_DOT_GUARD(n, s, vx, vy);
+    assert(n % QK_K == 0);
 
     const block_q2_K* STRATA_RESTRICT x = (const block_q2_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -387,10 +388,10 @@ void dot_q3_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     // automatically produce the best possible set of machine instructions, instead of us having to manually
     // write vectorized versions for AVX, ARM_NEON, etc.
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
     std::memset(sums, 0, 8*sizeof(float));
 
     uint32_t auxs[4];
@@ -460,10 +461,10 @@ void dot_q4_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
     std::memset(sums, 0, 8*sizeof(float));
 
     float sumf = 0;
@@ -531,10 +532,10 @@ void dot_q5_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
     std::memset(sums, 0, 8*sizeof(float));
 
     float sumf = 0;
@@ -598,10 +599,10 @@ void dot_q6_K_q8_K_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_R
 
     const int nb = n / QK_K;
 
-    int8_t  aux8[QK_K];
-    int16_t aux16[8];
-    float   sums [8];
-    int32_t aux32[8];
+    alignas(32) int8_t  aux8[QK_K];
+    alignas(16) int16_t aux16[8];
+    alignas(32) float   sums [8];
+    alignas(32) int32_t aux32[8];
     std::memset(sums, 0, 8*sizeof(float));
 
     float sumf = 0;

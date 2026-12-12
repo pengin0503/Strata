@@ -19,6 +19,7 @@ import contextlib
 import errno
 import http.client
 import ipaddress
+import math
 import ntpath
 import os
 import queue
@@ -328,9 +329,12 @@ def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
     if len(payload) > (kind.max_bytes + 2) // 3 * 4:
         raise ValueError(f"the {kind.noun} is larger than {kind.max_bytes >> 20} MiB")
     try:
-        return base64.b64decode(payload, validate=True)
+        decoded = base64.b64decode(payload, validate=True)
     except ValueError:
         raise ValueError("a data: URL's payload is not valid base64") from None
+    if len(decoded) > kind.max_bytes:
+        raise ValueError(f"the {kind.noun} is larger than {kind.max_bytes >> 20} MiB")
+    return decoded
 
 
 # ------------------------------------------------------------------------------------------------ files
@@ -441,6 +445,8 @@ def _open_under(root: str, real: str) -> int:
     """Open ``real`` beneath ``root`` using ``dir_fd`` + ``O_NOFOLLOW`` where available."""
     if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
         parts = [p for p in os.path.relpath(real, root).split(os.sep) if p != "."]
+        if not parts:
+            raise PermissionError(errno.EACCES, "the path is not a file under the allowed directory")
         through = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC
         walk = through | os.O_NOFOLLOW
         at = os.open(root, through)
@@ -617,7 +623,12 @@ class _PinnedConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         last: OSError = OSError("no address")
-        timeout = float(self.timeout) if self.timeout is not None else READ_TIMEOUT_S
+        raw_t = self.timeout
+        timeout = (
+            float(raw_t)
+            if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) and raw_t > 0
+            else READ_TIMEOUT_S
+        )
         deadline = time.monotonic() + timeout
         sock: socket.socket | None = None
         for ip in self.addresses:
@@ -648,7 +659,12 @@ class _PinnedHandler(urllib.request.AbstractHTTPHandler):
         host, port, addresses, watch = self.target
 
         def factory(_host: str, **args: Any) -> _PinnedConnection:
-            timeout = float(args.get("timeout", READ_TIMEOUT_S))
+            raw_t = args.get("timeout", READ_TIMEOUT_S)
+            timeout = (
+                float(raw_t)
+                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(raw_t) and raw_t > 0
+                else READ_TIMEOUT_S
+            )
             return _PinnedConnection(host, port, addresses, tls, timeout, watch)
 
         return self.do_open(factory, req)  # type: ignore[arg-type]

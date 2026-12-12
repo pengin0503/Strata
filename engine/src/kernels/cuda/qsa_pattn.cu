@@ -1,10 +1,20 @@
-// src/kernels/cuda/qsa_pattn.cu - RX 7800 XT (gfx1101, Wave32, 60 CUs) QSA prompt attention.
-// Bit-identical to qsa_decode_attn_batch on int8 K/V (opt-in STRATA_PATTN_SM60=1).
+// src/kernels/cuda/qsa_pattn.cu - see include/strata/kernels/qsa_pattn.hpp.
+//
+// Every value below is computed by the operation the production path uses, on the same operands, in the same order:
+//   - score of (cell, head): each lane l's partial k8[0] * q[8l] + ... + k8[7] * q[8l + 7] with k8[e] = (float) code * sc,
+//     the 32 partials summed in warp_sum's pairs (reduce12's tree), times `scale`;
+//   - chunk softmax: m = warp_max over fmaxf(s[lane], s[lane + 32]); e = __expf(s - m) (0 for a masked or absent cell);
+//     l = warp_sum(e[lane] + e[lane + 32]);
+//   - chunk value: acc[h] = fmaf(e[c][h], v, acc[h]) over the chunk's cells in ascending order, masked cells skipped,
+//     v = (float) code * sc;
+//   - merge (attn_merge_kernel): M = fmaxf over the chunks' m; for each chunk in order with m != -FLT_MAX:
+//     w = __expf(m - M), L = fmaf(l, w, L), acc = fmaf(acc_c, w, acc); out = L > 0 ? acc / L : 0.
+// qsa_pattn_parity compares the outputs with qsa_decode_attn_batch's byte for byte on synthetic selections.
+// Only the default variant of the contributor's PR (#3943) is kept: ps_score_x_kernel + ps_value_d4_kernel.
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/core/geometry.hpp"
 
-#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #ifndef STRATA_HIP_LDS_BARRIER
 #define STRATA_HIP_LDS_BARRIER() __syncthreads()
@@ -16,20 +26,38 @@
 #include <cstdlib>
 #include <cstring>
 
+#if (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)) || (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906))
+// Ported from Strata #8397: opt-in (STRATA_PATTN_SM60=1) wave32 HIP QSA prompt attention (+15-17% long-context prefill, ΔKLD=0).
+#define STRATA_PATTN_BUILT 1
+#include <cuda_fp16.h>
+#else
+#define STRATA_PATTN_BUILT 0
+#endif
+
 namespace strata::kernels {
 
+// STRATA_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
     const char* v = std::getenv("STRATA_PATTN_SM60");
     const int x = (v != nullptr && *v != '\0') ? std::atoi(v) : 0;
     if (x == 0) return 0;
     static std::atomic<bool> logged{false};
+#if STRATA_PATTN_BUILT
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: gfx1101 Wave32 QSA prompt attention "
-                             "(bit-exact int8 K/V)\n", x);
+        std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60=%d: the prompt path's QSA attention on the sm_6x / Wave32 "
+                             "score / value kernels (bit for bit qsa_decode_attn_batch; int8 K/V)\n", x);
     }
     return 1;
+#else
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60 is set, but this build has no sm_6x kernels "
+                             "(CUDA with STRATA_EXPERIMENTAL_SM60 only); the usual attention runs\n");
+    }
+    return 0;
+#endif
 }
 
+#if STRATA_PATTN_BUILT
 namespace {
 
 constexpr int HD = 256;
@@ -48,8 +76,17 @@ __device__ __forceinline__ float safe_expf_fast(float diff) {
     return isfinite(diff) ? __expf(diff) : (diff > 0.0f ? FLT_MAX : 0.0f);
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_PATTN_DPP_W32 1
+#else
+#define STRATA_PATTN_DPP_W32 0
+#endif
+
 template <int O>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
+#if STRATA_PATTN_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (O == 16) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
@@ -57,6 +94,9 @@ __device__ __forceinline__ float shfl_xor_f32(float v) {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
     }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
 }
 
 __device__ __forceinline__ float warp_sum_x(float v) {
@@ -72,6 +112,7 @@ __device__ __forceinline__ float warp_max_x(float v) {
     return v;
 }
 
+// pool row of cell `c0 + t` of query selection `ids` (attn_chunk_kernel_pre75's srow), -1 masked / absent
 __device__ __forceinline__ long long cell_row(const QsaAttnPools& p, const int32_t* __restrict__ ids, int c0, int t,
                                               int n_here, int n_kv_heads, int kvh, int page_size) {
     long long r = -1;
@@ -85,6 +126,7 @@ __device__ __forceinline__ long long cell_row(const QsaAttnPools& p, const int32
     return r;
 }
 
+// the chunk's K codes (16-byte loads) and scales (as float) into shared memory; masked / absent cells read row 0
 __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
                                            const long long* srow, int n_here, int t, int8_t (*sk)[HD],
                                            float (*sks)[NSC]) {
@@ -108,9 +150,27 @@ __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, con
     sks[t >> 2][t & 3] = sc;
 }
 
-constexpr int PS_BLK = G * CHUNK + 2 * CHUNK + 2 * G;
-constexpr int NCM = 33;
+constexpr int PS_BLK = G * CHUNK + 2 * CHUNK + 2 * G;   // floats per (query, KV head, chunk): e, rows (int64), m, l
+constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 
+// ---------------------------------------------------------------------------------------------------------------------
+// ps_score_x_kernel: the score phase two cells at a time with a select-free reduce-scatter.  reduce12's selects exist
+// because the two lanes of an exchange send different slots; here every lane keeps the same slots and sends the same
+// slots, and the lane-dependent part is moved into which query head each register slot holds (q is loaded once, so the
+// permutation costs nothing per cell) and which of the two cells is "first":
+//   slot i (0..11) of lane L holds head P_L(i) = 6 ((i / 6) ^ b3) + ((i % 6 + 3 b2) % 6)       (b_k: bit k of L)
+//   first = cell B if b4 else cell A, second = the other one; part1[i] / part2[i] = lane partials of (first / second,
+//   head P_L(i)) - the same expression as attn_chunk_kernel_pre75.
+//   level 16: r[i]  = part1[i] + shfl(part2[i], 16)   (partner: b4 flipped, so its second is my first, same P)
+//   level 8 : r6[i] = r[i] + shfl(r[i + 6], 8)         (P_{L^8}(i) = P_L(i + 6))
+//   level 4 : r3[i] = r6[i] + shfl(r6[i + 3], 4)       (P_{L^4}(i) = P_L(i + 3), i < 3)
+//   level 2 / 1: reduce24's (heads 6 b3 + 3 b2 + {0, 1, 2}; o0 head +2 b1, o1 head +1 where b1 = 0)
+// At every level the value at lane L is its partial at L plus its partial at L ^ o, the same operands warp_sum adds,
+// so every score is reduce12's bit for bit.  A pair with an absent / masked cell runs the same code on row 0's staged
+// codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
+// instead of 2 x (15 + 15 + ~30).
+// PR #7795: for G=8 under STRATA_QSA_PATTN_W32=1, P_L(i) = i ^ ((L >> 1) & 7) gives a branchless 32-lane
+// warp-butterfly reduction (XOR 16 swaps cells; XOR 8/4/2 halve slots; XOR 1 finishes the sum on even lanes).
 template <bool W32_BUTTERFLY = false>
 __device__ __forceinline__ int px_head(int i, int lane) {
     if constexpr (W32_BUTTERFLY && G == 8) {
@@ -125,7 +185,6 @@ __device__ __forceinline__ int px_head(int i, int lane) {
         return i;
     }
 }
-
 template <bool W32_BUTTERFLY = false>
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
@@ -135,19 +194,16 @@ __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int la
         qb[i] = __ldg(p4 + 1);
     }
 }
-
 __device__ __forceinline__ void dequant8(const int8_t* krow, float sc, int lane, float (&k8)[8]) {
     const uint2 raw = *reinterpret_cast<const uint2*>(krow + lane * 8);
     const int8_t* cb = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
     for (int e = 0; e < 8; ++e) k8[e] = (float) cb[e] * sc;
 }
-
 __device__ __forceinline__ float dot8(const float (&k8)[8], const float4& qa, const float4& qb) {
     return k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w + k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z +
            k8[7] * qb.w;
 }
-
 template <int UNR = 1, bool W32_BUTTERFLY = false>
 __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float4 (&qb)[G], const int8_t (*sk)[HD],
                                               const float (*sks)[NSC], const long long* srow, float (*sp)[SP_STRIDE],
@@ -161,7 +217,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
             if (lane < G) { sp[lane][ca] = -FLT_MAX; sp[lane][cb] = -FLT_MAX; }
             continue;
         }
-        const int c1 = h16 ? cb : ca, c2 = h16 ? ca : cb;
+        const int c1 = h16 ? cb : ca, c2 = h16 ? ca : cb;   // first / second (the staged rows of absent cells are row 0's)
         float r[G];
         {
             float k8[8];
@@ -213,6 +269,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
     }
 }
 
+// ps_score_kernel with score_chunk_x (q loaded in the permuted slot order)
 template <int UNR, bool W32_BUTTERFLY = false>
 __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                 const int32_t* __restrict__ ids,
@@ -263,10 +320,13 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
     }
 }
 
+// ps_value_d4_kernel: the value kernel with four dims a thread (64 threads, one CTA per (KV head, query)): a cell's four
+// codes are one 32-bit load (a warp reads 128 contiguous bytes), its 12 weights three broadcast float4 reads for 48
+// fmaf.  V loads run four cells ahead.  Per (dim, head) the fold and the merge are ps_value_kernel's.
 template <bool W32_BUTTERFLY = false>
 __global__ void __launch_bounds__(64, 4) ps_value_d4_kernel(QsaAttnPools p, const int32_t* __restrict__ steps,
-                                                            const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
-                                                            float* __restrict__ attn) {
+                                                         const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
+                                                         float* __restrict__ attn) {
     constexpr int NT = 64;
     static_assert(G % 4 == 0 && (G * CHUNK) % NT == 0, "aligned float4 weight rows and whole transpose passes");
     static_assert(PS_BLK % 2 == 0 && (G * CHUNK) % 2 == 0, "aligned int64 row indices in every chunk");
@@ -396,12 +456,39 @@ __global__ void __launch_bounds__(64, 4) ps_value_d4_kernel(QsaAttnPools p, cons
     }
 }
 
+bool sm6x_device() {
+#if defined(__HIPCC__)
+    static std::atomic<int> ws[64] = {};
+    int hdev = 0;
+    if (cudaGetDevice(&hdev) != cudaSuccess || hdev < 0 || hdev >= 64) { cudaGetLastError(); return false; }
+    int w = ws[hdev].load(std::memory_order_relaxed);
+    if (w == 0) {
+        if (cudaDeviceGetAttribute(&w, hipDeviceAttributeWarpSize, hdev) != cudaSuccess) { cudaGetLastError(); return false; }
+        ws[hdev].store(w, std::memory_order_relaxed);
+    }
+    return w == 32;
+#else
+    static std::atomic<int> cc[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    int major = cc[dev].load(std::memory_order_relaxed);
+    if (major == 0) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        cc[dev].store(major, std::memory_order_relaxed);
+    }
+    return major == 6;
+#endif
+}
+
 }  // namespace
 
 bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                      const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
                      void* stream) {
-    return qsa_pattn_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+    return sm6x_device() && qsa_pattn_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
 }
 
 bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -416,7 +503,8 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     const cudaStream_t st = (cudaStream_t) stream;
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const float scale = 1.0f / sqrtf((float) HD);
-    if (n_chunks > NCM) return false;
+    if (n_chunks > NCM) return false;   // a longer selection keeps the usual path
+    // the scratch holds the blocks of one batch of queries (probabilities, rows, m and l of every chunk), evenly split
     const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
     const int64_t max_batch = (int64_t) (scratch_floats / per_q);
     if (max_batch < 1) return false;
@@ -445,6 +533,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
+        // a launch that did not start: say so once, and let the caller run the usual attention over the whole chunk
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr, "strata pattn: launch failed (%s); the usual attention runs instead\n", cudaGetErrorString(e));
@@ -453,5 +542,12 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     }
     return true;
 }
+
+#else  // not the experimental sm_60 CUDA build
+bool qsa_pattn_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
+                     float*, uint64_t, float*, int64_t, void*) { return false; }
+bool qsa_pattn_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
+                              float*, uint64_t, float*, int64_t, void*) { return false; }
+#endif
 
 }  // namespace strata::kernels

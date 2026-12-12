@@ -83,6 +83,10 @@ __device__ __forceinline__ float warp_sum(float v) {
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
     return v;
+#elif defined(__HIP_PLATFORM_AMD__)
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    return v;
 #else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -103,7 +107,11 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x
 }
 
 template<int TY>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(128, 4) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+#else
 __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+#endif
                                                    const block_q8_1* __restrict__ x, float* __restrict__ y, int n_in,
                                                    int n_out, int ncols) {
     const int row = blockIdx.x * 4 + threadIdx.y;
@@ -142,10 +150,16 @@ template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || T
 // LDS-only barrier (#3259, bsorensen110): the staging barriers of the grid / activation tables need the shared-memory stores to be
 // visible, not a global-memory fence; on gfx12 __syncthreads() is s_wait_loadcnt_dscnt 0; s_barrier; global_inv scope:SCOPE_SE.
 __device__ __forceinline__ void iq_sync_lds() {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    // WGP-safe RDNA3 (gfx1101) LDS-only barrier: waits on lgkmcnt(0) without draining in-flight VMEM loads.
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
-    __syncthreads();   // every other target keeps the full barrier (the other HIP targets were not run for this change)
+    __syncthreads();   // CUDA and non-RDNA3/4 targets keep the full barrier
 #endif
 }
 
@@ -311,8 +325,8 @@ template<> struct Split<18> {   // IQ3_XXS
                 // first sign, which unpack_ksigns cancels, so masking it off is the same value.
                 const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7f;
                 const uint32_t ml = s_grid[256 + v], mh = s_grid[384 + v];
-                r.g[l0 + 0] = (int) ((grid_pos.x ^ ml) + (ml & 0x01010101u));
-                r.g[l0 + 1] = (int) ((grid_pos.y ^ mh) + (mh & 0x01010101u));
+                r.g[l0 + 0] = (int) (((uint32_t) grid_pos.x ^ ml) + (ml & 0x01010101u));
+                r.g[l0 + 1] = (int) (((uint32_t) grid_pos.y ^ mh) + (mh & 0x01010101u));
             } else {
                 const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
                 const int signs0 = __vcmpne4(signs & 0x08040201, 0);

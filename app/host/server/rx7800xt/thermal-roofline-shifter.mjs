@@ -346,8 +346,8 @@ export function createThermalRooflineShifter(rawOptions = {}) {
 
   function pushHistory(entry) {
     history.push(entry);
-    while (history.length > maxHistory) {
-      history.shift();
+    if (history.length > maxHistory) {
+      history.splice(0, history.length - maxHistory);
     }
   }
 

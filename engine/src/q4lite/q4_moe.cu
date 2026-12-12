@@ -1,4 +1,4 @@
-// src/q4lite/q4_moe.cu - see q4_moe.hpp. RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) exclusive.  One warp computes a row of a weight matrix: lane l owns the 8 weights 8l .. 8l+7 of every 256-weight superblock (the arithmetic of
+// src/q4lite/q4_moe.cu - see q4_moe.hpp.  One warp computes a row of a weight matrix: lane l owns the 8 weights 8l .. 8l+7 of every 256-weight superblock (the arithmetic of
 // ling32_dev.cuh row_dot, so the codes shared with Ling give the same bits), accumulates s = fma chain over its 8 products, acc = fma(eff, s, acc) over the superblocks, and the 32
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
@@ -22,8 +22,10 @@
 namespace strata::q4lite::gpu {
 
 namespace {
-#include "q4_moe_i8_dev.inc"   // the int8 WMMA tile (STRATA_Q4_PF_I8)
+#include "q4_moe_i8_dev.inc"   // the int8 tensor-core / WMMA tile (STRATA_Q4_PF_I8)
+#if defined(STRATA_USE_HIP)
 #include "q4_moe_i8_direct.inc"   // ROCm/HIP gfx1101: register-direct int8 WMMA kernels (trunk projections and routed experts)
+#endif
 // ---------------------------------------------------------------------------------------------------------------------------------------------- utilities
 inline int env_int_or(const char* name, int dflt) {
     const char* v = std::getenv(name);
@@ -246,8 +248,15 @@ struct TcArgs {
 
 template <bool DN, int MODE, int TN, int C>
 void tc_run(const TcArgs& a) {
+#if defined(STRATA_USE_HIP)
     const size_t smem = tc_smem_bytes<C>(MODE, TN, 0);
+#else
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+#endif
     auto kern = k_tc<C, DN, MODE, TN>;
+#if !defined(STRATA_USE_HIP)
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+#endif
     const GroupWork& w = *a.w;
     const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
     const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
@@ -288,6 +297,25 @@ void tc_mode(int mode, const TcArgs& a) {
     }
 }
 
+bool tc_is_volta(int dev) {
+#if defined(STRATA_USE_HIP)
+    (void) dev;
+    return false;
+#else
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    int maj = 0, mnr = 0;
+    const bool v = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                   cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && maj == 7 && mnr == 0;
+    if (d < 64) cache[d].store(v ? 2 : 1, std::memory_order_relaxed);
+    return v;
+#endif
+}
+
 // x [n_rows][K] floats -> the fp16 terms and scales in w
 bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cudaStream_t s) {
     const size_t elems = n_rows * static_cast<size_t>(K);
@@ -318,6 +346,7 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
     int dev = 0;
     cudaGetDevice(&dev);
     if (g_pf_i8_moe > 0 && tc8_available(dev)) return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, tc8_ns(g_pf_i8_moe), mask, s);
+    if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
     const int K = dn ? I : D;
     if (!tc_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, mode, s)) return false;
     TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s};
@@ -328,8 +357,22 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
 }  // namespace
 
 bool grouped_tc_available(int device) {
-    (void) device;
-    return true;   // RX 7800 XT (gfx1101) always supports Wave32 WMMA
+    static std::atomic<int> cache[64];
+    const int d = device < 0 ? 0 : device;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+#if defined(STRATA_USE_HIP)
+    // wave32 WMMA: gfx11 (RDNA3 / 3.5) and gfx12 (RDNA4)
+    cudaDeviceProp dp{};
+    const bool ok = cudaGetDeviceProperties(&dp, d) == cudaSuccess && (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
+#else
+    int maj = 0;
+    const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && maj >= 7;
+#endif
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
 }
 bool grouped_tc_code_ok(int code) { return code == 1 || (code >= 3 && code <= 8); }
 
@@ -347,7 +390,198 @@ int g_dense_tc_mode = 0;
 int g_pf_i8_moe = 0;
 int g_pf_i8_dense = 0;
 
-// ROCm/HIP gfx1101 (RX 7800 XT): dense projections use Ling's fp16 WMMA GEMM unless STRATA_Q4_PF_I8 is on (register-direct or LDS int8 WMMA). unless STRATA_Q4_PF_I8 is on; then they run on the int8 WMMA tile (q4_moe_i8_dev.inc), the same split-K logic as the CUDA path.
+#if !defined(STRATA_USE_HIP)
+namespace {
+
+struct DenseWs {
+    GroupWork g;   // only the pre-split activation buffers are used
+    float* part = nullptr;
+    size_t part_cap = 0;
+};
+std::mutex g_dw_mu;
+std::map<cudaStream_t, DenseWs>& dense_map() {
+    static std::map<cudaStream_t, DenseWs> m;
+    return m;
+}
+
+template <int C, int MODE, int TN>
+void dense_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+    auto kern = k_tc_dense<C, MODE, TN>;
+    cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    const dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
+    kern<<<grid, 128, smem, s>>>(W, rows, K, N, g.xh, g.xl, g.xm, g.xs, out, out_stride, zstride, e8p_dev());
+}
+template <int C, int MODE>
+void dense_tn(int tn, const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+    if (tn == 64) dense_run<C, MODE, 64>(W, rows, K, N, g, out, out_stride, zstride, nz, s);
+    else if (tn == 32) dense_run<C, MODE, 32>(W, rows, K, N, g, out, out_stride, zstride, nz, s);
+    else dense_run<C, MODE, 16>(W, rows, K, N, g, out, out_stride, zstride, nz, s);
+}
+template <int C>
+void dense_mode(int mode, int tn, const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+    switch (mode) {
+    case 1: dense_tn<C, 1>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
+    case 4: dense_tn<C, 4>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
+    default: dense_tn<C, 0>(tn, W, rows, K, N, g, out, out_stride, zstride, nz, s); break;
+    }
+}
+
+// out[t][r] = sum_z part[z][t][r], fixed order
+__global__ void __launch_bounds__(256) k_sum_z(const float* __restrict__ part, int nz, size_t zstride, int N, int rows, float* __restrict__ out, int out_stride) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(N) * rows) return;
+    const size_t t = i / rows, r = i - t * rows;
+    float a = part[i];
+    for (int z = 1; z < nz; ++z) a += part[z * zstride + i];
+    out[t * out_stride + r] = a;
+}
+#include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 tensor-core dense GEMM launchers
+
+// R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations
+template <int R>
+__global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    const int t = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= N) return;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const float* xr = x + static_cast<size_t>(t) * K;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float4 xa = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0), xb = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0 + 4);
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 w = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(r) * K + sb * 256 + idx0);
+            const float eff = ep[static_cast<size_t>(r) * (K >> 6) + sb * 4 + g];
+            const uint32_t ww[2] = {w.x, w.y};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s = fmaf(static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
+            acc[r] = fmaf(eff, s, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float v = warp_sum(acc[r]);
+        if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
+    }
+}
+}  // namespace
+
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (!W || (K & 255) || N < 1 || rows < 1) return false;
+    {
+        int dv = 0;
+        cudaGetDevice(&dv);
+        if (!grouped_tc_available(dv)) return false;   // Pascal and older: no tensor cores, the scalar GEMV stays
+    }
+    if (rows <= 8 && code == 8 && qp && ep) {
+        const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
+        switch (rows) {
+        case 1: k_s8_rows_tok<1><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 2: k_s8_rows_tok<2><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 3: k_s8_rows_tok<3><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 4: k_s8_rows_tok<4><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        default: k_s8_rows_tok<8><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        }
+        return true;
+    }
+    if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int mode = g_dense_tc_mode;
+    if (tc_is_volta(dev)) mode &= ~4;
+    if (mode != 1 && mode != 4) mode = 0;
+    DenseWs* ws;
+    {
+        std::lock_guard<std::mutex> lk(g_dw_mu);
+        ws = &dense_map()[s];
+    }
+    const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_80+)
+    if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
+    int tn = 16;
+    for (int cand : {64, 32}) {
+        if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
+    }
+    static const int force_tn = env_int_or("STRATA_Q4_DENSE_TN", 0);
+    if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
+    int tt = (N + tn - 1) / tn;
+    int nz = 1;
+    while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    if (i8 && tn < 64 && !(force_tn == 16 || force_tn == 32)) {
+        // int8 path, few rows and long K (the hyper-connection down projection: 256 rows, K = 8192): the 64-token tile with the K axis split beats 16-token tiles that each walk all of K
+        const int tt64 = (N + 63) / 64;
+        for (int z = 1; z <= 8; z *= 2) {
+            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+                tn = 64;
+                tt = tt64;
+                nz = z;
+                break;
+            }
+        }
+    }
+    float* dst = out;
+    int stride = out_stride;
+    size_t zstride = 0;
+    if (nz > 1) {
+        const size_t need = static_cast<size_t>(nz) * N * rows;
+        if (need > ws->part_cap) {
+            cudaFree(ws->part);
+            ws->part = nullptr;
+            ws->part_cap = 0;
+            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * 4) != cudaSuccess) { ws->part = nullptr; return false; }
+            ws->part_cap = need;
+        }
+        dst = ws->part;
+        stride = rows;
+        zstride = static_cast<size_t>(N) * rows;
+    }
+    if (i8) {
+        switch (code) {
+        case 4: dense8_ns<4>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        case 5: dense8_ns<5>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        case 6: dense8_ns<6>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        default: dense8_ns<8>(i8, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+        }
+    } else switch (code) {
+    case 4: dense_mode<4>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    case 5: dense_mode<5>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    case 6: dense_mode<6>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    default: dense_mode<8>(mode, tn, W, rows, K, N, ws->g, dst, stride, zstride, nz, s); break;
+    }
+    if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
+    return true;
+}
+
+void dense_release() {
+#ifdef Q4I8_PROF
+    {
+        unsigned long long h[32];
+        cudaDeviceSynchronize();
+        if (cudaMemcpyFromSymbol(h, g_i8prof, sizeof h) == cudaSuccess) {
+            static const char* nm[8] = {"prologue", "stage wait+sync", "decode", "sync1", "mma", "epilogue", "sync2+store_x", "final"};
+            for (int k = 0; k < 2; ++k) {
+                const unsigned long long* p = h + 16 * k;
+                std::fprintf(stderr, "i8prof %s: %llu blocks, mean block %.0f cycles;", k ? "dense" : "experts", p[8], p[8] ? double(p[9]) / double(p[8]) : 0.0);
+                for (int i = 0; i < 8; ++i) std::fprintf(stderr, " %s %.1f%%", nm[i], p[9] ? 100.0 * double(p[i]) / double(p[9]) : 0.0);
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+#endif
+    std::lock_guard<std::mutex> lk(g_dw_mu);
+    for (auto& kv : dense_map()) {
+        grouped_free(kv.second.g);
+        cudaFree(kv.second.part);
+    }
+    dense_map().clear();
+}
+#else
+// ROCm/HIP gfx1101 (RX 7800 XT): dense projections use Ling's fp16 WMMA GEMM unless STRATA_Q4_PF_I8 is on (register-direct or LDS int8 WMMA); then they run on the int8 WMMA tile (q4_moe_i8_dev.inc), the same split-K logic as the CUDA path.
 namespace {
 struct DenseWsH {
     GroupWork g;   // only the pre-split activation buffers are used
@@ -496,6 +730,7 @@ void dense_release() {
     }
     dense_map().clear();
 }
+#endif
 
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
     static const int force = env_int_or("STRATA_Q4_TC_TN", 0);

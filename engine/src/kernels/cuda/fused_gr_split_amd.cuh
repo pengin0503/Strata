@@ -81,6 +81,7 @@ __global__ void __launch_bounds__(THREADS, 4) gr_norm_split_fast_kernel(GrMulti 
     const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
     // the thread's float4 of stream c: i = 4 t + 1024 k in [c N, (c + 1) N), ascending k; N / 1024 = 2.5 -> at most 3
     constexpr int KS = 3;
+    static_assert(N <= KS * THREADS * 4, "gr_norm_split_fast_kernel: KS too small for N");
     int k0 = (c * N - 4 * t + THREADS * 4 - 1) / (THREADS * 4);
     if (k0 < 0) k0 = 0;
     float4 r[KS], g[KS];
@@ -280,7 +281,7 @@ int down_chunk(bool staged, int* tile_out) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
-        *tile_out = N;
+        if (tile_out != nullptr) *tile_out = N;
         return kFusedGrMaxT;
     }
     if (!attr[dev].load(std::memory_order_acquire)) {
@@ -344,8 +345,9 @@ int down_chunk(bool staged, int* tile_out) {
         attr[dev].store(1, std::memory_order_release);
     }
     const int tv = tile[dev].load(std::memory_order_relaxed);
-    *tile_out = tv ? tv : N;
-    return (staged ? chunk_staged[dev] : chunk[dev]).load(std::memory_order_relaxed);
+    if (tile_out != nullptr) *tile_out = tv ? tv : N;
+    const int ret = (staged ? chunk_staged[dev] : chunk[dev]).load(std::memory_order_relaxed);
+    return ret > 0 ? ret : 1;
 }
 
 // The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as

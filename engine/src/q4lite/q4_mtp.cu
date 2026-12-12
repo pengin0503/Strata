@@ -43,19 +43,30 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     const TensorInfo* ti = f.man().find2("top64k_screen_ids_i32");
     const TensorInfo* th = f.man().find2("dfly_screen_head_s4k");
     if (!ti || !th) { err = "the target file has no Section 2 screen head (top64k_screen_ids_i32 / dfly_screen_head_s4k)"; return false; }
+    if (ti->bytes == 0 || (ti->bytes % 4) != 0) { err = "screen head: invalid top64k_screen_ids_i32 byte size"; return false; }
     const int rows = static_cast<int>(ti->bytes / 4);
     if (static_cast<uint64_t>(rows) * (I.c.D / 256) * sk_bytes(4) != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
+    auto cleanup_screen = [&]() {
+        if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
+        if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+        if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
+    };
     std::vector<uint8_t> raw;
     if (!f.read_tensor(*ti, 2, raw, err)) return false;
     if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) ||
         !cu_ok(cudaMemcpyAsync(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice, I.s), "screen ids H2D", err) ||
         !cu_ok(cudaStreamSynchronize(I.s), "screen ids sync", err) ||
-        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
+        !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err)) {
+        cleanup_screen();
         return false;
-    if (!f.read_tensor(*th, 2, raw, err)) return false;
+    }
+    if (!f.read_tensor(*th, 2, raw, err)) { cleanup_screen(); return false; }
     if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) ||
         !cu_ok(cudaMemcpyAsync(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice, I.s), "screen head H2D", err) ||
-        !cu_ok(cudaStreamSynchronize(I.s), "screen head sync", err)) return false;
+        !cu_ok(cudaStreamSynchronize(I.s), "screen head sync", err)) {
+        cleanup_screen();
+        return false;
+    }
     I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
     I.screen.code = 4;
     I.screen.rows = rows;
@@ -75,6 +86,7 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
 
 // d1 (host) is the first draft of the next window whose first position is pn; chains the draft steps 2..K from the drafter's Rsel.  drafts[0..K-1] out.
 bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
+    if (!drafts) { err = "spec_prime: null drafts"; return false; }
     Impl& I = *p_;
     cudaStream_t s = I.s;
     const int run_k = std::max(1, std::min(I.K, I.max_ctx - pn + 1));
@@ -189,6 +201,7 @@ struct Dist {
     double pr[64];   // normalised after the cuts
     double prob_of(int t) const { for (int i = 0; i < n; ++i) if (idx[i] == t) return pr[i]; return 0.0; }
     int draw(std::mt19937_64& rng, int skip = -1) const {   // sample, optionally with token `skip` removed (the residual after a rejected draft)
+        if (n <= 0) return 0;
         double z = 0;
         for (int i = 0; i < n; ++i) if (idx[i] != skip) z += pr[i];
         if (z <= 0) return idx[0];
@@ -242,7 +255,34 @@ void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& 
     apply_pen_window(lg, V, q, seq.data(), static_cast<int>(seq.size()), nullptr, 0, scratch);
 }
 
+void finalize_dist(const float* val, int n, const SpecSampling& q, Dist& d, float eff_temp) {
+    if (n <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
+    double z = 0;
+    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
+    if (!(z > 0.0)) {
+        d.n = 1; d.pr[0] = 1.0;
+        return;
+    }
+    int cut = n;
+    if (q.min_p > 0.0f) {
+        int c2 = 1;
+        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
+        cut = std::min(cut, c2);
+    }
+    double acc = 0;
+    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+    double zc = 0;
+    for (int i = 0; i < cut; ++i) zc += d.pr[i];
+    if (!(zc > 0.0)) {
+        d.n = 1; d.pr[0] = 1.0;
+        return;
+    }
+    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
+    d.n = cut;
+}
+
 void make_dist_from_logits(const float* lg, int V, const SpecSampling& q, Dist& d, float eff_temp) {
+    if (!lg || V <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     if (eff_temp <= 0.0f) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
@@ -272,20 +312,7 @@ void make_dist_from_logits(const float* lg, int V, const SpecSampling& q, Dist& 
             thresh = val[K - 1];
         }
     }
-    double z = 0;
-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
-    int cut = n;
-    if (q.min_p > 0.0f) {
-        int c2 = 1;
-        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
-        cut = std::min(cut, c2);
-    }
-    double acc = 0;
-    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
-    double zc = 0;
-    for (int i = 0; i < cut; ++i) zc += d.pr[i];
-    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
-    d.n = cut;
+    finalize_dist(val, n, q, d, eff_temp);
 }
 
 // the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
@@ -312,6 +339,7 @@ void make_dist_inplace(float* lg_mut, int V, const SpecSampling& q, const int* s
 void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q, Dist& d, float eff_temp_override = -1.0f) {
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     const int cnt = row.count;
+    if (cnt <= 0) { d.n = 1; d.idx[0] = 0; d.pr[0] = 1.0; return; }
     if (eff_temp <= 0.0f) {
         int best_id = row.ids[0];
         float best_v = row.vals[0];
@@ -339,20 +367,7 @@ void make_dist_filtered(const gpu::FilteredLogitsRow& row, const SpecSampling& q
         val[p] = x;
         d.idx[p] = id;
     }
-    double z = 0;
-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += d.pr[i]; }
-    int cut = n;
-    if (q.min_p > 0.0f) {
-        int c2 = 1;
-        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
-        cut = std::min(cut, c2);
-    }
-    double acc = 0;
-    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
-    double zc = 0;
-    for (int i = 0; i < cut; ++i) zc += d.pr[i];
-    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
-    d.n = cut;
+    finalize_dist(val, n, q, d, eff_temp);
 }
 }  // namespace
 
@@ -372,6 +387,7 @@ void SpecDecoder::resume_at(int start) {
 }
 
 bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::string& err) {
+    if (!ids || n <= 0) { err = "spec: empty chunk"; return false; }
     nt_buf_.resize(static_cast<size_t>(n));
     if (n > 1) std::memcpy(nt_buf_.data(), ids + 1, static_cast<size_t>(n - 1) * sizeof(int));
     nt_buf_[n - 1] = next_tok;
@@ -381,6 +397,7 @@ bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::stri
 }
 
 bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::string& err) {
+    if (!ids || n <= 0) { err = "spec: empty start"; return false; }
     nt_buf_.resize(static_cast<size_t>(n));
     if (n > 1) std::memcpy(nt_buf_.data(), ids + 1, static_cast<size_t>(n - 1) * sizeof(int));
     nt_buf_[n - 1] = first_tok;
@@ -465,6 +482,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         for (int tok : seq) vocab_guard.observe_token(tok);
         mtp_.set_subset_active(vocab_guard.use_subset_vocab());
     }
+    if (seq.empty()) { err = "spec: empty sequence"; return false; }
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)

@@ -1,11 +1,12 @@
-// src/kernels/cuda/qsa_select_scores_warp.cuh - Wave32 multi-query, slot, row, thread,
-// dx, and recursive-halving QSA block-scorer kernels for RX 7800 XT (gfx1101 / ROCm 10.2 / HIP).
+// src/kernels/cuda/qsa_select_scores_warp.cuh - warp-level multi-query, slot, row, thread,
+// dx, and recursive-halving QSA block-scorer kernels.
 // Included by qsa_select.cu inside namespace strata::kernels.
 #pragma once
 
 namespace {
 
-// Block scores with every key block read ONCE for all of a call's queries. A fixed
+// Block scores with every key block read ONCE for all of a call's queries (block_scores_kernel's grid is
+// (max_blocks / 8) x nq: ~24,600 mostly-idle blocks per layer at a decode window, each key re-read per query).  A fixed
 // grid strides over the blocks; per (block, query) the same arithmetic in the same order as block_scores_kernel.
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
@@ -28,7 +29,8 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     int64_t top = 0;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
     if (early_exit) {
-        // A CTA whose first block is past the batch's largest n_bid has no work: return before staging queries.
+        // (#783, stuchapin909) a CTA whose first block is past the batch's largest n_bid has no work: the grid is a
+        // fixed 256 CTAs and a decode window reaches only a few of them, so those return before staging the queries.
         // Every thread of the CTA takes the same branch (top and blockIdx are CTA-uniform), so the barrier is safe.
         if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
         for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
@@ -53,7 +55,7 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
                 float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-                d = qsa_warp_sum_f32(d);
+d = qsa_warp_sum_f32(d);
                 score += d > 0.0f ? d : 0.0f;
             }
             if (lane == 0) {
@@ -65,11 +67,11 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
 }
 
 __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_multi_kernel(const float* __restrict__ pooled,
-                                                                                 const float* __restrict__ dead,
-                                                                                 const float* __restrict__ q_idx,
-                                                                                 const int32_t* __restrict__ steps, int nq,
-                                                                                 int64_t max_blocks, float* __restrict__ out,
-                                                                                 bool early_exit, QsaScoreRows srow = {}) {
+                                                                              const float* __restrict__ dead,
+                                                                              const float* __restrict__ q_idx,
+                                                                              const int32_t* __restrict__ steps, int nq,
+                                                                              int64_t max_blocks, float* __restrict__ out,
+                                                                              bool early_exit, QsaScoreRows srow = {}) {
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
@@ -80,10 +82,10 @@ struct ScoreSlotKeys {
     const float* dead[MQ];
 };
 __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_slots_kernel(ScoreSlotKeys keys,
-                                                                                 const float* __restrict__ q_idx,
-                                                                                 const int32_t* __restrict__ steps,
-                                                                                 int64_t max_blocks, float* __restrict__ out,
-                                                                                 bool early_exit) {
+                                                                              const float* __restrict__ q_idx,
+                                                                              const int32_t* __restrict__ steps,
+                                                                              int64_t max_blocks, float* __restrict__ out,
+                                                                              bool early_exit) {
     const unsigned z = blockIdx.y;
     // the slot's pointers picked by unrolled selects: indexing the argument array by z would copy it to local memory
     const float* pooled = keys.pooled[0];
@@ -97,8 +99,15 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_slots_kernel
 }
 
 // QSAROWS (docs/QSAROWS.md, STRATA_QSA_ROWS=1): block_scores_multi_kernel's work for NQ <= 4 queries with less issue
-// pressure per (block, query). Each lane holds its query slices in VGPRs, reduce-scatters the 4 heads with pure
-// Wave32 DPP/permlanex16 (6 ops), and gathers lanes 8, 16, 24 to lane 0 via 1-cycle v_readlane_b32.
+// pressure per (block, query).  nsys of a 131k decode window (RTX 2080 Ti + RTX 3060): the multi kernel costs ~20 us more a
+// call for every row of the window on both cards - per (block, query) it reads the four query slices from shared memory
+// (4 x LDS.128) and reduces each head's lane products with its own five shuffles (20 a block and query), and those two
+// pipes bound it, not the key reads (the keys are read once for all the queries, as there).  Here (1) the lane's slices
+// of the NQ queries (4 heads x 4 floats each) live in registers for the whole kernel, (2) the four heads' lane products
+// are reduce-scattered with warp_sum's pairing (xor 16, 8, then 4, 2, 1: six shuffles for the four heads) and gathered
+// to lane 0 in head order (three more).  Every sum adds the same two operands as block_scores_kernel's warp_sum at the
+// same level (float add commutes), the dot expression is the same text in the same file, the relu-and-add runs over the
+// heads in the same order: the same score bits.  The tail block and the +1e9 are as in the multi kernel.
 template <int NQ>
 __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__ pooled,
                                                        const float* __restrict__ dead,
@@ -148,10 +157,16 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
             r += qsa_shfl_xor_f32<4>(r);
             r += qsa_shfl_xor_f32<2>(r);
             r += qsa_shfl_xor_f32<1>(r);
-            // lane 8h holds head h's full sum: gather to lane 0 via 1-cycle v_readlane_b32 (zero LDS bpermute)
+            // lane 8h holds head h's full sum: gather to lane 0 and add the relus in head order, as the warp kernel
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
             const float s1 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(r), 8));
             const float s2 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(r), 16));
             const float s3 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(r), 24));
+#else
+            const float s1 = __shfl_sync(0xffffffffu, r, 8);
+            const float s2 = __shfl_sync(0xffffffffu, r, 16);
+            const float s3 = __shfl_sync(0xffffffffu, r, 24);
+#endif
             if (lane == 0) {
                 float score = 0.0f;
                 score += r > 0.0f ? r : 0.0f;
@@ -166,9 +181,11 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
 }
 
 template <int NQ>
-__global__ void __launch_bounds__(SCORE_WARPS * 32, (NQ <= 2 ? 4 : 2)) block_scores_rows_kernel(
-    const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
-    const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out) {
+__global__ void __launch_bounds__(SCORE_WARPS * 32, (NQ <= 2 ? 4 : 2)) block_scores_rows_kernel(const float* __restrict__ pooled,
+                                                                             const float* __restrict__ dead,
+                                                                             const float* __restrict__ q_idx,
+                                                                             const int32_t* __restrict__ steps, int nq,
+                                                                             int64_t max_blocks, float* __restrict__ out) {
     block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
 }
 
@@ -220,7 +237,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_slot_groups_
                             early_exit, QsaScoreRows{});
 }
 
-// Wave32 four-lanes-per-query exact FP32 scorer: same FP32 expression and reduction tree as block_scores_kernel.
+#if defined(__HIPCC__)
+// Optional gfx1100 port of PR1825 (14bf3215): same FP32 expression and reduction tree.
 // Decode and the original top-k stay unchanged. No additional persistent weight/state allocation.
 constexpr int TS_Q = 64;     // queries per CTA (8 per wave, four lanes per query)
 constexpr int TS_KB = 32;    // key blocks per shared-memory tile
@@ -231,16 +249,17 @@ __device__ __forceinline__ float ts_part(const float4 k4, const float4 q4) {
 }
 
 __global__ void __launch_bounds__(256, 2) block_scores_thread_kernel(const float* __restrict__ pooled,
-                                                                     const float* __restrict__ q_idx,
-                                                                     const int32_t* __restrict__ steps, int64_t nq,
-                                                                     int64_t max_blocks, int64_t reach,
-                                                                     float* __restrict__ out) {
+                                                                    const float* __restrict__ q_idx,
+                                                                    const int32_t* __restrict__ steps, int64_t nq,
+                                                                    int64_t max_blocks, int64_t reach,
+                                                                    float* __restrict__ out) {
     __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
     __shared__ float so[TS_Q][TS_KB + 1];
     __shared__ int64_t s_nbid[TS_Q];
     // Four lanes per query, lane j (0..3) one quarter of the tree for all four heads: the partials c[j] of lane 0's
     // xor-shuffle sum combine groups j, j+16, j+8, j+24, j+4, j+20, j+12, j+28, and only then do the quarters meet
-    // (c0 + c2, c1 + c3, then their sum) - two Wave32 DPP shuffles here.
+    // (c0 + c2, c1 + c3, then their sum) - two shuffles here.  A key load now feeds four heads: four times fewer
+    // shared-memory loads per FMA. The MIO-pipe motivation was measured by PR1825 on NVIDIA.
     constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
     const int t = threadIdx.x, lane = t & 31;
     const int ql = (t >> 5) * 8 + (lane >> 2), j4 = lane & 3;   // this lane's query (in the CTA) and quarter
@@ -297,11 +316,101 @@ __global__ void __launch_bounds__(256, 2) block_scores_thread_kernel(const float
     }
 }
 
+// The exact scorer runs on gfx1100 (the PR's own card) when STRATA_SCORES_THREAD=1, and on gfx12 (RDNA4) unless STRATA_SCORES_THREAD=0:
+// there it is bitwise equal to the warp scorer on an R9700 (qsa_scores_gfx1100_parity --full, 35 cases; exact_pp residual dumps at 70K and
+// 131K tokens) and 3.6-4.4x faster in the scorer stage, +8% (131K) to +15% (230K) on a prompt read.  Other wave32 parts have no measurement.
 // Returns 0 (not offered), 1 (gfx1100: only on request), 2 (gfx12: the default).
 int scores_thread_arch() {
     const auto* p = qsa_current_device_props();
     return p != nullptr ? p->thread_arch : 0;
 }
+#endif
+
+#if !defined(__HIPCC__)
+// ---- prompt calls on cards without the tensor-core scorer (Turing): block_scores_kernel's scores, BITWISE, with a
+// thread per (query, head) instead of a warp per (query, block).  There a warp spends 20 shuffles and five 512-byte
+// loads per score; here a lane holds its query head (128 floats) in registers, every lane of the warp reads the same
+// key from shared memory (a broadcast), and the 4-value partials are added in the tree lane 0 of the xor-shuffle sum
+// computes: partial g covers values 4g..4g+3, level o adds g and g + o.  Float addition is commutative, so the same
+// pairs in the same tree give the same bits.  The heads are then summed 0..3 from 0.0f as there.  Blocks < n_bid only:
+// the tail block n_bid (the `dead` key, +1e9) is block_scores_tail_kernel's.
+constexpr int TS_Q = 64;     // queries per CTA (8 per warp, a lane per query head)
+constexpr int TS_KB = 32;    // key blocks per shared-memory tile
+constexpr int TS_BR = 512;   // key blocks per CTA
+
+__device__ __forceinline__ float ts_part(const float4 k4, const float4 q4) {
+    return k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;   // block_scores_kernel's per-lane expression
+}
+
+__global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float* __restrict__ pooled,
+                                                                    const float* __restrict__ q_idx,
+                                                                    const int32_t* __restrict__ steps, int64_t nq,
+                                                                    int64_t max_blocks, int64_t reach,
+                                                                    float* __restrict__ out) {
+    __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
+    __shared__ float so[TS_Q][TS_KB + 1];
+    __shared__ int64_t s_nbid[TS_Q];
+    // Four lanes per query, lane j (0..3) one quarter of the tree for all four heads: the partials c[j] of lane 0's
+    // xor-shuffle sum combine groups j, j+16, j+8, j+24, j+4, j+20, j+12, j+28, and only then do the quarters meet
+    // (c0 + c2, c1 + c3, then their sum) - two shuffles here.  A key load now feeds four heads: four times fewer
+    // shared-memory loads per FMA (the kernel was bound by the MIO pipe, ncu: mio_throttle first).
+    constexpr int QG[8] = {0, 16, 8, 24, 4, 20, 12, 28};
+    const int t = threadIdx.x, lane = t & 31;
+    const int ql = (t >> 5) * 8 + (lane >> 2), j4 = lane & 3;   // this lane's query (in the CTA) and quarter
+    const int64_t q0 = (int64_t) blockIdx.y * TS_Q, qi = q0 + ql;
+    if (t < TS_Q) s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : -1;
+    float4 qv[IDX_HEADS][8];
+    {
+        const float4* src = reinterpret_cast<const float4*>(q_idx + (qi < nq ? qi : 0) * IDX_HEADS * IDX_DIM);
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h)
+#pragma unroll
+            for (int m = 0; m < 8; ++m) qv[h][m] = src[h * (IDX_DIM / 4) + j4 + QG[m]];
+    }
+    STRATA_HIP_LDS_BARRIER();
+    int64_t top = -1;   // the largest n_bid of the CTA's queries: blocks at or past it are never written here
+    for (int i = 0; i < TS_Q; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
+    const int64_t b_lo = (int64_t) blockIdx.x * TS_BR;
+    int64_t b_hi = b_lo + TS_BR;
+    if (b_hi > reach) b_hi = reach;
+    if (b_hi > top) b_hi = top;
+    if (b_hi > max_blocks) b_hi = max_blocks;
+    for (int64_t b0 = b_lo; b0 < b_hi; b0 += TS_KB) {
+        const int nb = (int) (b_hi - b0 < TS_KB ? b_hi - b0 : TS_KB);
+        STRATA_HIP_LDS_BARRIER();   // the previous tile's reads of ks and so are done
+        for (int i = t; i < nb * (IDX_DIM / 4); i += blockDim.x)
+            ks[i / (IDX_DIM / 4)][i % (IDX_DIM / 4)] = reinterpret_cast<const float4*>(pooled + (b0 + i / (IDX_DIM / 4)) * IDX_DIM)[i % (IDX_DIM / 4)];
+        STRATA_HIP_LDS_BARRIER();
+        for (int j = 0; j < nb; ++j) {
+            float4 kk[8];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) kk[m] = ks[j][j4 + QG[m]];
+            float e[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float c = ((ts_part(kk[0], qv[h][0]) + ts_part(kk[1], qv[h][1])) +
+                                 (ts_part(kk[2], qv[h][2]) + ts_part(kk[3], qv[h][3]))) +
+                                ((ts_part(kk[4], qv[h][4]) + ts_part(kk[5], qv[h][5])) +
+                                 (ts_part(kk[6], qv[h][6]) + ts_part(kk[7], qv[h][7])));
+                const float d = c + qsa_shfl_xor_f32<2>(c);   // lane 0: c0 + c2, lane 1: c1 + c3
+                e[h] = d + qsa_shfl_xor_f32<1>(d);           // lane 0: (c0 + c2) + (c1 + c3)
+            }
+            if (j4 == 0) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) score += e[h] > 0.0f ? e[h] : 0.0f;
+                so[ql][j] = score;
+            }
+        }
+        STRATA_HIP_LDS_BARRIER();
+        for (int i = t; i < TS_Q * nb; i += blockDim.x) {
+            const int q = i / nb, j = i % nb;
+            if (b0 + j < s_nbid[q]) out[(q0 + q) * max_blocks + b0 + j] = so[q][j];
+        }
+    }
+}
+#endif
+
 
 bool scores_multi_on() {
     static const bool on = env_default_on("STRATA_SCORES_MULTI");
@@ -314,23 +423,26 @@ bool scores_early_exit() {
 }
 
 // STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long
-// (ROCm/HIP Wave32 / gfx1101; opt-in default-OFF on HIP).
-// ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX).
-// Lane i of warp h builds, for block i of a 32-block tile and indexer head h, the same 32-leaf tree as
-// block_scores_multi_kernel's xor butterfly (lanes visited in 5-bit-reversed order, depth-first) for every query
-// of the call at once, the key staged once per tile in LDS and read by all queries; the relu sum over the heads
-// then runs in the warp kernel's order (0 + r0 + r1 + r2 + r3) from LDS.
+// (PR #8516: compiled on all CUDA builds and ported for ROCm/HIP Wave32 / gfx1101; opt-in default-OFF on HIP).
+// ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX, default on
+// 6.x, under STRATA_SELECT_LONG).  The multi kernel gives a block to a warp and pays 5 shuffles per head per (block, query) for 4 products per
+// lane: on GP100 a decode window's call costs ~88 us more per query at 300K cells.  Here lane i of warp h builds, for
+// block i of a 32-block tile and indexer head h, the same 32-leaf tree as block_scores_multi_kernel's xor butterfly (lanes visited in
+// 5-bit-reversed order, depth-first: the xor butterfly's association) for every query of the call at once, the key
+// staged once per tile in shared memory and read by all of the queries; the relu sum over the heads then runs in the
+// warp kernel's order (0 + r0 + r1 + r2 + r3) from shared memory.  Blocks < n_bid; the tail block n_bid is
+// block_scores_tail_kernel's (the multi kernel's arithmetic for it).  A fixed grid strides over the tiles below the
+// call's largest n_bid (capturable).
 __device__ __forceinline__ int dx_lane(int j) { return (int) (__brev((unsigned) j) >> 27); }   // 5-bit reversal
 constexpr int DX_NB = 32;                   // blocks per tile: one per lane
 constexpr int DX_T = 32 * IDX_HEADS;        // warp h: indexer head h
-constexpr int DX_KS = IDX_DIM + 4;          // a key row in LDS (a quarter warp's 16-byte reads: 32 banks)
+constexpr int DX_KS = IDX_DIM + 4;          // a key row in shared memory (a quarter warp's 16-byte reads: 32 banks)
 
 template <int NQ>
 __global__ void __launch_bounds__(DX_T, (NQ <= 4 ? 2 : 1)) block_scores_dx_kernel(const float* __restrict__ pooled,
-                                                                                  const float* __restrict__ q_idx,
-                                                                                  const int32_t* __restrict__ steps,
-                                                                                  int64_t max_blocks,
-                                                                                  float* __restrict__ out) {
+                                                               const float* __restrict__ q_idx,
+                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                               float* __restrict__ out) {
     extern __shared__ __align__(16) float dx_smem[];
     float* Ks = dx_smem;                                 // [DX_NB][DX_KS]
     float* Qs = Ks + DX_NB * DX_KS;                      // [NQ][IDX_HEADS][IDX_DIM]
@@ -411,6 +523,7 @@ __global__ void __launch_bounds__(DX_T, (NQ <= 4 ? 2 : 1)) block_scores_dx_kerne
     }
 }
 
+
 template <int O, int V>
 __device__ __forceinline__ void qsa_halve_step(float (&v)[V], int& cnt, int lane) {
     if (cnt > 1) {
@@ -431,13 +544,21 @@ __device__ __forceinline__ void qsa_halve_step(float (&v)[V], int& cnt, int lane
     }
 }
 
-// block_scores_multi_kernel with the warp sums as one recursive-halving reduction (STRATA_SCORES_HALVE=1).
-// Uses pure Wave32 DPP/permlanex16 XOR both for the halving steps and for the 4-head gather at the end
-// (zero ds_bpermute LDS shuffles).
+// block_scores_multi_kernel with the warp sums as one recursive-halving reduction.  A (query, head) dot is a lane's
+// 4-term product summed over the 32 lanes by an xor butterfly (offsets 16, 8, 4, 2, 1): 5 shuffles per value, 20 per
+// (block, query) - on Turing the decode scorer's time grew with the window's queries (420K cells: 117 / 265 / 509 us
+// for 1 / 3 / 6 queries), the shuffles, not the keys.  Here the V = 4 x queries values (padded to a power of 2) are
+// reduced together: at offset o each lane keeps half of its values and adds its partner's copy of them - the pair
+// (lane l, lane l ^ o) the butterfly adds for that value at that offset, so every value's additions are the
+// butterfly's, operand for operand (float addition commutes): the same bits, with V - 1 shuffles plus the plain
+// butterfly's remaining stages instead of 5 V.  Lane l ends with value (l >> (5 - log2 V)); the query's 4 heads are
+// then gathered by its head-0 lane and summed in block_scores_multi_kernel's order.  STRATA_SCORES_HALVE=0: the old kernel.
 template <int V>
-__global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scores_halve_kernel(
-    const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
-    const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out) {
+__global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scores_halve_kernel(const float* __restrict__ pooled,
+                                                                              const float* __restrict__ dead,
+                                                                              const float* __restrict__ q_idx,
+                                                                              const int32_t* __restrict__ steps, int nq,
+                                                                              int64_t max_blocks, float* __restrict__ out) {
     constexpr int NQ = V / IDX_HEADS;              // query slots (nq <= NQ)
     constexpr int LV = V == 4 ? 2 : V == 8 ? 3 : V == 16 ? 4 : 5, SH = 5 - LV;
     static_assert(V == 4 || V == 8 || V == 16 || V == 32, "V");
@@ -457,7 +578,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scor
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
-    // up to 4 queries: the lane's query values in registers (read once, not once per block from LDS)
+    // up to 4 queries: the lane's query values in registers (read once, not once per block from shared memory: the
+    // shared-memory reads were the kernel's limit, ncu mio_throttle)
     constexpr bool QREG = V <= 16;
     float4 qr[QREG ? V : 1];
     if constexpr (QREG) {
@@ -489,12 +611,17 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scor
         qsa_halve_step<4>(v, cnt, lane);
         qsa_halve_step<2>(v, cnt, lane);
         qsa_halve_step<1>(v, cnt, lane);
-        // lane l holds value j = l >> SH = qi * 4 + h; for head-0 lanes ((j & 3) == 0), bits [SH+1:SH] are 00,
-        // so lane + (1<<SH) == lane ^ (1<<SH), lane + (2<<SH) == lane ^ (2<<SH), lane + (3<<SH) == (lane ^ (2<<SH)) ^ (1<<SH).
+        // lane l holds value j = l >> SH = qi * 4 + h; the head-0 lane of each query gathers heads 1-3
         const int j = lane >> SH, qi = j >> 2;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
         const float d1 = qsa_shfl_xor_f32<(1 << SH)>(v[0]);
         const float d2 = qsa_shfl_xor_f32<(2 << SH)>(v[0]);
         const float d3 = qsa_shfl_xor_f32<(1 << SH)>(d2);
+#else
+        const float d1 = __shfl_sync(0xffffffffu, v[0], (lane + (1 << SH)) & 31);
+        const float d2 = __shfl_sync(0xffffffffu, v[0], (lane + (2 << SH)) & 31);
+        const float d3 = __shfl_sync(0xffffffffu, v[0], (lane + (3 << SH)) & 31);
+#endif
         if ((j & 3) == 0 && (lane & ((1 << SH) - 1)) == 0 && qi < nq && b <= s_nbid_r[qi & (NQ - 1)]) {
             const float d[4] = {v[0], d1, d2, d3};
             float score = 0.0f;
@@ -506,9 +633,50 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, (V <= 8 ? 4 : 2)) block_scor
     }
 }
 
+// #1825: the prompt path's thread-per-head scorer (bitwise the warp kernel's scores).  Default: Turing with
+// STRATA_SM75_PERF=1 (the P100 gain measured here is +1..3% at 30-60K tokens, under the 3% bar for a new default);
+// STRATA_SCORES_THREAD=1 turns it on, =0 off, on any CUDA card
+static bool sm70_default_on(int major, int minor) {
+    static const bool perf_on = [] {
+        const char* e = std::getenv("STRATA_SM70_PERF");
+        const char* d = std::getenv("STRATA_DEFAULTS");
+        return (e == nullptr || e[0] != '0') && !(d != nullptr && std::strcmp(d, "026") == 0);
+    }();
+    return strata::cc_of(major, minor) == 70 && perf_on;
+}
+
+bool scores_thread_on() {
+    static const int env = env_tristate("STRATA_SCORES_THREAD");
+    if (env >= 0) return env != 0;
+    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        ok[dev] = (strata::sm75_default(major, minor) || sm70_default_on(major, minor)) ? 1 : 2;   // Turing / Volta
+    }
+    return ok[dev] == 1;
+}
+
 bool scores_halve_on() {
     static const int env = env_tristate("STRATA_SCORES_HALVE");
+#if defined(__HIPCC__)
     return env > 0;
+#else
+    if (env >= 0) return env != 0;
+    static int ok[64] = {};   // 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        ok[dev] = (strata::sm75_default(major, minor) || sm70_default_on(major, minor)) ? 1 : 2;   // Turing / Volta
+    }
+    return ok[dev] == 1;
+#endif
 }
 
 }  // namespace

@@ -224,7 +224,7 @@ class FileLock:
 
     def __enter__(self) -> "FileLock":
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._fh = open(self.path, "a+")
+        self._fh = open(self.path, "a+", encoding="utf-8")
         if os.name != "nt" and threading.current_thread() is threading.main_thread():
             return self._blocking()
         return self._polling()
@@ -242,6 +242,10 @@ class FileLock:
             fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             return self
         except OSError:
+            if self.wait_s <= 0:
+                self._fh.close()
+                self._fh = None
+                raise StartFailed("TIMEOUT", f"the lock {self.path} was not free within 0 s") from None
             self.log(f"waiting for the lock {self.path}")
         old = signal.signal(signal.SIGALRM, on_alarm)
         signal.setitimer(signal.ITIMER_REAL, self.wait_s)
@@ -262,7 +266,7 @@ class FileLock:
             signal.signal(signal.SIGALRM, old)
 
     def _polling(self) -> "FileLock":
-        deadline = time.time() + self.wait_s
+        deadline = time.monotonic() + self.wait_s
         told = False
         while True:
             try:
@@ -275,7 +279,7 @@ class FileLock:
                     fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except OSError:
-                if time.time() > deadline:
+                if time.monotonic() > deadline:
                     self._fh.close()
                     self._fh = None
                     raise StartFailed("TIMEOUT", f"the lock {self.path} was not free within {int(self.wait_s)} s")
@@ -290,6 +294,8 @@ class FileLock:
                 raise
 
     def __exit__(self, *exc: object) -> None:
+        if self._fh is None:
+            return
         try:
             if os.name == "nt":
                 import msvcrt
@@ -301,8 +307,8 @@ class FileLock:
         except OSError:
             pass
         finally:
-            if self._fh:
-                self._fh.close()
+            self._fh.close()
+            self._fh = None
 
 
 # --------------------------------------------------------------------------- the real session
@@ -347,7 +353,10 @@ class WorkerEngine:
             req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/models", headers=self._h())
             with loopback.urlopen(req, timeout=10) as r:
                 data = json.loads(r.read())
-            self.model = ((data.get("data") or [{}])[0]).get("id") or self.model
+            if isinstance(data, dict):
+                items = data.get("data")
+                first = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+                self.model = first.get("id") or self.model
         except Exception:  # noqa: BLE001
             pass
 
@@ -365,7 +374,7 @@ class WorkerEngine:
         if tune:
             body["strata_tune"] = tune
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/v1/chat/completions",
-                                     data=json.dumps(body).encode(), headers=self._h(), method="POST")
+                                     data=json.dumps(body).encode("utf-8"), headers=self._h(), method="POST")
         try:
             with loopback.urlopen(req, timeout=timeout) as r:
                 data = json.loads(r.read())
@@ -413,13 +422,17 @@ class WorkerEngine:
     def load_once(self, clients: int, tokens: int = 200) -> float | None:
         """#4821: `clients` requests started together, each asking for `tokens` tokens of its own prompt. All their tokens over the time until the last
         one ends: what a person serving that many users gets. None when some request produced too little to count."""
+        if clients <= 0:
+            return None
         counts: list[int] = [0] * clients
         errors: list[BaseException] = []
 
         def one(i: int) -> None:
             try:
                 data = self.chat(DECODE_PROMPTS[i % len(DECODE_PROMPTS)], tokens)
-                counts[i] = int((data.get("timings") or {}).get("predicted_n") or 0)
+                raw_t = data.get("timings")
+                raw_n = raw_t.get("predicted_n") if isinstance(raw_t, dict) else 0
+                counts[i] = int(raw_n) if isinstance(raw_n, (int, float)) and not isinstance(raw_n, bool) and math.isfinite(raw_n) else 0
             except BaseException as e:  # noqa: BLE001 - re-raised below, in the tuner's thread
                 errors.append(e)
         threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(clients)]
@@ -450,7 +463,10 @@ class WorkerEngine:
             self.s.calibrated = True
         rate = t.get("prompt_per_second")
         # a prompt that was partly cached is not a prompt-speed measurement
-        if t.get("cache_n") and t.get("prompt_n") and t["cache_n"] > 0.1 * (t["prompt_n"] + t["cache_n"]):
+        cache_n, prompt_n = t.get("cache_n"), t.get("prompt_n")
+        if (isinstance(cache_n, (int, float)) and not isinstance(cache_n, bool)
+                and isinstance(prompt_n, (int, float)) and not isinstance(prompt_n, bool)
+                and cache_n > 0 and prompt_n > 0 and cache_n > 0.1 * (prompt_n + cache_n)):
             rate = None
         ms = t.get("prompt_ms")
         rate_ok = isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate)) and float(rate) > 0
@@ -459,7 +475,7 @@ class WorkerEngine:
                 "tokens": pt if isinstance(pt, int) and not isinstance(pt, bool) else None}
 
     def measure(self, spec: RequestSet) -> RunResult:
-        t0 = time.time()
+        t0 = time.monotonic()
         res = RunResult(load_s=self.load_s, facts=dict(self.facts))
         for _ in range(spec.warmups):
             self.decode_once(None, 64)
@@ -500,7 +516,7 @@ class WorkerEngine:
                 res.vram_added_mib = used - self.vram_before
         res.min_avail_mib = self.min_avail
         res.facts = dict(parse_facts(self.log_text()))
-        res.wall_s = round(time.time() - t0, 1)
+        res.wall_s = round(time.monotonic() - t0, 1)
         return res
 
 
@@ -577,10 +593,12 @@ class WorkerSession:
             port = _free_port()
             engine_log = self.workdir / f"engine-{n}.log"
             worker_log = self.workdir / f"worker-{n}.log"
-            engine_log.write_text("")
+            engine_log.write_text("", encoding="utf-8")
             cfg.update({"api_key": key, "port": port, "host": "127.0.0.1", "open_browser": False, "log": str(engine_log)})
             cfg_path = self.workdir / f"run-{n}.json"
-            cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            cfg_tmp = self.workdir / f".run-{n}.json.tmp"
+            cfg_tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            os.replace(cfg_tmp, cfg_path)
             spawn_env = quiet_crash_env(dict(os.environ))      # no debugger on a user's machine (strata_control/childenv.py)
             spawn_env.update(self.extra_env)
             spawn_env.pop("STRATA_API_KEY", None)        # the server reads this variable before the config's "api_key": the worker answers only to the key made for it (#5056)
@@ -599,7 +617,7 @@ class WorkerSession:
             wl = open(worker_log, "w", encoding="utf-8", errors="replace")
             argv = [self.python, "-m", "serve.server", "--engine", "strata", "--config", str(cfg_path),
                     "--host", "127.0.0.1", "--port", str(port)]
-            t0 = time.time()
+            t0 = time.monotonic()
             try:
                 from serve import lifeline
                 proc = lifeline.popen(argv, "worker", cwd=str(self.serve_dir), env=spawn_env, stdout=wl,
@@ -607,13 +625,16 @@ class WorkerSession:
             except OSError as e:
                 wl.close()
                 raise StartFailed("FAIL_BOOT", f"the worker could not be started: {e}") from None
+            except BaseException:
+                wl.close()
+                raise
             try:
                 deadline = t0 + self.boot_timeout_s
                 ready = False
-                while time.time() < deadline:
+                while time.monotonic() < deadline:
                     if proc.poll() is not None:
-                        text = (engine_log.read_text(errors="replace") if engine_log.exists() else "") + "\n" + \
-                               worker_log.read_text(errors="replace")
+                        text = (engine_log.read_text(encoding="utf-8", errors="replace") if engine_log.exists() else "") + "\n" + \
+                               (worker_log.read_text(encoding="utf-8", errors="replace") if worker_log.exists() else "")
                         status, why = failure_kind(text, proc.returncode)
                         raise StartFailed(status, why)
                     try:
@@ -627,7 +648,7 @@ class WorkerSession:
                         time.sleep(0.5)
                 if not ready:
                     raise StartFailed("TIMEOUT", f"the engine was not ready within {int(self.boot_timeout_s)} s")
-                eng = WorkerEngine(self, proc, port, key, [engine_log, worker_log], time.time() - t0, before, self.log)
+                eng = WorkerEngine(self, proc, port, key, [engine_log, worker_log], time.monotonic() - t0, before, self.log)
                 yield eng
             except StartFailed:
                 self.failed_log = engine_log             # #5078: the log of the last engine that failed outlives the run's scratch folder

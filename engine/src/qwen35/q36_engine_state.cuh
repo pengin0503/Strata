@@ -21,7 +21,7 @@
                    slot_of[(size_t) li][(size_t) e] >= 0;
         }
         const uint8_t* slot_ptr(int li, int64_t e) const {   // that expert's blob on the peer device (null: not there)
-            if (!has(li, e)) return nullptr;
+            if (!arena || !has(li, e) || (size_t) li >= off.size() || (size_t) li >= stride.size()) return nullptr;
             const size_t s = (size_t) slot_of[(size_t) li][(size_t) e];
             return arena + off[(size_t) li] + s * stride[(size_t) li];
         }
@@ -125,16 +125,16 @@
         size_t n = 0;   // floats
         Pin() = default;
         Pin(const Pin& o) {
-            if (o.p) {
+            if (o.p && o.n > 0) {
                 alloc(o.n);
-                std::memcpy(p, o.p, n * 4);
+                std::memcpy(p, o.p, n * sizeof(float));
             }
         }
         Pin& operator=(const Pin& o) {
             if (this == &o) return *this;
-            if (!o.p) { drop(); return *this; }
+            if (!o.p || o.n == 0) { drop(); return *this; }
             if (n != o.n) { drop(); alloc(o.n); }
-            std::memcpy(p, o.p, n * 4);
+            std::memcpy(p, o.p, n * sizeof(float));
             return *this;
         }
         Pin(Pin&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
@@ -301,10 +301,17 @@
     bool rows_deferred = false;          // set while a decode step or a verify window runs
     std::vector<std::vector<int32_t>> row_ids;   // [main layer][row * top_k + k] of the last such call
     void count_rows(int n) {
+        if (n <= 0) return;
         const int Kp = (int) m->top_k;
-        for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li)
-            if (!row_ids[li].empty())
-                for (int e = 0; e < n * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
+        const size_t total = (size_t) n * (size_t) std::max(0, Kp);
+        for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li) {
+            if (row_ids[li].empty()) continue;
+            const size_t lim = std::min<size_t>(total, row_ids[li].size());
+            for (size_t e = 0; e < lim; ++e) {
+                const int32_t eid = row_ids[li][e];
+                if (eid >= 0 && (size_t) eid < hy[li].score.size()) hy[li].score[(size_t) eid] += 1.0;
+            }
+        }
     }
     void after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
         if (!m->hybrid) return;
@@ -320,8 +327,10 @@
     /// default path allocates exactly what it always did.
     float* kv_alloc(size_t elems, size_t head_dim) const {
         if (kv_mode == KV_FP32) return dalloc(elems);
+        if (head_dim == 0) return nullptr;
         void* p = nullptr;
-        const size_t b = elems / head_dim * kv_row_bytes(head_dim, kv_mode);   // elems = n_head_kv * ctx * head_dim
+        const size_t b = (elems / head_dim) * kv_row_bytes(head_dim, kv_mode);   // elems = n_head_kv * ctx * head_dim
+        if (b == 0) return nullptr;
         CK(cudaMalloc(&p, b));
         CK(cudaMemsetAsync(p, 0, b, st));
         return (float*) p;
@@ -346,7 +355,7 @@
                 ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
                 ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
             } else {
-                ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
+                ss.conv.push_back(dalloc(C * (size_t) std::max<int64_t>(0, g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
                 ss.kc.push_back(nullptr);
                 ss.vc.push_back(nullptr);
@@ -367,7 +376,7 @@
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
     void select(int i) {
-        if (i == cur) return;
+        if (i == cur || i < 0 || (size_t) i >= sess.size()) return;
         sess[(size_t) cur].pos = pos;
         cur = i;
         load_cur();
@@ -395,7 +404,7 @@
 
     void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
         m = &model;
-        ctx = ctx_;
+        ctx = std::max(1, ctx_);
         n_sess = std::max(1, std::min(n_sessions, kVerify));
         vision = vision_;
         tmax = std::max(tmax_, kVerify);
@@ -427,7 +436,7 @@
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
-        static const bool no_mmq_env = std::getenv("STRATA_Q36_NO_MMQ") != nullptr;
+        const bool no_mmq_env = std::getenv("STRATA_Q36_NO_MMQ") != nullptr;
         const bool mmq_avail = MMQ::built() && !no_mmq_env;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -448,7 +457,7 @@
         // STRATA_EXPERT_I8 as 1 (the standalone engine does not link prefill.cpp's start-up list, so it tells the kernel library itself).
         const bool mmq_free = !MMQ::built();
         if (mmq_free) K::native_expert_i8_set_mmq_free();
-        static const int i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
+        const int i8_raw = K::i8_switch_parse(std::getenv("STRATA_EXPERT_I8"));
         i8_on.assign(n_state, 0);
         i8_few = K::native_expert_i8_few_rows_limit();
         use_pf = true;
@@ -665,10 +674,10 @@
                 const long long x = std::strtoll(v, &e, 10);
                 return e == v ? dflt : x;
             };
-            ckpt_n = (int) std::max<long long>(0, envn("STRATA_Q36_CKPT_N", 4));
+            ckpt_n = (int) std::min<long long>(1000000, std::max<long long>(0, envn("STRATA_Q36_CKPT_N", 4)));
             ckpt_every = std::max<long long>(1, envn("STRATA_Q36_CKPT_EVERY", 4096));
             if (ckpt_n > 0) {
-                ckpt_conv_bytes = (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1) * 4;
+                ckpt_conv_bytes = (size_t) g.ssm_conv_channels * (size_t) std::max<int64_t>(0, g.ssm_d_conv - 1) * 4;
                 ckpt_S_bytes = (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size * (size_t) g.ssm_state_size * 4;
                 ckpt_h_bytes = (size_t) g.n_embd * 4;
                 ckpt_layers = 0;
@@ -678,7 +687,7 @@
                 if (ckpt_bytes > 0)
                     std::fprintf(stderr, "strata-q36: GDN checkpoints: %d per session x %.2f MiB pinned host (%.2f MiB in all "
                                  "for %d) every %lld tokens; %d GDN layers, conv %zu B + S %zu B + hlast %zu B each\n",
-                                 ckpt_n, (double) ckpt_bytes / (1 << 20), (double) ckpt_bytes * ckpt_n / (1 << 20), n_sess,
+                                 ckpt_n, (double) ckpt_bytes / (1 << 20), (double) ckpt_bytes * ckpt_n * n_sess / (1 << 20), n_sess,
                                  (long long) ckpt_every, ckpt_layers, ckpt_conv_bytes, ckpt_S_bytes, ckpt_h_bytes);
             }
         }

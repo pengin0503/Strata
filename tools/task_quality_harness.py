@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -121,7 +122,7 @@ def run_code_tests(answer: str, tests: List[str]) -> Tuple[bool, int, int, str]:
             tp = Path(td) / f"t_{idx}.py"
             tp.write_text(runner, encoding="utf-8")
             try:
-                proc = subprocess.run([sys.executable, "-I", str(tp)], cwd=td, capture_output=True, text=True, timeout=5)
+                proc = subprocess.run([sys.executable, "-I", str(tp)], cwd=td, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
                 if proc.returncode == 0:
                     passed += 1
                 else:
@@ -231,7 +232,7 @@ def call_endpoint(
                 if ev.get("usage"):
                     usage = ev["usage"]
         else:
-            ev = json.loads(resp.read().decode("utf-8"))
+            ev = json.loads(resp.read().decode("utf-8", errors="replace"))
             ttft_s = time.perf_counter() - t0
             ch = (ev.get("choices") or [{}])[0]
             finish_reason = ch.get("finish_reason") or "stop"
@@ -290,7 +291,8 @@ def aggregate_summary(
     reason_items = [x for x in results if x["category"] == "reason"]
     hard_leaks = sum(x.get("hard_cnt", 0) for x in ja_items)
     soft_leaks = sum(x.get("soft_cnt", 0) for x in ja_items)
-    ja_mean = statistics.mean([x["score"] for x in ja_items]) if ja_items else 0.0
+    ja_scores = [x["score"] for x in ja_items if isinstance(x.get("score"), (int, float)) and math.isfinite(x["score"])]
+    ja_mean = statistics.mean(ja_scores) if ja_scores else 0.0
     ja_pass = sum(1 for x in ja_items if x["pass"])
     code_pass = sum(1 for x in code_items if x["pass"])
     reason_pass = sum(1 for x in reason_items if x["pass"])
@@ -453,7 +455,7 @@ def main() -> int:
                 rec.update({"score": sc, "pass": sc >= 80.0 and meta["hard_cnt"] == 0, **meta})
             elif cat == "code":
                 ok, p, tot, kind = run_code_tests(r["answer_text"], item["tests"])
-                rec.update({"score": round(100.0 * p / tot, 1), "pass": ok, "passed_tests": p, "total_tests": tot, "err": kind})
+                rec.update({"score": round(100.0 * p / tot, 1) if tot > 0 else 0.0, "pass": ok, "passed_tests": p, "total_tests": tot, "err": kind})
             else:
                 ok, ext = score_reason(r["answer_text"], item["expected"])
                 rec.update({"score": 100.0 if ok else 0.0, "pass": ok, "extracted": ext, "expected": item["expected"]})
@@ -478,9 +480,14 @@ def main() -> int:
         repeats=args.repeats,
     )
     if args.out_json:
-        args.out_dir_p = args.out_json.parent
-        args.out_dir_p.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = args.out_json.with_name(f".{args.out_json.name}.tmp.{os.getpid()}")
+        try:
+            tmp_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, args.out_json)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     print(json.dumps({k: v for k, v in summary.items() if k != "items"}, ensure_ascii=False, indent=2))
     return 0
 

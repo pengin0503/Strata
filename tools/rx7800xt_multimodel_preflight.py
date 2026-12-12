@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import sys
 from typing import Any
 
@@ -45,6 +46,16 @@ USABLE_MODEL_RAM_CEILING_GIB = 26.0
 MOE_NVME_STREAM_THRESHOLD_GIB = 44.0
 DENSE_RECOMMENDED_MIN_GIB = 10.8
 DENSE_RECOMMENDED_MAX_GIB = 12.2
+
+SECONDARY_GPU_PRESETS: dict[str, dict[str, Any]] = {
+    "none": {"label": "None", "safe_ceiling_mib": 0, "physical_mib": 0, "arch": ""},
+    "rtx3060_12g": {
+        "label": "NVIDIA GeForce RTX 3060 12 GiB (CUDA sm_86)",
+        "safe_ceiling_mib": 11264,
+        "physical_mib": 12288,
+        "arch": "sm_86",
+    },
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,12 +138,22 @@ class PreflightResult:
         return dataclasses.asdict(self)
 
 
+def _require_non_neg_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    fval = float(value)
+    if fval < 0.0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return fval
+
+
 def evaluate_budget(
     profile: ModelBudgetProfile,
     *,
     os_profile: str = "ubuntu_2404_display",
     system_ram_gib: float = DEFAULT_SYSTEM_RAM_GIB,
     allow_nvme_streaming: bool | None = None,
+    secondary_gpu_vram_mib: int = 0,
 ) -> PreflightResult:
     if os_profile not in OS_VRAM_PROFILES:
         raise ValueError(
@@ -142,11 +163,16 @@ def evaluate_budget(
         raise ValueError(
             f"Unsupported model_class {profile.model_class!r}; expected 'moe' or 'dense'"
         )
-    if system_ram_gib <= 0:
-        raise ValueError("system_ram_gib must be positive")
+    if isinstance(system_ram_gib, bool) or not math.isfinite(system_ram_gib) or system_ram_gib <= 0:
+        raise ValueError("system_ram_gib must be finite and positive")
+    _require_non_neg_finite("vram_weights_gib", profile.vram_weights_gib)
+    _require_non_neg_finite("kv_cache_gib", profile.kv_cache_gib)
+    _require_non_neg_finite("ram_weights_gib", profile.ram_weights_gib)
+    if isinstance(secondary_gpu_vram_mib, bool) or secondary_gpu_vram_mib < 0:
+        raise ValueError("secondary_gpu_vram_mib must be a non-negative integer")
 
     os_spec = OS_VRAM_PROFILES[os_profile]
-    vram_safe_ceiling_mib = int(os_spec["safe_ceiling_mib"])
+    vram_safe_ceiling_mib = int(os_spec["safe_ceiling_mib"]) + int(secondary_gpu_vram_mib)
     vram_required_mib = int(round((profile.vram_weights_gib + profile.kv_cache_gib) * GIB_TO_MIB))
     vram_margin_mib = vram_safe_ceiling_mib - vram_required_mib
 
@@ -287,6 +313,11 @@ def evaluate_budget(
         recommendations.append(
             "Optional: ubuntu_2404_headless (iGPU cable-swap) adds +512 MiB VRAM headroom for longer KV context."
         )
+    if secondary_gpu_vram_mib > 0:
+        recommendations.append(
+            f"Heterogeneous multi-GPU pool (+{secondary_gpu_vram_mib} MiB secondary CUDA GPU, e.g. RTX 3060 sm_86): "
+            f"pin HIP_VISIBLE_DEVICES=0 and CUDA_VISIBLE_DEVICES=0 (host-staged PCIe, no direct P2P)."
+        )
 
     return PreflightResult(
         status="PASS",
@@ -326,6 +357,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_SYSTEM_RAM_GIB,
         help="Total host DDR5 RAM in GiB (default: 32.0)",
+    )
+    p.add_argument(
+        "--secondary-gpu-vram-mib",
+        type=int,
+        default=0,
+        help="Optional secondary GPU safe VRAM ceiling in MiB (e.g. 11264 for RTX 3060 12 GiB CUDA sm_86)",
+    )
+    p.add_argument(
+        "--secondary-gpu-preset",
+        choices=sorted(SECONDARY_GPU_PRESETS.keys()),
+        default="none",
+        help="Optional secondary GPU preset (default: none; rtx3060_12g adds 11264 MiB safe CUDA cap)",
     )
     p.add_argument(
         "--model-class",
@@ -403,15 +446,28 @@ def main(argv: list[str] | None = None) -> int:
     elif args.allow_nvme_streaming:
         allow_nvme = True
 
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+    sec_mib = args.secondary_gpu_vram_mib
+    if sec_mib == 0 and args.secondary_gpu_preset != "none":
+        sec_mib = int(SECONDARY_GPU_PRESETS[args.secondary_gpu_preset]["safe_ceiling_mib"])
+
     res = evaluate_budget(
         profile,
         os_profile=args.os_profile,
         system_ram_gib=args.ram_gib,
         allow_nvme_streaming=allow_nvme,
+        secondary_gpu_vram_mib=sec_mib,
     )
 
     if args.json:
-        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+        print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(f"[{res.status}] {res.profile_name} on {res.os_profile}")
         print(

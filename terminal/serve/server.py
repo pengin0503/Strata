@@ -2899,11 +2899,19 @@ class StrataEngine:
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
-                        self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        try:
+                            ms = float(f[3]) if len(f) >= 4 else 0.0
+                            self.progress_ms = ms if math.isfinite(ms) else 0.0
+                        except ValueError:
+                            self.progress_ms = 0.0
+                        try:
+                            pm = float(f[4]) if len(f) >= 5 else None
+                            self.prefill_tok_s_mean = pm if (pm is not None and math.isfinite(pm)) else None
+                        except ValueError:
+                            self.prefill_tok_s_mean = None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
-                        if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                        if silence > 0 and math.isfinite(rate) and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
@@ -4099,7 +4107,7 @@ def hip_gpu_archs(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, 
     out: dict[int, str] = {}
     for n in nodes:
         try:
-            with open(os.path.join(root, str(n), "properties")) as fh:
+            with open(os.path.join(root, str(n), "properties"), encoding="utf-8", errors="replace") as fh:
                 props = dict(line.split() for line in fh if len(line.split()) == 2)
             ver, simd = int(props.get("gfx_target_version", 0)), int(props.get("simd_count", 0))
         except (OSError, ValueError):
@@ -4206,9 +4214,10 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     if problem:
         raise SystemExit(problem)
     if visible:
-        d = next(x for x in devices if x["index"] == visible[0])
-        print(f"[strata] automatic GPU choice: GPU {d['index']} ({d['name']}, {d['arch']}); the engine skips cards it has no code for and "
-              f"integrated chips while a card of its own can run", flush=True)
+        d = next((x for x in devices if x["index"] == visible[0]), None)
+        if d is not None:
+            print(f"[strata] automatic GPU choice: GPU {d['index']} ({d['name']}, {d['arch']}); the engine skips cards it has no code for and "
+                  f"integrated chips while a card of its own can run", flush=True)
     return visible
 
 
@@ -4246,6 +4255,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
+        env["ROCR_VISIBLE_DEVICES"] = ""
         if cfg.get("backend") == "sycl":
             env["ZE_AFFINITY_MASK"] = ""
             env["ONEAPI_DEVICE_SELECTOR"] = ""
@@ -4254,8 +4264,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
-    elif hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
-        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
+    elif cfg.get("backend") == "hip":                # AMD: numbered as HIP numbers them (hip_visible)
+        hv = hip_visible(cfg)
+        if hv:
+            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hv)
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
@@ -4389,7 +4401,12 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
         return env
     env = dict(env)
     if dev is not None:
-        if cfg.get("backend") == "hip":
+        vis_backend = str(vision.get("backend") or "").lower()
+        vis_exe_low = Path(str(vision.get("exe") or "")).name.lower()
+        is_hip_vis = (vis_backend == "hip") if vis_backend else (
+            cfg.get("backend") == "hip" and "cuda" not in vis_exe_low
+        )
+        if is_hip_vis:
             env["HIP_VISIBLE_DEVICES"] = str(dev)
         else:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -5449,7 +5466,13 @@ class Service:
         if self.shared_path:
             try:
                 if self.shared:
-                    Path(self.shared_path).write_text(json.dumps(self.shared, indent=1), encoding="utf-8")
+                    target = Path(self.shared_path)
+                    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+                    try:
+                        tmp.write_text(json.dumps(self.shared, indent=1), encoding="utf-8")
+                        os.replace(tmp, target)
+                    finally:
+                        tmp.unlink(missing_ok=True)
                 else:
                     Path(self.shared_path).unlink(missing_ok=True)
             except OSError as e:
@@ -5718,7 +5741,9 @@ class Service:
         hw, static = tel.get("now") or {}, tel.get("static") or {}
 
         def scaled(v, unit, digits=0):
-            return round(v / unit, digits) if isinstance(v, (int, float)) else None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not unit:
+                return None
+            return round(v / unit, digits)
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
@@ -7910,7 +7935,7 @@ def make_handler(svc: Service):
                                                                   sample["observed_monotonic"]))
                             replica_batches.append(row)
                         snapshot["work"]["replica_batches"] = replica_batches
-                    if batch_sample:
+                    if batch_sample and (batch_sample.get("windows") or 0) > 0:
                         windows = batch_sample["windows"]
                         snapshot["work"].update(effective_rows_window=batch_sample["processed_rows"] / windows,
                                                 batch_active_rows_window=batch_sample["active_rows"] / windows,
@@ -9075,7 +9100,6 @@ def make_handler(svc: Service):
 
 def lan_addresses() -> list[str]:
     """This PC's IPv4 addresses on its networks (what another device types in), without loopback/link-local."""
-    import socket
     first, ips = None, set()
     try:                                                # the address of the default route; sends nothing (UDP)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -9864,7 +9888,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         for t, i in vocab.items():
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
+        types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -10204,7 +10228,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
         svc.gpu_indices = [c for g in groups for c in g]
-        svc.gpu_index = svc.gpu_indices[0]
+        if svc.gpu_indices:
+            svc.gpu_index = svc.gpu_indices[0]
         svc.replica_gpu_groups = groups
     if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
         svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
@@ -10218,8 +10243,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 roles[card] = role
         if len(base) > len(svc.gpu_indices or []):
             svc.gpu_indices = base
+            numbering = "as HIP/ROCm numbers them" if cfg.get("backend") == "hip" else "as nvidia-smi numbers them"
             print("[strata] Monitor: watching " + ", ".join(
-                f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
+                f"GPU {c} ({roles.get(c, 'main')})" for c in base) + f" ({numbering})", flush=True)
     svc.terminal_visibility_order = visible_device_order(env, cfg.get("backend")) if a.engine == "strata" else []
     svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split

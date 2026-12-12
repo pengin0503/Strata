@@ -373,7 +373,6 @@ export function createSseStream(req, res, options = {}) {
     headers = null,
     writeHeaders = true,
     evictClosesResponse = true,
-    abortController = new AbortController(),
     onClose = null,
     onDrop = null,
     onEvict = null,
@@ -386,6 +385,10 @@ export function createSseStream(req, res, options = {}) {
     safeOpts.maxConsecutiveDrops,
     DEFAULT_MAX_CONSECUTIVE_DROPS,
   );
+  const abortController =
+    safeOpts.abortController && typeof safeOpts.abortController.abort === 'function' && safeOpts.abortController.signal
+      ? safeOpts.abortController
+      : new AbortController();
   const heartbeatMs = parseBoundedNonNegativeInt(safeOpts.heartbeatMs, 0);
 
   let isClosed = false;

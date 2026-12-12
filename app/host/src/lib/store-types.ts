@@ -210,12 +210,13 @@ export const ARCHIVED_CHAT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Keep only what the composer can actually offer: a hand-edited or older stored value must not leave a chat showing a choice that does nothing. */
 export function validChatDefaults(value: unknown): ChatDefaults {
-  const raw = (value ?? {}) as Partial<ChatDefaults>;
+  const raw = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Partial<ChatDefaults>;
   const thinking = typeof raw.thinking === 'string' && CHAT_EFFORT_CHOICES.includes(raw.thinking) ? raw.thinking : CHAT_DEFAULTS.thinking;
+  const budgetNum = Number(raw.thinkingBudget);
   return {
     mode: CHAT_MODE_CHOICES.includes(raw.mode as ChatMode) ? raw.mode as ChatMode : CHAT_DEFAULTS.mode,
     thinking,
-    thinkingBudget: CHAT_BUDGET_CHOICES.includes(Number(raw.thinkingBudget)) ? Number(raw.thinkingBudget) : CHAT_DEFAULTS.thinkingBudget,
+    thinkingBudget: Number.isFinite(budgetNum) && CHAT_BUDGET_CHOICES.includes(budgetNum) ? budgetNum : CHAT_DEFAULTS.thinkingBudget,
   };
 }
 
@@ -310,7 +311,9 @@ export function splitExpiredArchivedSessions(
 ): { kept: Session[]; expired: Session[] } {
   const kept: Session[] = [];
   const expired: Session[] = [];
-  for (const s of sessions) {
+  const safeNow = Number.isFinite(now) ? now : Date.now();
+  for (const s of sessions ?? []) {
+    if (!s) continue;
     if (!s.archived || liveIds.has(s.id)) {
       kept.push(s);
       continue;
@@ -318,7 +321,7 @@ export function splitExpiredArchivedSessions(
     // Only a chat that records WHEN it was archived can expire. A chat archived before archivedAt existed (0.2.23 and older) has no date: it
     // is never judged by its last update or its creation (that would delete every old archived chat at the first start); it is stamped first.
     const at = s.archivedAt ? Date.parse(s.archivedAt) : NaN;
-    if (Number.isFinite(at) && now - at >= ARCHIVED_CHAT_RETENTION_MS) {
+    if (Number.isFinite(at) && safeNow - at >= ARCHIVED_CHAT_RETENTION_MS) {
       expired.push(s);
     } else {
       kept.push(s);
@@ -332,9 +335,10 @@ export function splitExpiredArchivedSessions(
  * archived long ago is never deleted at the first start of the version that expires them. Returns the same list when none needs it.
  */
 export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string): { sessions: Session[]; stamped: number } {
+  if (!Array.isArray(sessions)) return { sessions: [], stamped: 0 };
   let stamped = 0;
   const next = sessions.map((s) => {
-    if (!s.archived || s.archivedAt) return s;
+    if (!s || !s.archived || s.archivedAt) return s;
     stamped++;
     return { ...s, archivedAt: nowIso };
   });
@@ -348,8 +352,9 @@ export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string)
  * is arriving in front of you.
  */
 export function isUnread(s: Session, activeSession: string | null): boolean {
-  if (s.id === activeSession) return false;
-  if (!s.lastReadAt) return s.messages.length > 0;
+  if (!s || s.id === activeSession) return false;
+  if (!s.lastReadAt) return Array.isArray(s.messages) && s.messages.length > 0;
+  if (typeof s.updatedAt !== 'string' || typeof s.lastReadAt !== 'string') return false;
   return s.updatedAt > s.lastReadAt;
 }
 
@@ -397,7 +402,7 @@ export function createInitialAppState(
     numberQuotes: prefs.numberQuotes,
     hideFailedTools,
     autoUpdateCheck: prefs.autoUpdateCheck === true,
-    lastAutoUpdateCheckAt: prefs.lastAutoUpdateCheckAt ?? 0,
+    lastAutoUpdateCheckAt: typeof prefs.lastAutoUpdateCheckAt === 'number' && Number.isFinite(prefs.lastAutoUpdateCheckAt) ? prefs.lastAutoUpdateCheckAt : 0,
     autoChatTitle: prefs.autoChatTitle === true,
     whileBusy: prefs.whileBusy,
     parked: {},
@@ -423,7 +428,7 @@ export function createInitialAppState(
     workspaces: [],
     activeWorkspace: null,
     setupOpen: false,
-    sessions,
+    sessions: Array.isArray(sessions) ? sessions : [],
     sessionSave: null,
     damagedChats: [],
     newerChats: [],
@@ -433,7 +438,10 @@ export function createInitialAppState(
     toasts: [],
     touchedPaths: (() => {
       try {
-        return JSON.parse(safeLocalStorageGet(TOUCHED_KEY) ?? '{}') as Record<string, string>;
+        const parsed = JSON.parse(safeLocalStorageGet(TOUCHED_KEY) ?? '{}');
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? parsed as Record<string, string>
+          : {};
       } catch {
         return {};
       }

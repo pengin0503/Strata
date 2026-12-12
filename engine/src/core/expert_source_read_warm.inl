@@ -1,4 +1,5 @@
 bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+    if (n == 0) return true;
 #if defined(_WIN32)
     // NTFS runs the unbuffered reads of a file one at a time while the file is mapped or cached anywhere (the engine
     // maps the GGUF shards for the token embedding and the PLE table): measured on a PCIe 5 drive, 512 KiB reads at
@@ -148,12 +149,21 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     const size_t est_win = n * (role_ptr_.empty() ? 1u : 3u);
     if (sc.win.capacity() < est_win) sc.win.reserve(est_win);
     constexpr uint64_t kSectorMask = kSector - 1;
+    const auto& active_fds = direct_.empty() ? pdirect_ : direct_;
+    if (active_fds.empty()) return false;
     for (size_t k = 0; k < n; ++k) {
         const Fill& f = fills[k];
         if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
-            const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
+            if (per == 0) continue;
+            if ((uint64_t) f.e > std::numeric_limits<uint64_t>::max() / per) return false;
+            const uint64_t eoff = (uint64_t) f.e * per;
+            const uint64_t base_off = layer_offsets_[(size_t) f.layer];
+            if (base_off > std::numeric_limits<uint64_t>::max() - eoff) return false;
+            const uint64_t off = base_off + eoff;
+            if (per > std::numeric_limits<uint64_t>::max() - off ||
+                off + per > std::numeric_limits<uint64_t>::max() - kSectorMask) return false;
             const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
             sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
             continue;
@@ -162,13 +172,24 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * f.layer + r);
             const uint64_t per = role_bytes_[i];
-            const Map& m = maps_[(size_t) role_file_[i]];
-            const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
+            const int rf = role_file_[i];
+            if (rf < 0 || (size_t) rf >= maps_.size() || (size_t) rf >= active_fds.size()) return false;
+            const Map& m = maps_[(size_t) rf];
+            if (role_ptr_[i] < m.base) return false;
+            if (per == 0) continue;
+            if ((uint64_t) f.e > std::numeric_limits<uint64_t>::max() / per) return false;
+            const uint64_t base_off = (uint64_t) (role_ptr_[i] - m.base);
+            const uint64_t eoff = (uint64_t) f.e * per;
+            if (base_off > std::numeric_limits<uint64_t>::max() - eoff) return false;
+            const uint64_t off = base_off + eoff;
+            if (per > std::numeric_limits<uint64_t>::max() - off ||
+                off + per > std::numeric_limits<uint64_t>::max() - kSectorMask) return false;
             const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
+            sc.win.push_back({rf, a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
             at += per;
         }
     }
+    if (sc.win.empty()) return true;
     sc.order.resize(sc.win.size());
     for (size_t w = 0; w < sc.win.size(); ++w) sc.order[w] = w;
     std::sort(sc.order.begin(), sc.order.end(), [&](size_t a, size_t b) {
@@ -184,7 +205,9 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
             if (x.a0 <= end && std::max(end, xend) - q.a0 <= kMerge) {
                 if (xend > end) {
-                    total += xend - end;
+                    const uint64_t add = xend - end;
+                    if (total > std::numeric_limits<uint64_t>::max() - add) return false;
+                    total += add;
                     q.size = xend - q.a0;
                 }
                 x.req = sc.req.size() - 1;
@@ -192,7 +215,9 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 continue;
             }
         }
-        sc.req.push_back({(int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) x.file], x.a0, x.size, total});
+        if (x.file < 0 || (size_t) x.file >= active_fds.size()) return false;
+        if (total > std::numeric_limits<uint64_t>::max() - x.size) return false;
+        sc.req.push_back({(int) (intptr_t) active_fds[(size_t) x.file], x.a0, x.size, total});
         total += x.size;
         last_file = x.file;
         x.req = sc.req.size() - 1;
@@ -200,17 +225,30 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     }
     if (total > sc.cap) {
         std::free(sc.buf);
+        sc.buf = nullptr;
+        sc.cap = 0;
         constexpr size_t kHugeAlign = 2u << 20;
-        sc.cap = (size_t) ((total + (uint64_t) kHugeAlign - 1) & ~((uint64_t) kHugeAlign - 1));
+        if (total > (uint64_t) std::numeric_limits<size_t>::max() - kHugeAlign) return false;
+        const size_t huge_cap = (size_t) ((total + (uint64_t) kHugeAlign - 1) & ~((uint64_t) kHugeAlign - 1));
         void* p = nullptr;
-        if (posix_memalign(&p, kHugeAlign, sc.cap) != 0) {
+        bool huge_ok = false;
+        if (posix_memalign(&p, kHugeAlign, huge_cap) == 0) {
+            sc.cap = huge_cap;
+            huge_ok = true;
+        } else {
             p = nullptr;
-            if (posix_memalign(&p, (size_t) kSector, sc.cap) != 0) p = nullptr;
+            const size_t sec_cap = (size_t) ((total + kSectorMask) & ~kSectorMask);
+            if (posix_memalign(&p, (size_t) kSector, sec_cap) == 0) sc.cap = sec_cap;
         }
         sc.buf = (uint8_t*) p;
-        if (sc.buf == nullptr) { sc.cap = 0; return false; }
+        if (sc.buf == nullptr || ((uintptr_t) sc.buf & kSectorMask) != 0) {
+            std::free(sc.buf);
+            sc.buf = nullptr;
+            sc.cap = 0;
+            return false;
+        }
 #if defined(MADV_HUGEPAGE)
-        (void) madvise(sc.buf, sc.cap, MADV_HUGEPAGE);
+        if (huge_ok) (void) madvise(sc.buf, sc.cap, MADV_HUGEPAGE);
 #endif
     }
     sc.got.assign(sc.req.size(), -1);
@@ -222,6 +260,11 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         const size_t wn = std::min<size_t>((size_t) kDepth, sc.req.size() - w0);
         for (size_t j = 0; j < wn; ++j) {
             const Req& r = sc.req[w0 + j];
+            if (r.a0 > (uint64_t) std::numeric_limits<int64_t>::max() ||
+                (r.a0 & kSectorMask) != 0 || (r.size & kSectorMask) != 0 || (r.pos & kSectorMask) != 0) {
+                ok = false;
+                break;
+            }
             iocb& c = sc.cb[j];
             std::memset(&c, 0, sizeof c);
             c.aio_lio_opcode = IOCB_CMD_PREAD;
@@ -232,6 +275,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             c.aio_data = (uint64_t) (w0 + j);
             sc.cbp[j] = &c;
         }
+        if (!ok) break;
         // every request of the wave queued; a refused submit ends the batch once what was queued has completed
         // (the kernel still writes into the buffer until then)
         size_t queued = 0;
@@ -251,18 +295,47 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
                 sc.ctx = 0;
                 return false;
             }
+            if (r == 0) {
+                (void) syscall(SYS_io_destroy, sc.ctx);
+                sc.ctx = 0;
+                return false;
+            }
             for (long j = 0; j < r; ++j) {
                 const io_event& e = sc.ev[(size_t) j];
-                sc.got[(size_t) e.data] = e.res;
-                if (e.res < 0) ok = false;
+                if (e.data >= sc.got.size()) { ok = false; continue; }
+                int64_t res = e.res;
+                if (res < 0) {
+                    ok = false;
+                } else if ((uint64_t) res < sc.req[(size_t) e.data].size) {
+                    // Complete any sector-aligned partial AIO read with pread + EINTR retry (EOF stops cleanly).
+                    const Req& req = sc.req[(size_t) e.data];
+                    uint64_t got_b = (uint64_t) res;
+                    while (got_b < req.size && (got_b & kSectorMask) == 0) {
+                        const ssize_t pr = ::pread(req.fd, sc.buf + req.pos + got_b,
+                                                   (size_t) (req.size - got_b), (off_t) (req.a0 + got_b));
+                        if (pr < 0) { if (errno == EINTR) continue; ok = false; break; }
+                        if (pr == 0) break;   // genuine EOF
+                        got_b += (uint64_t) pr;
+                    }
+                    res = (int64_t) got_b;
+                }
+                sc.got[(size_t) e.data] = res;
             }
             done += (size_t) r;
         }
     }
     if (!ok) return false;
-    for (const Window& x : sc.win) {
+    for (size_t wi = 0; wi < sc.win.size(); ++wi) {
+        const Window& x = sc.win[wi];
         // a request may run past the end of the file: only the role's own bytes have to arrive
         if (sc.got[x.req] < 0 || (uint64_t) sc.got[x.req] < x.in_req + x.skip + x.n) return false;
+#if defined(__GNUC__) || defined(__clang__)
+        if (wi + 1 < sc.win.size()) {
+            const Window& nxt = sc.win[wi + 1];
+            __builtin_prefetch(sc.buf + sc.req[nxt.req].pos + nxt.in_req + nxt.skip, 0, 1);
+            __builtin_prefetch(nxt.dst + nxt.at, 1, 1);
+        }
+#endif
         std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
     }
     return true;
@@ -336,11 +409,16 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
         if (role_ptr_.empty() || unmapped_) continue;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
+            if (role_bytes_[i] == 0) continue;
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * role_bytes_[i]);
 #if defined(_WIN32)
             ranges.push_back({(PVOID) p, (SIZE_T) role_bytes_[i]});
 #else
-            const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
+            static const uintptr_t pg = [] {
+                const long s = sysconf(_SC_PAGESIZE);
+                return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
+            }();
+            const uintptr_t a = (uintptr_t) p & ~(pg - 1);
             (void) madvise((void*) a, (size_t) ((uintptr_t) p + role_bytes_[i] - a), MADV_WILLNEED);
 #endif
         }
@@ -705,7 +783,11 @@ double FileExpertSource::cached_share(int64_t samples) const {
             const size_t i = (size_t) (3 * layer + r);
             if (role_ptr_[i] == nullptr || role_bytes_[i] == 0) continue;
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
-            const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
+            static const uintptr_t pg = [] {
+                const long s = sysconf(_SC_PAGESIZE);
+                return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
+            }();
+            const uintptr_t a = (uintptr_t) p & ~(pg - 1);
             const size_t len = (size_t) ((uintptr_t) p + role_bytes_[i] - a), np = (len + pg - 1) / pg;
             vec.resize(np);
             if (mincore((void*) a, len, vec.data()) != 0) return -1.0;

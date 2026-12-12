@@ -6,6 +6,7 @@
 //   - Wave32 __launch_bounds__, 128-bit float4/uint4 __ldg vectorization, dynamic env toggles,
 //     and zero redundant cudaDeviceSynchronize() stalls (Delta-KLD = 0).
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -35,6 +36,13 @@
 namespace strata::kernels {
 namespace {
 
+// ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kWarpFullMask = 0xffffffffu;
+#endif
+
 constexpr int THREADS = 128;
 constexpr int kScalarGateThreads = 256;
 constexpr std::size_t kGfx1101MaxLdsBytes = 65536u;
@@ -50,6 +58,7 @@ inline bool is_aligned16(const void* p) {
     return ((uintptr_t) p & 15u) == 0;
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
 template <int O>
 __device__ __forceinline__ int se_shfl_xor_i32(int v) {
     if constexpr (O == 16) {
@@ -69,14 +78,21 @@ __device__ __forceinline__ double se_shfl_xor_f64(double v) {
     memcpy(&out, halves, sizeof(double));
     return out;
 }
+#endif
 
 __device__ __forceinline__ double warp_sum_d(double v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += se_shfl_xor_f64<16>(v);
     v += se_shfl_xor_f64<8>(v);
     v += se_shfl_xor_f64<4>(v);
     v += se_shfl_xor_f64<2>(v);
     v += se_shfl_xor_f64<1>(v);
     return v;
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
+    return __shfl_sync(kWarpFullMask, v, 0);
+#endif
 }
 
 __device__ __forceinline__ float swiglu_f64_op(float g, float u) {
@@ -447,30 +463,63 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         }
     };
 
-    const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
-    if ((native_gate || native_up) && !x_q8_1) {
-        native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
-        x_q8_1 = native->q8_1;
-    }
-    if (native_gate)
-        native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
-    else
-        gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
-    if (native_up)
-        native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
-    else
-        gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    auto run_gate_up_separate = [&]() {
+        const void* x_q8_1 = (native && native->x_q8_1) ? native->x_q8_1 : nullptr;
+        if ((native_gate || native_up) && !x_q8_1) {
+            native_quantize_q8_1(x_f32, native->q8_1, (int) n_embd, 1, stream);
+            x_q8_1 = native->q8_1;
+        }
+        if (native_gate)
+            native_mmvq(native->gate_type, native->gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(gate_form, gate_codes, gate_scales, gate_off, x_q8_0, x_q8k, gate, n_embd, n_ff);
+        if (native_up)
+            native_mmvq(native->up_type, native->up_data, x_q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
+        else
+            gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
+    };
 
-    if (native_projection && native_down && fused_swiglu_q81_enabled()) {
-        native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
-    } else {
-        launch_swiglu(native_projection, gate, up, gate, (int) n_ff, cs);
-        quantize_down_intermediate();
-    }
-    if (native_down) {
-        native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
-    } else {
-        gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    if (strata::kernels::fuse_decode()) {
+        bool paired = false;
+        if (!native_gate && !native_up) {
+            paired = s_gemv_pair_silu(x_q8_0, x_q8k, gate_form, gate_codes, gate_scales, gate_off,
+                                      up_form, up_codes, up_scales, up_off, gate, n_embd, n_ff, 32,
+                                      native_projection ? 2 : 0, stream);
+        }
+        if (!paired) run_gate_up_separate();
+
+        if (paired) {
+            quantize_down_intermediate();
+        } else if (native_projection || native_down) {
+            launch_swiglu(native_projection, gate, up, gate, (int) n_ff, cs);
+            quantize_down_intermediate();
+        } else if (down_form.act_kind == 1) {
+            require_q8k_divisible(n_ff);
+            swilu_quantize_q8_K(gate, up, gate, n_ff, 0, h_q8k, stream);
+        } else {
+            swilu_quantize_q8_0(gate, up, gate, n_ff, 0, h_q8_0, stream);
+        }
+        if (native_down) {
+            native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+        } else {
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        }
+    } else
+#endif
+    {
+        run_gate_up_separate();
+        if (native_projection && native_down && fused_swiglu_q81_enabled()) {
+            native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
+        } else {
+            launch_swiglu(native_projection, gate, up, gate, (int) n_ff, cs);
+            quantize_down_intermediate();
+        }
+        if (native_down) {
+            native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
+        } else {
+            gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
+        }
     }
 
     if (use_native) {
@@ -486,6 +535,15 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
         std::fprintf(stderr, "shared_expert: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "shared_expert: %s\n", cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
+#endif
 }
 
 void moe_combine(const float* parts, const float* weights, const float* shared, float* y, int64_t n_embd,
@@ -512,6 +570,15 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
         std::fprintf(stderr, "moe_combine: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "moe_combine: %s\n", cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
+#endif
 }
 
 }  // namespace strata::kernels

@@ -30,7 +30,7 @@ export function BranchChatDialog({ id, request, onClose }: { id: string; request
   const [title, setTitle] = useState('');
   const ime = useImeKeys();
   useEffect(() => {
-    if (request) setTitle(request.initialTitle);
+    if (request) setTitle(request.initialTitle ?? '');
   }, [request]);
   const commit = () => {
     if (!request || !title.trim()) return;
@@ -50,8 +50,8 @@ export function BranchChatDialog({ id, request, onClose }: { id: string; request
           onChange={e => setTitle(e.target.value)}
           {...ime.events}
           onKeyDown={e => {
-            if (ime.owns(e) || isImeComposingEvent(e.nativeEvent)) {
-              if (e.key === 'Escape') e.stopPropagation();
+            if (ime.owns(e) || isImeComposingEvent(e.nativeEvent) || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+              if (e.key === 'Escape' || e.key === 'Enter') e.stopPropagation();
               return;
             }
             if (e.key === 'Enter' && title.trim()) {
@@ -102,7 +102,7 @@ export function SlashMenuView({
   onHover: (i: number) => void;
 }) {
   const normalizedQuery = String(query ?? '').toLowerCase();
-  const matches = commands.filter(c => String(c.label ?? '').slice(1).startsWith(normalizedQuery));
+  const matches = (commands ?? []).filter(c => String(c?.label ?? '').slice(1).toLowerCase().startsWith(normalizedQuery));
   if (!matches.length) {
     return (
       <div className="slashmenu">
@@ -125,7 +125,7 @@ export function SlashMenuView({
 }
 
 export function QuoteChips({ quotes, session, onRemove }: { quotes: readonly Quote[]; session: Session | null; onRemove: (sessionId: string, quoteId: string) => void }) {
-  if (!quotes.length) return null;
+  if (!quotes?.length) return null;
   return (
     <div className="quotes">
       {tr(quotes.map(q => (
@@ -153,7 +153,7 @@ export function QuoteChips({ quotes, session, onRemove }: { quotes: readonly Quo
 }
 
 export function ParkedList({ parked, session, onTakeBack }: { parked: readonly string[]; session: Session | null; onTakeBack: (sessionId: string, index: number) => void }) {
-  if (!parked.length) return null;
+  if (!parked?.length) return null;
   return (
     <div className="parked" role="status">
       {tr(parked.map((text, i) => (
@@ -168,7 +168,7 @@ export function ParkedList({ parked, session, onTakeBack }: { parked: readonly s
 }
 
 export function AttachmentChips({ files, onPreview, onRemove }: { files: readonly ComposerAttachment[]; onPreview: (a: PreviewArtifact) => void; onRemove: (id: string) => void }) {
-  if (!files.length) return null;
+  if (!files?.length) return null;
   return (
     <div className="composer-attachments">
       {tr(files.map(a => (
@@ -188,17 +188,18 @@ export function AttachmentChips({ files, onPreview, onRemove }: { files: readonl
 }
 
 export function WorkLogBody({ workLog, streaming }: { workLog: WorkLogSummary; streaming: boolean }) {
-  const showTotal = Number.isFinite(workLog.totalDurationMs) && workLog.totalDurationMs >= 500;
+  const steps = Array.isArray(workLog?.steps) ? workLog.steps : [];
+  const showTotal = Number.isFinite(workLog?.totalDurationMs) && workLog.totalDurationMs >= 500;
   return (
     <>
       <summary className="worklog-summary" data-live={streaming || undefined}>
         <span className="worklog-summary__label">{tr('Work log')}</span>
         {tr(showTotal ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null)}
         <Icon name="chevron" size={12} className="worklog-summary__chev" />
-        <span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span>
+        <span className="worklog-summary__count">{tr(steps.length === 1 ? '1 step' : '{0} steps', [steps.length])}</span>
       </summary>
       <ol className="worklog-list">
-        {tr(workLog.steps.map(step => (
+        {tr(steps.map(step => (
           <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}>
             <span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12} /></span>
             <span className="worklog-step__body">
@@ -230,13 +231,14 @@ export function AssistantGroupedBlocks({
   onOpenFile: (filePath: string, fileName: string) => void;
   onOpenFolder: (filePath: string, dirPath: string) => void;
 }) {
+  const blocks = Array.isArray(message?.blocks) ? message.blocks : [];
   return (
     <>
-      {(message.blocks ?? []).map((b, i) =>
+      {blocks.map((b, i) =>
         b.kind === 'group' ? (
           <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview} />
         ) : (
-          <Markdown key={i} text={b.text} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${message.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={onOpenFile} onOpenFolder={onOpenFolder} />
+          <Markdown key={i} text={b.text ?? ''} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${message.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={onOpenFile} onOpenFolder={onOpenFolder} />
         ),
       )}
     </>
@@ -292,6 +294,7 @@ export function MessageMediaAndArtifacts({ media, artifacts, onPreview }: { medi
 }
 
 export function ResponseStats({ message }: { message: ChatMessage }) {
+  if (!message) return null;
   const parts = formatResponseStatsParts(message);
   if (!parts.length) return null;
   return <span className="xs muted response-stats">{parts.join(' · ')}</span>;

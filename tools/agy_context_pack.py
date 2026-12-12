@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +180,8 @@ def _run_cmd(
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -201,6 +204,16 @@ def _probe_rocm() -> dict[str, Any]:
             )
     except OSError:
         rocm_dirs = []
+
+    if not hipcc_path:
+        for rocm_dir in ["/opt/rocm", *rocm_dirs]:
+            cand = Path(rocm_dir) / "bin" / "hipcc"
+            try:
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    hipcc_path = str(cand)
+                    break
+            except OSError:
+                continue
 
     hipcc_version: str | None = None
     if hipcc_path:
@@ -647,7 +660,7 @@ def render_compact_markdown(pack: dict[str, Any]) -> str:
         "## OS Profile",
         f"- **Profile**: `{os_prof['profile_id']}` ({os_prof['platform']}, {os_prof['driver_stack']})",
         f"- **VRAM Cap**: `{os_prof['env_safe_cap']}` ({os_prof['safe_cap_gib']}) | **HIP Graph**: `{os_prof['env_hip_graph']}`",
-        f"- **Rule**: {_truncate(os_prof['safety_notes'][0], 110)}",
+        f"- **Rule**: {_truncate(os_prof['safety_notes'][0], 110) if os_prof.get('safety_notes') else ''}",
     ]
 
     if probes.get("active"):
@@ -846,6 +859,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text (LF newlines) via temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     args = parse_args(argv)
@@ -858,13 +898,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.handoff_path is not None
             else repo_root / "docs" / "AGY_LAST_HANDOFF.md"
         )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(render_handoff_markdown(pack), encoding="utf-8", newline="\n")
+        _atomic_write_text(dest, render_handoff_markdown(pack))
         if not args.json and not args.compact:
             print(f"Wrote handoff to {dest}")
 
     if args.json:
-        print(json.dumps(pack, indent=2, ensure_ascii=False))
+        print(json.dumps(pack, indent=2, ensure_ascii=False, allow_nan=False))
     elif args.compact or not args.write_handoff:
         sys.stdout.write(render_compact_markdown(pack))
 

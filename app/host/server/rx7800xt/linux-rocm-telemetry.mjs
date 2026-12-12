@@ -27,6 +27,7 @@ export const TELEMETRY_SCHEMA_VERSION = 'strata.rx7800xt.telemetry.v1';
 
 export const RX7800XT_CONSTANTS = Object.freeze({
   PCI_VENDOR_AMD: '0x1002',
+  PCI_VENDOR_NVIDIA: '0x10de',
   PCI_DEVICE_RX7800XT: '0x747e',
   GFX_TARGET: 'gfx1101',
   MIN_DISCRETE_VRAM_BYTES: 15 * 1024 * 1024 * 1024, // 15 GiB (excludes 512 MiB–2 GiB iGPU)
@@ -109,7 +110,8 @@ export function normalizeHexId(raw) {
  * @param {{ min?: number, max?: number }} [bounds]
  * @returns {number | null}
  */
-export function parseStrictNumber(raw, { min = 0, max = Number.POSITIVE_INFINITY } = {}) {
+export function parseStrictNumber(raw, bounds = {}) {
+  const { min = 0, max = Number.POSITIVE_INFINITY } = bounds && typeof bounds === 'object' ? bounds : {};
   if (raw === null || raw === undefined) return null;
   let num;
   if (typeof raw === 'number') {
@@ -123,7 +125,7 @@ export function parseStrictNumber(raw, { min = 0, max = Number.POSITIVE_INFINITY
   }
   if (!Number.isFinite(num)) return null;
   if (num < min || num > max) return null;
-  return num;
+  return Object.is(num, -0) ? 0 : num;
 }
 
 /**
@@ -254,6 +256,105 @@ export async function discoverRx7800XtCard(sysRoot = '/sys') {
   candidates.sort((a, b) => b.priority - a.priority || a.cardIndex - b.cardIndex);
   const { priority: _ignored, ...selected } = candidates[0];
   return selected;
+}
+
+/**
+ * Scans `${sysRoot}/class/drm/cardN/device/` for optional secondary NVIDIA GPUs
+ * (e.g. RTX 3060 sm_86, vendor 0x10de) to support heterogeneous ROCm + CUDA coexistence.
+ *
+ * @param {string} [sysRoot='/sys']
+ * @returns {Promise<Array<{ cardName: string, cardIndex: number, vendorId: string, deviceId: string | null, pciSlot: string | null, driver: string | null }>>}
+ */
+export async function discoverNvidiaCards(sysRoot = '/sys') {
+  const drmDir = path.join(sysRoot, 'class', 'drm');
+  const entries = await safeReadDir(drmDir);
+
+  const cards = entries
+    .filter((name) => /^card\d+$/.test(name))
+    .map((name) => ({ name, index: Number.parseInt(name.slice(4), 10) }))
+    .sort((a, b) => a.index - b.index);
+
+  const nvidiaCards = [];
+  for (const { name: cardName, index: cardIndex } of cards) {
+    const deviceDir = path.join(drmDir, cardName, 'device');
+    const [vendorRaw, deviceRaw, ueventRaw] = await Promise.all([
+      safeReadText(path.join(deviceDir, 'vendor')),
+      safeReadText(path.join(deviceDir, 'device')),
+      safeReadText(path.join(deviceDir, 'uevent')),
+    ]);
+    const vendorId = normalizeHexId(vendorRaw);
+    if (vendorId !== RX7800XT_CONSTANTS.PCI_VENDOR_NVIDIA) continue;
+    const uevent = parseUevent(ueventRaw);
+    nvidiaCards.push({
+      cardName,
+      cardIndex,
+      vendorId,
+      deviceId: normalizeHexId(deviceRaw),
+      pciSlot: uevent.PCI_SLOT_NAME || null,
+      driver: uevent.DRIVER || null,
+    });
+  }
+  return nvidiaCards;
+}
+
+/**
+ * Parses `nvidia-smi --query-gpu=index,name,pci.bus_id,temperature.gpu,power.draw,memory.used,memory.total,utilization.gpu,clocks.gr --format=csv,noheader,nounits`
+ * into normalized secondary GPU telemetry records with strict fail-closed bounds.
+ *
+ * @param {string} csvText
+ * @returns {Array<{
+ *   index: number | null,
+ *   name: string,
+ *   backend: 'cuda',
+ *   pciSlot: string | null,
+ *   tempC: number | null,
+ *   powerW: number | null,
+ *   vramUsedMiB: number | null,
+ *   vramTotalMiB: number | null,
+ *   gpuBusyPercent: number | null,
+ *   sclkMhz: number | null,
+ * }>}
+ */
+export function parseNvidiaSmiCsv(csvText) {
+  if (typeof csvText !== 'string' || !csvText.trim()) return [];
+  const cleanCell = (raw) => {
+    const s = String(raw ?? '').trim();
+    if (!s || /^\[?n\/?a\]?$/i.test(s) || /^\[not supported\]$/i.test(s)) return null;
+    return s;
+  };
+  const gpus = [];
+  for (const line of csvText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(',').map((c) => c.trim());
+    if (parts.length < 7) continue;
+    const index = parseStrictNumber(cleanCell(parts[0]), { min: 0, max: 64 });
+    const name = cleanCell(parts[1]) || 'NVIDIA GPU';
+    const rawBus = cleanCell(parts[2]);
+    const pciSlot = rawBus ? rawBus.toLowerCase().replace(/^0000([0-9a-f]{4}:)/, '$1') : null;
+    const tempC = parseStrictNumber(cleanCell(parts[3]), { min: 0.01, max: RX7800XT_CONSTANTS.MAX_VALID_TEMP_C });
+    const powerW = parseStrictNumber(cleanCell(parts[4]), { min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_POWER_W });
+    const vramTotalMiB = parseStrictNumber(cleanCell(parts[6]), { min: 1 });
+    let vramUsedMiB = parseStrictNumber(cleanCell(parts[5]), { min: 0 });
+    if (vramUsedMiB !== null && vramTotalMiB !== null && vramUsedMiB > vramTotalMiB * 1.05) {
+      vramUsedMiB = null;
+    }
+    const gpuBusyPercent = parseStrictNumber(cleanCell(parts[7]), { min: 0, max: RX7800XT_CONSTANTS.MAX_VALID_BUSY_PERCENT });
+    const sclkMhz = parseStrictNumber(cleanCell(parts[8]), { min: 1, max: RX7800XT_CONSTANTS.MAX_VALID_SCLK_MHZ });
+    gpus.push({
+      index: index !== null ? Math.floor(index) : null,
+      name,
+      backend: 'cuda',
+      pciSlot,
+      tempC: roundOrNull(tempC, 2),
+      powerW: roundOrNull(powerW, 2),
+      vramUsedMiB: roundOrNull(vramUsedMiB, 2),
+      vramTotalMiB: roundOrNull(vramTotalMiB, 2),
+      gpuBusyPercent: roundOrNull(gpuBusyPercent, 2),
+      sclkMhz: roundOrNull(sclkMhz, 1),
+    });
+  }
+  return gpus;
 }
 
 /**
@@ -918,11 +1019,12 @@ export async function readProcMeminfo(procMeminfoPath = '/proc/meminfo') {
  *   jpyPer1kTokens: number | null,
  * }}
  */
-export function computePowerEfficiency({
-  powerW,
-  tokensPerSec = null,
-  jpyPerKwh = RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH,
-}) {
+export function computePowerEfficiency(params = {}) {
+  const {
+    powerW,
+    tokensPerSec = null,
+    jpyPerKwh = RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH,
+  } = params && typeof params === 'object' ? params : {};
   const validRate =
     parseStrictNumber(jpyPerKwh, { min: 0 }) ?? RX7800XT_CONSTANTS.DEFAULT_JPY_PER_KWH;
   const validPowerW = parseStrictNumber(powerW, {
@@ -975,6 +1077,19 @@ function rocmCliEnv(baseEnv = process.env) {
     appendPath('LD_LIBRARY_PATH', path.join(root, 'lib'));
     appendPath('LD_LIBRARY_PATH', path.join(root, 'lib64'));
   }
+  // Preserve and propagate optional NVIDIA CUDA toolkit paths for heterogeneous multi-GPU coexistence
+  const cudaRoots = [];
+  for (const k of ['CUDA_HOME', 'CUDA_PATH']) {
+    if (typeof next[k] === 'string' && next[k].trim() && !cudaRoots.includes(next[k].trim())) {
+      cudaRoots.push(next[k].trim());
+    }
+  }
+  if (!cudaRoots.includes('/usr/local/cuda')) cudaRoots.push('/usr/local/cuda');
+  for (const root of cudaRoots) {
+    appendPath('PATH', path.join(root, 'bin'));
+    appendPath('LD_LIBRARY_PATH', path.join(root, 'lib64'));
+    appendPath('LD_LIBRARY_PATH', path.join(root, 'lib'));
+  }
   return next;
 }
 
@@ -984,7 +1099,10 @@ function rocmCliEnv(baseEnv = process.env) {
  * @param {string[]} args
  * @returns {Promise<{ stdout: string, stderr: string }>}
  */
-async function defaultExecCommand(command, args, { timeoutMs = 3000, maxBuffer = 1024 * 1024 } = {}) {
+async function defaultExecCommand(command, args, opts = {}) {
+  const { timeoutMs: rawTimeout = 3000, maxBuffer: rawMaxBuf = 1024 * 1024 } = opts && typeof opts === 'object' ? opts : {};
+  const timeoutMs = Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0 ? Number(rawTimeout) : 3000;
+  const maxBuffer = Number.isFinite(Number(rawMaxBuf)) && Number(rawMaxBuf) > 0 ? Math.floor(Number(rawMaxBuf)) : 1024 * 1024;
   return new Promise((resolveRun, reject) => {
     let settled = false;
     let stdoutBytes = 0;
@@ -1007,27 +1125,33 @@ async function defaultExecCommand(command, args, { timeoutMs = 3000, maxBuffer =
       try { proc.kill(signal); } catch { /* already exited */ }
     };
 
-    const cleanupTimers = () => {
-      clearTimeout(alarm);
+    const clearKillFallback = () => {
       if (killFallback) { clearTimeout(killFallback); killFallback = null; }
     };
 
     const finish = (err, value) => {
       if (settled) return;
       settled = true;
-      cleanupTimers();
+      clearTimeout(alarm);
       if (err) reject(err);
       else resolveRun(value);
     };
 
     const terminateFor = (message) => {
       killGroup('SIGTERM');
-      killFallback = setTimeout(() => {
-        if (proc.exitCode == null && proc.signalCode == null) killGroup('SIGKILL');
-      }, 500);
-      killFallback.unref?.();
+      if (!killFallback) {
+        killFallback = setTimeout(() => {
+          killFallback = null;
+          if (proc.exitCode == null && proc.signalCode == null) killGroup('SIGKILL');
+        }, 500);
+        killFallback.unref?.();
+      }
       finish(new Error(message));
     };
+
+    proc.once('exit', clearKillFallback);
+    proc.once('close', clearKillFallback);
+    proc.once('error', clearKillFallback);
 
     const alarm = setTimeout(() => terminateFor(`${command} timed out after ${timeoutMs}ms`), timeoutMs);
     alarm.unref?.();
@@ -1084,15 +1208,18 @@ export function createLinuxRocmTelemetryReader({
    *
    * @param {{ tokensPerSec?: number | null }} [sampleOptions]
    */
-  async function readSnapshot({ tokensPerSec = null } = {}) {
+  async function readSnapshot(sampleOptions = {}) {
+    const { tokensPerSec = null, includeSecondaryNvidia = false } =
+      sampleOptions && typeof sampleOptions === 'object' ? sampleOptions : {};
     const nowDate = typeof now === 'function' ? now() : new Date();
     const timestampIso = nowDate instanceof Date && !Number.isNaN(nowDate.getTime())
       ? nowDate.toISOString()
       : new Date().toISOString();
     const anomalies = [];
 
-    const [card, system] = await Promise.all([
+    const [card, nvidiaCards, system] = await Promise.all([
       discoverRx7800XtCard(sysRoot),
+      discoverNvidiaCards(sysRoot),
       readProcMeminfo(procMeminfoPath),
     ]);
     anomalies.push(...system.anomalies);
@@ -1218,6 +1345,56 @@ export function createLinuxRocmTelemetryReader({
     const vramHeadroomMiB =
       vramUsedMiB !== null ? roundOrNull(displayInfo.vramCapMiB - vramUsedMiB, 2) : null;
 
+    // Optional secondary NVIDIA GPU telemetry (e.g. RTX 3060 sm_86) when present in sysfs or explicitly requested
+    let secondaryGpus = [];
+    if (nvidiaCards.length > 0 || includeSecondaryNvidia === true) {
+      try {
+        const nvRes = await execCommand('nvidia-smi', [
+          '--query-gpu=index,name,pci.bus_id,temperature.gpu,power.draw,memory.used,memory.total,utilization.gpu,clocks.gr',
+          '--format=csv,noheader,nounits',
+        ]);
+        const nvStdout = typeof nvRes === 'string' ? nvRes : nvRes?.stdout ?? '';
+        secondaryGpus = parseNvidiaSmiCsv(nvStdout);
+      } catch {
+        // Non-fatal: secondary NVIDIA telemetry failure never trips primary RX 7800 XT failClosed
+        secondaryGpus = nvidiaCards.map((c, idx) => ({
+          index: idx,
+          name: 'NVIDIA GPU',
+          backend: 'cuda',
+          pciSlot: c.pciSlot,
+          tempC: null,
+          powerW: null,
+          vramUsedMiB: null,
+          vramTotalMiB: null,
+          gpuBusyPercent: null,
+          sclkMhz: null,
+        }));
+      }
+    }
+
+    const secondaryUsedVals = secondaryGpus.map((g) => g.vramUsedMiB).filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const secondaryTotalVals = secondaryGpus.map((g) => g.vramTotalMiB).filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const secondaryVramUsedMiB = secondaryUsedVals.length > 0
+      ? roundOrNull(secondaryUsedVals.reduce((sum, v) => sum + v, 0), 2)
+      : null;
+    const secondaryVramTotalMiB = secondaryTotalVals.length > 0
+      ? roundOrNull(secondaryTotalVals.reduce((sum, v) => sum + v, 0), 2)
+      : null;
+    const multiGpu = secondaryGpus.length > 0
+      ? {
+          heterogeneous: Boolean(card && secondaryGpus.length > 0),
+          gpuCount: (card ? 1 : 0) + secondaryGpus.length,
+          secondaryVramUsedMiB,
+          secondaryVramTotalMiB,
+          combinedVramUsedMiB: vramUsedMiB !== null && secondaryVramUsedMiB !== null
+            ? roundOrNull(vramUsedMiB + secondaryVramUsedMiB, 2)
+            : null,
+          combinedVramTotalMiB: vramTotalMiB !== null && secondaryVramTotalMiB !== null
+            ? roundOrNull(vramTotalMiB + secondaryVramTotalMiB, 2)
+            : null,
+        }
+      : null;
+
     const efficiency = computePowerEfficiency({ powerW, tokensPerSec, jpyPerKwh });
 
     return {
@@ -1262,6 +1439,7 @@ export function createLinuxRocmTelemetryReader({
         swapUsedMiB: system.swapUsedMiB,
         zeroSsdCompliant: system.zeroSsdCompliant,
       },
+      ...(secondaryGpus.length > 0 ? { secondaryGpus, multiGpu } : {}),
       efficiency,
       tprs: {
         profile: displayInfo.profile,
@@ -1312,7 +1490,8 @@ export function createLinuxRocmTelemetryReader({
  * }} [options]
  */
 export async function readLinuxRocmTelemetry(options = {}) {
-  const { tokensPerSec = null, ...readerOptions } = options;
+  const safeOptions = options && typeof options === 'object' ? options : {};
+  const { tokensPerSec = null, includeSecondaryNvidia = false, ...readerOptions } = safeOptions;
   const reader = createLinuxRocmTelemetryReader(readerOptions);
-  return reader.readSnapshot({ tokensPerSec });
+  return reader.readSnapshot({ tokensPerSec, includeSecondaryNvidia });
 }

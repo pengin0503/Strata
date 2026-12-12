@@ -16,6 +16,7 @@ bit-exact run to run). Only ``exact`` is picked on its own; the others need the 
 
 from __future__ import annotations
 
+import math
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -213,8 +214,15 @@ class Context:
     base_args: list[str] = field(default_factory=list)
 
 
+def _arch_tokens(arch: str | None) -> list[str]:
+    if not arch:
+        return []
+    return [tok.strip().split(":")[0].lower() for tok in str(arch).split(",") if tok.strip()]
+
+
 def condition_holds(name: str, ctx: Context) -> bool:
     f = ctx.facts
+    arches = _arch_tokens(ctx.arch)
     return {
         "resident_ram": bool(f.get("resident_ram")) or "--resident-experts" in ctx.base_args,
         "one_gpu": ctx.gpu_count <= 1,
@@ -222,9 +230,9 @@ def condition_holds(name: str, ctx: Context) -> bool:
         "hybrid_cpu": ctx.hybrid_cpu,
         "hybrid_experts": bool(f.get("hybrid_experts")),
         "vram_ge_24g": ctx.vram_mib >= 24000,
-        "discrete_gpu": not (ctx.arch and ctx.arch.split(":")[0] in ("gfx1151", "gfx1150", "gfx1103")),   # an APU's pool is shared with the expert cache
+        "discrete_gpu": not arches or any(a not in ("gfx1151", "gfx1150", "gfx1103") for a in arches),   # an APU's pool is shared with the expert cache
         "vram_le_8g": 0 < ctx.vram_mib <= 8400,
-        "gfx12": bool(ctx.arch and ctx.arch.startswith("gfx12")),
+        "gfx12": any(a.startswith("gfx12") for a in arches),
         "windows_amd_kv_stream": ctx.backend == "hip" and sys.platform == "win32" and "--kv-resident" in ctx.base_args,
         "pcie_bound": 0 < ctx.vram_mib < 24000,
         "ram_bound": bool(ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 30),
@@ -252,10 +260,13 @@ def machine_classes(ctx: Context) -> list[str]:
 # --------------------------------------------------------------------------- rule checks
 
 def _as_number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        n = float(value)
     except (TypeError, ValueError):
         return None
+    return n if math.isfinite(n) else None
 
 
 def _prefill_below_auto(value: Any) -> bool:
@@ -324,7 +335,8 @@ def check_setting_parts(args: dict[str, Any], env: dict[str, str | None], ctx: C
             hit = "--prefill" not in args and "--prefill" not in _flags_of(ctx.base_args)
         elif test == "zero_or_small":
             n = _as_number(value)
-            hit = n is not None and str(value) != "auto" and n < 0.5 * float(ctx.facts.get("auto_slots") or 0 or 1)
+            auto_slots = _as_number(ctx.facts.get("auto_slots")) or 1.0
+            hit = n is not None and str(value) != "auto" and n < 0.5 * max(1.0, auto_slots)
         elif test == "mtp_extreme":
             n = _as_number(value)
             hit = n is not None and (n == 0 or n >= 4)
@@ -381,13 +393,19 @@ def allowed(answer: str, ctx: Context) -> bool:
 # --------------------------------------------------------------------------- planning
 
 def dynamic_value(spec: str, ctx: Context) -> Any:
-    f = ctx.facts
-    workers = f.get("workers")
+    workers = _as_number(ctx.facts.get("workers"))
+    if workers is None or workers <= 0:
+        return None
+    w = int(workers)
     if spec == "workers":
-        return int(workers) if workers else None
-    if spec.startswith("workers-") and workers:
-        value = int(workers) - int(spec[len("workers-"):])
-        floor = max(2, int(workers) - 1)            # one step down at most (6.2 F); never two below (6.2 C)
+        return w
+    if spec.startswith("workers-"):
+        try:
+            step = int(spec[len("workers-"):])
+        except ValueError:
+            return None
+        value = w - step
+        floor = max(2, w - 1)                       # one step down at most (6.2 F); never two below (6.2 C)
         return value if value >= floor else None
     return None
 
@@ -418,7 +436,6 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
     Order: the machine's classes in order (6.2), each class's arms in the table order. Quick keeps the first ones the
     time budget allows; thorough keeps all of them, flat knobs last."""
     classes = machine_classes(ctx)
-    base_flags = _flags_of(ctx.base_args)
     chosen: list[PlannedArm] = []
     skipped: list[dict[str, str]] = []
     seen: set[str] = set()

@@ -9,7 +9,7 @@
  * - Safe SSE writing (`safeSseWrite`, `safeResEnd`) when clients disconnect mid-stream
  */
 import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, extname, join, normalize, resolve, sep } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { InvalidJsonError, error, readBody } from './util.mjs';
 
 export const STATIC_MIME = {
@@ -32,6 +32,8 @@ export const STATIC_MIME = {
   '.pdf': 'application/pdf',
   '.md': 'text/markdown; charset=utf-8',
 };
+
+const escapeHtml = (value) => String(value).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 
 /**
  * Node 18-compatible replacement for `AbortSignal.any(...)` (added in Node 20.3.0).
@@ -164,7 +166,9 @@ export function streamFileToResponse(req, res, filePath, { status = 200, headers
     safeResEnd(res);
     return;
   }
-  const opts = Number.isSafeInteger(start) && Number.isSafeInteger(end) ? { start, end } : undefined;
+  const opts = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start
+    ? { start, end }
+    : undefined;
   const stream = createReadStream(filePath, opts);
   const cleanup = () => {
     if (!stream.destroyed) stream.destroy();
@@ -197,7 +201,7 @@ export function createStaticHandler({ distDir, guard }) {
         `<!doctype html><meta charset="utf-8"><title>Strata</title>
        <body style="font:16px/1.6 -apple-system,system-ui;background:#0e1113;color:#eef1f3;padding:48px">
        <h1 style="margin:0 0 8px">Strata host is running</h1>
-       <p style="color:#8e979f">No built web app found at <code>${resolvedDist}</code>.</p>
+       <p style="color:#8e979f">No built web app found at <code>${escapeHtml(resolvedDist)}</code>.</p>
        <p>For development run <code>npm run dev</code> (Vite on :5199 proxies /api here).<br>
        For a single port run <code>npm run build:web &amp;&amp; npm run serve</code>.</p>
        <p style="color:#8e979f">API: <a style="color:#4ade80" href="/api/health">/api/health</a> ·
@@ -209,11 +213,9 @@ export function createStaticHandler({ distDir, guard }) {
 
     const decoded = safeDecodeURIComponent(rawPath);
     if (!decoded.ok) return error(res, 400, 'Invalid path');
-    const cleanPath = decoded.value;
-    if (cleanPath.includes('\0')) return error(res, 400, 'Invalid path');
-
-    const safe = normalize(cleanPath).replace(/^(\.\.[/\\])+/, '');
-    let file = join(resolvedDist, safe);
+    const cleanPath = decoded.value.replace(/\\/g, '/');
+    const relPath = cleanPath.replace(/^\/+/, '');
+    let file = resolve(resolvedDist, relPath);
     if (!isPathInsideRoot(file, resolvedDist)) return error(res, 403, 'Forbidden');
 
     let stats = null;
@@ -230,7 +232,12 @@ export function createStaticHandler({ distDir, guard }) {
 
     if (basename(file) === 'index.html') {
       // #7130: the page carries this launch's token (only for the host's own page) and may not be framed by another site.
-      const html = readFileSync(file, 'utf8');
+      let html;
+      try {
+        html = readFileSync(file, 'utf8');
+      } catch {
+        return error(res, 500, 'Could not read file.');
+      }
       const body = Buffer.from(guard.mayHaveToken(req) ? guard.inject(html) : html, 'utf8');
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
@@ -247,7 +254,7 @@ export function createStaticHandler({ distDir, guard }) {
     const size = stats.size;
     const headers = {
       'content-type': type,
-      'cache-control': file.endsWith('index.html') ? 'no-store' : 'public, max-age=3600',
+      'cache-control': 'public, max-age=3600',
       'accept-ranges': 'bytes',
     };
     if (req.headers.range) {

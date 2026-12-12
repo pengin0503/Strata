@@ -51,7 +51,8 @@ export function sweepTempDirs({ baseDir = tmpdir(), maxAgeMs = TEMP_DIR_MAX_AGE_
   let swept = 0;
   let entries = [];
   try { entries = readdirSync(baseDir, { withFileTypes: true }); } catch { return 0; }
-  const cutoff = now() - maxAgeMs;
+  const ageMs = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : TEMP_DIR_MAX_AGE_MS;
+  const cutoff = now() - ageMs;
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith('strata-vbrowser-')) continue;
     const full = join(baseDir, entry.name);
@@ -75,11 +76,23 @@ const BLOCKED_HOSTS = new Set([
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** Minimal RFC-6455 loopback WebSocket fallback in case `globalThis.WebSocket` is absent on older Node builds. */
-function connectWebSocket(wsUrl) {
+function connectWebSocket(wsUrl, timeoutMs = 10_000) {
+  const connectTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000;
   if (typeof globalThis.WebSocket === 'function') {
     return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
       const ws = new globalThis.WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { ws.close(); } catch {}
+        rejectPromise(new Error(`WebSocket connection timed out: ${wsUrl}`));
+      }, connectTimeout);
+      timer.unref?.();
       const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         ws.removeEventListener('error', onErr);
         resolvePromise({
           send: text => ws.send(text),
@@ -88,17 +101,30 @@ function connectWebSocket(wsUrl) {
           close: () => { try { ws.close(); } catch {} },
         });
       };
-      const onErr = err => rejectPromise(err?.error ?? new Error(`WebSocket connection failed: ${wsUrl}`));
+      const onErr = err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ws.removeEventListener('open', onOpen);
+        rejectPromise(err?.error ?? new Error(`WebSocket connection failed: ${wsUrl}`));
+      };
       ws.addEventListener('open', onOpen, { once: true });
       ws.addEventListener('error', onErr, { once: true });
     });
   }
   return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
     const parsed = new URL(wsUrl);
     const key = randomBytes(16).toString('base64');
     const req = httpRequest({
       hostname: parsed.hostname,
-      port: Number(parsed.port),
+      port: Number(parsed.port) || (parsed.protocol === 'wss:' ? 443 : 80),
       path: parsed.pathname + parsed.search,
       headers: {
         Connection: 'Upgrade',
@@ -107,12 +133,30 @@ function connectWebSocket(wsUrl) {
         'Sec-WebSocket-Key': key,
       },
     });
-    req.on('error', rejectPromise);
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`WebSocket connection timed out: ${wsUrl}`));
+      finish(rejectPromise, new Error(`WebSocket connection timed out: ${wsUrl}`));
+    }, connectTimeout);
+    timer.unref?.();
+    req.on('error', err => finish(rejectPromise, err));
+    req.on('response', res => {
+      res.resume();
+      finish(rejectPromise, new Error(`WebSocket upgrade failed with HTTP ${res.statusCode ?? 0}: ${wsUrl}`));
+    });
     req.on('upgrade', (_res, socket) => {
       const listeners = [];
       const closeListeners = [];
+      let closed = false;
       let buf = Buffer.alloc(0);
       let frag = [];
+      const emitClose = () => {
+        if (closed) return;
+        closed = true;
+        for (const fn of [...closeListeners]) { try { fn(); } catch {} }
+        listeners.length = 0;
+        closeListeners.length = 0;
+      };
+      socket.on('error', () => { try { socket.destroy(); } catch {} });
       socket.on('data', chunk => {
         buf = Buffer.concat([buf, chunk]);
         while (buf.length >= 2) {
@@ -128,9 +172,12 @@ function connectWebSocket(wsUrl) {
             offset = 4;
           } else if (len === 127) {
             if (buf.length < 10) return;
-            len = Number(buf.readBigUInt64BE(2));
+            const bigLen = buf.readBigUInt64BE(2);
+            if (bigLen > 64n * 1024n * 1024n) { socket.destroy(); return; }
+            len = Number(bigLen);
             offset = 10;
           }
+          if (len > 64 * 1024 * 1024) { socket.destroy(); return; }
           const maskLen = masked ? 4 : 0;
           if (buf.length < offset + maskLen + len) return;
           const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
@@ -141,23 +188,29 @@ function connectWebSocket(wsUrl) {
           buf = buf.subarray(offset + maskLen + len);
           if (opcode === 0x8) { socket.end(); return; }
           if (opcode === 0x9) {
-            const pong = Buffer.alloc(2 + payload.length);
-            pong[0] = 0x8a;
-            pong[1] = payload.length;
-            payload.copy(pong, 2);
-            socket.write(pong);
+            if (!socket.destroyed && socket.writable && payload.length <= 125) {
+              const mask = randomBytes(4);
+              const pong = Buffer.alloc(6 + payload.length);
+              pong[0] = 0x8a;
+              pong[1] = 0x80 | payload.length;
+              mask.copy(pong, 2);
+              for (let i = 0; i < payload.length; i++) pong[6 + i] = payload[i] ^ mask[i & 3];
+              socket.write(pong);
+            }
             continue;
           }
+          if (opcode === 0xa) continue;
           frag.push(payload);
           if (fin) {
             const full = Buffer.concat(frag).toString('utf8');
             frag = [];
-            for (const fn of listeners) fn(full);
+            for (const fn of [...listeners]) { try { fn(full); } catch {} }
           }
         }
       });
-      socket.on('close', () => closeListeners.forEach(fn => fn()));
+      socket.on('close', emitClose);
       const send = text => {
+        if (closed || socket.destroyed || !socket.writable) throw new Error('Browser connection closed.');
         const data = Buffer.from(text, 'utf8');
         const mask = randomBytes(4);
         let head;
@@ -178,7 +231,7 @@ function connectWebSocket(wsUrl) {
         for (let i = 0; i < data.length; i++) maskedData[i] = data[i] ^ mask[i & 3];
         socket.write(Buffer.concat([head, mask, maskedData]));
       };
-      resolvePromise({
+      finish(resolvePromise, {
         send,
         onMessage: fn => listeners.push(fn),
         onClose: fn => closeListeners.push(fn),
@@ -202,10 +255,13 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
       const prefix = root.endsWith(sep) ? root : root + sep;
       const full = resolve(root, input);
       if (existsSync(full)) {
-        const real = realpathSync(full);
-        const inside = real === root || real.startsWith(prefix);
-        if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
-        return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
+        let real = null;
+        try { real = realpathSync(full); } catch { real = null; }
+        if (real) {
+          const inside = real === root || real.startsWith(prefix);
+          if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
+          return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
+        }
       }
     }
   }
@@ -235,11 +291,29 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
   }
 
   const host = parsed.hostname.toLowerCase();
-  if (BLOCKED_HOSTS.has(host) || /^169\.254\./.test(host)) {
+  const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  let mappedIpv4 = null;
+  const v4HexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bareHost);
+  if (v4HexMatch) {
+    const hi = Number.parseInt(v4HexMatch[1], 16);
+    const lo = Number.parseInt(v4HexMatch[2], 16);
+    mappedIpv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+  } else if (/^::ffff:\d+\.\d+\.\d+\.\d+$/.test(bareHost)) {
+    mappedIpv4 = bareHost.slice(7);
+  }
+  const effectiveHost = mappedIpv4 ?? bareHost;
+  if (BLOCKED_HOSTS.has(host) || BLOCKED_HOSTS.has(effectiveHost) || /^169\.254\./.test(effectiveHost)) {
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
 
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  const isLoopback =
+    effectiveHost === '127.0.0.1' ||
+    effectiveHost === 'localhost' ||
+    effectiveHost.endsWith('.localhost') ||
+    effectiveHost === '0.0.0.0' ||
+    effectiveHost === '::1' ||
+    effectiveHost === '::' ||
+    /^127\./.test(effectiveHost);
   if (isLoopback) {
     const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
     if (forbiddenPorts.includes(port)) {
@@ -292,14 +366,22 @@ class CdpConnection {
 
   send(method, params = {}, timeoutMs = 20_000) {
     if (this.closed) return Promise.reject(new Error('Browser connection closed.'));
+    const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
     const id = ++this.seq;
     return new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         rejectPromise(new Error(`Browser action timed out (${method}).`));
-      }, timeoutMs);
+      }, ms);
+      timer.unref?.();
       this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rejectPromise(err);
+      }
     });
   }
 
@@ -315,6 +397,12 @@ class CdpConnection {
 
   close() {
     this.closed = true;
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('Browser connection closed.'));
+    }
+    this.pending.clear();
+    this.events.clear();
     this.ws.close();
   }
 }
@@ -447,31 +535,45 @@ export function createVisualBrowserManager({
         : []),
       'about:blank',
     ];
-    const proc = spawn(found.path, args, { windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(found.path, args, { windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'ignore', 'pipe'] });
     sess.proc = proc;
 
-    let ws;
+    let ws = null;
+    let cdp = null;
     try {
       const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
         let stderr = '', settled = false;
-        const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(poll);
+          proc.stderr?.off('data', onData);
+          proc.off('error', onError);
+          proc.off('exit', onExit);
+          proc.stderr?.resume();
+          fn(value);
+        };
         const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
         timer.unref?.();
         const onData = chunk => {
           stderr += chunk.toString('utf8');
+          if (stderr.length > 32_768) stderr = stderr.slice(-16_384);
           const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
           if (m) finish(resolvePromise, m[1].trim());
+        };
+        const onError = err => finish(rejectPromise, err);
+        const onExit = code => {
+          if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
+          finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
         };
         /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
          * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
         const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
         poll.unref?.();
-        proc.stderr.on('data', onData);
-        proc.once('error', err => finish(rejectPromise, err));
-        proc.once('exit', code => {
-          if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
-          finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
-        });
+        proc.stderr?.on('data', onData);
+        proc.on('error', onError);
+        proc.on('exit', onExit);
       });
 
       const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
@@ -489,12 +591,61 @@ export function createVisualBrowserManager({
       }
       if (!pageWsUrl) {
         const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
-        const created = await res.json();
-        pageWsUrl = created?.webSocketDebuggerUrl ?? null;
+        if (res.ok) {
+          const created = await res.json().catch(() => null);
+          pageWsUrl = created?.webSocketDebuggerUrl ?? null;
+        }
       }
       if (!pageWsUrl) throw new Error(`${found.name} did not expose a DevTools page target.`);
       ws = await connectWebSocket(pageWsUrl);
+      cdp = new CdpConnection(ws);
+      sess.cdp = cdp;
+
+      await cdp.send('Page.enable');
+      await cdp.send('Runtime.enable');
+      await cdp.send('DOM.enable');
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: sess.viewport.width,
+        height: sess.viewport.height,
+        deviceScaleFactor: 1,
+        mobile: sess.viewport.preset !== 'desktop',
+      });
+
+      cdp.on('Runtime.consoleAPICalled', params => {
+        if (params.type === 'error') {
+          const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
+          if (text) {
+            sess.consoleErrors.push(text);
+            if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
+          }
+        }
+      });
+      cdp.on('Runtime.exceptionThrown', params => {
+        const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
+        if (desc) {
+          sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
+          if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
+        }
+      });
+      cdp.on('Page.screencastFrame', params => {
+        if (params.sessionId !== undefined) {
+          cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+        }
+        if (params.data) {
+          const now = Date.now();
+          sess.frame = `data:image/jpeg;base64,${params.data}`;
+          if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
+            sess.lastFrameEmitAt = now;
+            emit(sess, true);
+          }
+        }
+      });
+
+      await ensureScreencast(sess);
     } catch (err) {
+      try { cdp?.close(); } catch {}
+      if (!cdp) { try { ws?.close(); } catch {} }
+      sess.cdp = null;
       if (Number.isInteger(proc?.pid) && proc.pid > 0) endTreeThenKill(proc, 2000);
       else { try { proc.kill('SIGTERM'); } catch {} }
       sess.proc = null;
@@ -502,57 +653,14 @@ export function createVisualBrowserManager({
       sess.profileDir = null;
       throw err;
     }
-    const cdp = new CdpConnection(ws);
-    sess.cdp = cdp;
-
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('DOM.enable');
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: sess.viewport.width,
-      height: sess.viewport.height,
-      deviceScaleFactor: 1,
-      mobile: sess.viewport.preset !== 'desktop',
-    });
-
-    cdp.on('Runtime.consoleAPICalled', params => {
-      if (params.type === 'error') {
-        const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
-        if (text) {
-          sess.consoleErrors.push(text);
-          if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
-        }
-      }
-    });
-    cdp.on('Runtime.exceptionThrown', params => {
-      const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
-      if (desc) {
-        sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
-        if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
-      }
-    });
-    cdp.on('Page.screencastFrame', params => {
-      if (params.sessionId !== undefined) {
-        cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-      }
-      if (params.data) {
-        const now = Date.now();
-        sess.frame = `data:image/jpeg;base64,${params.data}`;
-        if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
-          sess.lastFrameEmitAt = now;
-          emit(sess, true);
-        }
-      }
-    });
-
-    await ensureScreencast(sess);
   }
 
   async function ensureSession(sessionId) {
     const id = String(sessionId || 'default');
     let sess = sessions.get(id);
     if (!sess) {
-      while (sessions.size >= maxSessions) {
+      const sessionCap = Number.isFinite(maxSessions) && maxSessions >= 1 ? Math.floor(maxSessions) : MAX_SESSIONS;
+      while (sessions.size >= sessionCap) {
         const oldest = [...sessions.values()].sort((a, b) => a.updatedAt - b.updatedAt)[0];
         if (!oldest) break;
         await closeSession(oldest.sessionId);
@@ -593,6 +701,21 @@ export function createVisualBrowserManager({
         sess.starting = spawnCdpSession(sess).finally(() => { sess.starting = null; });
       }
       await sess.starting;
+      if (sessions.get(id) !== sess) {
+        try { sess.cdp?.close(); } catch {}
+        sess.cdp = null;
+        if (sess.proc) {
+          if (Number.isInteger(sess.proc.pid) && sess.proc.pid > 0) endTreeThenKill(sess.proc, 2000);
+          else { try { sess.proc.kill('SIGTERM'); } catch {} }
+          sess.proc = null;
+        }
+        if (sess.profileDir) {
+          const dir = sess.profileDir;
+          sess.profileDir = null;
+          setTimeout(() => { try { rmSync(dir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
+        }
+        throw new Error('Browser session was closed while starting.');
+      }
     } else {
       await ensureScreencast(sess);
     }
@@ -673,7 +796,7 @@ export function createVisualBrowserManager({
       if (!info) throw new Error(`Element @${String(ref).replace(/^@/, '')} is no longer on the page. Call browser_snapshot to refresh refs.`);
       return info;
     }
-    if (typeof x === 'number' && typeof y === 'number') {
+    if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
       return {
         ref: null,
         tag: 'point',
@@ -687,8 +810,10 @@ export function createVisualBrowserManager({
   }
 
   async function glideCursor(sess, target, actionLabel, tone = 'inspect') {
-    const cx = Math.max(4, Math.min(sess.viewport.width - 4, target.center.x));
-    const cy = Math.max(4, Math.min(sess.viewport.height - 4, target.center.y));
+    const rawX = Number.isFinite(target?.center?.x) ? target.center.x : Math.round(sess.viewport.width / 2);
+    const rawY = Number.isFinite(target?.center?.y) ? target.center.y : Math.round(sess.viewport.height / 2);
+    const cx = Math.max(4, Math.min(sess.viewport.width - 4, rawX));
+    const cy = Math.max(4, Math.min(sess.viewport.height - 4, rawY));
     const dist = sess.cursor.visible ? Math.hypot(cx - sess.cursor.x, cy - sess.cursor.y) : 0;
     if (!sess.cursor.visible || dist < 56) {
       const startX = Math.max(24, Math.min(sess.viewport.width - 24, cx > sess.viewport.width * 0.5 ? cx - 140 : cx + 140));
@@ -784,8 +909,8 @@ export function createVisualBrowserManager({
     if (!sess) return;
     sessions.delete(String(sessionId));
     stagePages.delete(sess.stageToken);
-    if (sess.idleTimer) clearTimeout(sess.idleTimer);
-    if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    if (sess.idleTimer) { clearTimeout(sess.idleTimer); sess.idleTimer = null; }
+    if (sess.screencastTimer) { clearTimeout(sess.screencastTimer); sess.screencastTimer = null; }
     sess.screencastActive = false;
     sess.active = false;
     sess.status = 'idle';
@@ -795,12 +920,16 @@ export function createVisualBrowserManager({
       try { await sess.cdp.call('Browser.close', {}, 400); } catch {}
     }
     try { sess.cdp?.close(); } catch {}
+    sess.cdp = null;
     if (sess.proc) {
-      if (Number.isInteger(sess.proc.pid) && sess.proc.pid > 0) endTreeThenKill(sess.proc, 2000);
-      else { try { sess.proc.kill('SIGTERM'); } catch {} }
+      const p = sess.proc;
+      sess.proc = null;
+      if (Number.isInteger(p.pid) && p.pid > 0) endTreeThenKill(p, 2000);
+      else { try { p.kill('SIGTERM'); } catch {} }
     }
     if (sess.profileDir) {
       const userDataDir = sess.profileDir;
+      sess.profileDir = null;
       setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
       setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
     }
@@ -854,7 +983,7 @@ export function createVisualBrowserManager({
       };
     },
 
-    async open(sessionId, { url, html, title, workspacePath = null }) {
+    async open(sessionId, { url, html, title, workspacePath = null } = {}) {
       const sess = await ensureSession(sessionId);
       if (typeof html === 'string' && html.trim()) {
         const snap = await openStageHtml(sess, { html, title: title || 'HTML Design', stepLabel: `Opened ${title || 'HTML preview'}` });
@@ -868,8 +997,9 @@ export function createVisualBrowserManager({
           const prefix = root.endsWith(sep) ? root : root + sep;
           const candidate = resolve(root, raw);
           if (existsSync(candidate)) {
-            const real = realpathSync(candidate);
-            if ((real === root || real.startsWith(prefix)) && /\.html?$/i.test(extname(real)) && statSync(real).isFile()) {
+            let real = null;
+            try { real = realpathSync(candidate); } catch { real = null; }
+            if (real && (real === root || real.startsWith(prefix)) && /\.html?$/i.test(extname(real)) && statSync(real).isFile()) {
               const fileHtml = readFileSync(real, 'utf8');
               const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
               return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
@@ -964,7 +1094,7 @@ export function createVisualBrowserManager({
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 });
       if (clear && target.ref) {
         await evaluate(sess, `(() => {
-          const el = document.querySelector('[data-strata-ref="${target.ref}"]');
+          const el = document.querySelector(${JSON.stringify(`[data-strata-ref="${String(target.ref).replace(/["\\]/g, '\\$&')}"]`)});
           if (el && ('value' in el)) { el.focus(); el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }
         })()`);
       }
@@ -995,7 +1125,7 @@ export function createVisualBrowserManager({
       return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
     },
 
-    async scroll(sessionId, { direction = 'down', amount = 520, ref = null }) {
+    async scroll(sessionId, { direction = 'down', amount = 520, ref = null } = {}) {
       const sess = await ensureSession(sessionId);
       if (ref) {
         const target = await resolveTarget(sess, { ref });
@@ -1003,9 +1133,11 @@ export function createVisualBrowserManager({
         await glideCursor(sess, target, `Scrolled to @${target.ref}`, 'inspect');
       } else {
         sess.highlight = null;
-        const dy = direction === 'up' ? -Math.abs(amount) : direction === 'top' ? -999999 : direction === 'bottom' ? 999999 : Math.abs(amount);
+        const rawAmt = typeof amount === 'boolean' ? NaN : Number(amount);
+        const amt = Number.isFinite(rawAmt) ? Math.min(100_000, Math.abs(rawAmt)) : 520;
+        const dy = direction === 'up' ? -amt : direction === 'top' ? -999999 : direction === 'bottom' ? 999999 : amt;
         addStep(sess, 'scroll', `Scrolling ${direction}`);
-        await evaluate(sess, `window.scrollBy({ top: ${Number(dy)}, behavior: 'instant' })`);
+        await evaluate(sess, `window.scrollBy({ top: ${dy}, behavior: 'instant' })`);
         await sleep(200);
       }
       const snap = await takeSnapshot(sess);

@@ -30,7 +30,7 @@
 // element, exact).  (D^T = Y^T T^T on tf32x3 with T split at use, the form before this one, cost 30 mma, 32 shuffles
 // and 48 tf32 conversions a warp a chunk against 18 mma now; measured in the commit that changed it.)
 // GDN Linear-Only guard for RX 7800 XT (gfx1101 / ROCm HIP): never compile SM80 PTX tensor-core scan on HIP.
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 #define STRATA_GDN_TC_SM80 1
 #else
@@ -683,4 +683,4 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         p[0] = s[j][0]; p[rs] = s[j][1]; p[8] = s[j][2]; p[rs + 8] = s[j][3];
     }
 }
-#endif   // !__HIPCC__ && !STRATA_USE_HIP
+#endif   // !__HIPCC__ && !STRATA_USE_HIP && !__HIP_PLATFORM_AMD__

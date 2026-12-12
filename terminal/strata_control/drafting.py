@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mmap
 import os
 import re
@@ -642,6 +643,8 @@ def known_name_of_file(args: list[Any]) -> str | None:
             found = models.known_set_by_header(path)
             prefix = _SET_NAME_PREFIX.get(found.split("/", 1)[0]) if found else None
             name = f"{prefix}-{found.split('/', 1)[1].lower()}" if prefix and found else None
+            if len(_known_names) >= _MAX_CACHE_ENTRIES:
+                _known_names.clear()
             _known_names[key] = name if name and supported_model(name) else None
         return _known_names[key]
     except Exception:                                  # noqa: BLE001 - not known is the general defaults
@@ -687,7 +690,8 @@ def file_fit(args: list[Any], data_dir: str | Path | None = None) -> str:
     if facts["arch"] != TARGET_ARCH:
         return "other"
     want = pack_target(data_dir)
-    if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(want["taps"]) and facts["vocab"] in (None, want["vocab"]):
+    taps = want.get("taps") or PACK_TARGET["taps"]
+    if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(taps) and facts["vocab"] in (None, want["vocab"]):
         return "fits"
     return "family"
 
@@ -753,7 +757,18 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
         if sha256_of(path) != want_sha:
             return False
         try:
-            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha}), encoding="utf-8")
+            payload = json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha})
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{marker.name}.", suffix=".tmp", dir=str(marker.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(payload)
+                os.replace(tmp_name, marker)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except OSError:
             pass
         return True
@@ -1063,19 +1078,25 @@ def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | 
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}")
 
 
+def _is_finite_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 def blackwell_w8(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
     """Desktop Blackwell cc 12.0 (sm_120) with at least 15 GB VRAM and normal expert cache: engine cap is 8 (dflash2_blackwell_w8)."""
-    if str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120" or not vram_mib or slots is None:
+    if (str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120"
+            or not _is_finite_num(vram_mib) or float(vram_mib) <= 0 or not _is_finite_num(slots)):
         return False
-    return vram_mib * 1048576 >= BLACKWELL_W8_BYTES and slots >= 3000
+    return float(vram_mib) * 1048576 >= BLACKWELL_W8_BYTES and float(slots) >= 3000
 
 
 def big_blackwell(backend: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> bool:
     """Is this start on the large-VRAM Blackwell class (the window of 8, and the sets' big_blackwell_conf): CUDA, the first card's architecture sm_120 (cc 12.0; the Spark is sm_121), the one card's memory ``vram_mib``
     at least BIG_CARD_BYTES (None = several cards or unknown: no), and ``slots`` in the all-resident step (None counts as unknown: no)? Mirrors the engine's dflash2_big_blackwell."""
-    if str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120" or not vram_mib or slots is None:
+    if (str(backend or "").strip().lower() != "cuda" or first_arch(archs) != "sm_120"
+            or not _is_finite_num(vram_mib) or float(vram_mib) <= 0 or not _is_finite_num(slots)):
         return False
-    return vram_mib * 1048576 >= BIG_CARD_BYTES and slots >= CONF_STEPS[0][0]
+    return float(vram_mib) * 1048576 >= BIG_CARD_BYTES and float(slots) >= CONF_STEPS[0][0]
 
 
 def big_blackwell_conf_for(backend: str | None, model_name: str | None, archs: Any = None, vram_mib: float | None = None, slots: int | float | None = None) -> float | None:
@@ -1100,7 +1121,7 @@ def conf_for(backend: str | None, slots: int | float | None) -> float:
 
 def conf_for_slots(slots: int | float | None) -> float:
     """The ``--draft-conf`` for a card that holds ``slots`` experts (CONF_STEPS); DRAFT_CONF when the number is unknown."""
-    if slots is None:
+    if not _is_finite_num(slots):
         return DRAFT_CONF
     for at_least, conf in CONF_STEPS:
         if slots >= at_least:
@@ -1127,9 +1148,14 @@ def expected_slots(vram_mib: float, args: list[Any]) -> int:
     # (--kv-resident is not priced here: the base below was measured on starts that had it, RTX 4080 SUPER 2,710 slots; pricing it raised that start to 3,035.)
     # SLOT_BASE_MIB is the baseline that holds the draft layer (the MTP's ~1.08 GiB, measured); DFlash2 is now the ONLY drafter, so that allowance pays for its own
     # 0.89 GiB (measured: "drafter 799 MiB" + its head's staging, 890 MiB beside the engine without one; 192 MiB less than the MTP layer): nothing more is taken off.
+    if not _is_finite_num(vram_mib) or float(vram_mib) <= 0:
+        return 0
     free = (float(vram_mib) - vram_fit.GAP_OTHER_MIB - SLOT_BASE_MIB - vram_fit.session_mib(ctx, kv) - vram_fit.HEAD_MIB - reserve
             - (vram_fit.PROMPT_BASE_MIB + vram_fit.PROMPT_PER_TOKEN_MIB * chunk))
-    return max(0, min(MAX_SLOTS, int(free / pack_slot_mib(args))))
+    slot_mib = pack_slot_mib(args)
+    if not _is_finite_num(slot_mib) or slot_mib <= 0 or not math.isfinite(free):
+        return 0
+    return max(0, min(MAX_SLOTS, int(free / slot_mib)))
 
 
 _NATIVE_TOTAL = re.compile(r"\bn_expert (\d+), total (\d+)")
@@ -1159,8 +1185,8 @@ def slots_of(args: list[Any], vram_mib: float | None = None) -> int | None:
     given = _flag_value(args, "--expert-cache")
     if given is not None and given.isdigit():
         return min(MAX_SLOTS, int(int(given) * EXPERT_CACHE_SLOTS_PER_N))   # N is a budget of largest blobs; the steps are in the engine's slots
-    if vram_mib:
-        return expected_slots(vram_mib, args)
+    if _is_finite_num(vram_mib) and float(vram_mib) > 0:
+        return expected_slots(float(vram_mib), args)
     return None
 
 

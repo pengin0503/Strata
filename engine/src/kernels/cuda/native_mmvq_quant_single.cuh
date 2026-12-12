@@ -87,10 +87,20 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
-// RX 7800 XT (gfx1101) pure Wave32 register-only DPP butterfly (permlanex16 + mov_dpp row_xmask),
+// Wave 24: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask),
 // eliminating ds_bpermute LDS traffic in warp_sum, warp_max, and Q8_1 quant reductions.
+// Excluded on gfx906 (Wave64 / STRATA_HIP_GFX906) and non-HIP (CUDA) builds.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_MMVQ_DPP_W32 1
+#else
+#define STRATA_MMVQ_DPP_W32 0
+#endif
+
 template <int O>
 __device__ __forceinline__ float mmvq_shfl_xor_f32(float v) {
+#if STRATA_MMVQ_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (O == 16) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
@@ -98,10 +108,14 @@ __device__ __forceinline__ float mmvq_shfl_xor_f32(float v) {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
     }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O, WARP);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ unsigned int mmvq_shfl_xor_u32(unsigned int v) {
+#if STRATA_MMVQ_DPP_W32
     const int x = static_cast<int>(v);
     if constexpr (O == 16) {
         return static_cast<unsigned int>(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
@@ -109,6 +123,9 @@ __device__ __forceinline__ unsigned int mmvq_shfl_xor_u32(unsigned int v) {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
         return static_cast<unsigned int>(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
     }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O, WARP);
+#endif
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -129,33 +146,58 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
-// Native gfx1101 v_dot4_i32_iu8 (signed x signed packed int8 dot product, no clamp).
+// Native gfx1101 v_dot4_i32_iu8 on HIP, STRATA_DP4A on CUDA.
 __device__ __forceinline__ int mmvq_dp4a(int a, int b, int c) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+    return STRATA_DP4A(a, b, c);
+#endif
 }
 
-// WGP-safe lgkmcnt(0)-only LDS barrier for gfx1101 (ROCm 10.2 clang): does not drain in-flight vmcnt.
+// WGP-safe lgkmcnt(0)-only LDS barrier for gfx11 (ROCm 10.2 clang); __syncthreads() on CUDA/other targets.
 __device__ __forceinline__ void mmvq_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+                                      defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 // Bit-exact 2-instruction SWAR byte subtract for Q6_K codes in [0, 63]: identical to __vsubss4(x, 0x20202020).
 __device__ __forceinline__ int mmvq_sub32_bytes(int x) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return (x + 0x60606060) ^ 0x80808080;
+#else
+    return __vsubss4(x, 0x20202020);
+#endif
 }
 
 // Bit-exact 3-instruction SWAR byte subtract for Q3_K vil in [0, 3] and vih in {0, 4}: identical to __vsubss4(vil, vih).
 __device__ __forceinline__ int mmvq_q3_sub_bytes(int vil, int vih) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     return ((vil | 0x80808080) - vih) ^ 0x80808080;
+#else
+    return __vsubss4(vil, vih);
+#endif
 }
 
-__launch_bounds__(QUANT_THREADS, 4)
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_MMVQ_MIN_BLOCKS_HIP4 4
+#else
+#define STRATA_MMVQ_MIN_BLOCKS_HIP4 1
+#endif
+
+__launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) {
-    const float* __restrict__ x = x_;
-    Q81Block* __restrict__ y = y_;
+    const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
+    Q81Block* STRATA_PDL_RESTRICT y = y_;
+    pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
+    pdl_wait();
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
@@ -167,7 +209,7 @@ __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
-__launch_bounds__(QUANT_THREADS, 4)
+__launch_bounds__(QUANT_THREADS, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
                                                    Q81Block* __restrict__ y, int n_in) {
@@ -249,7 +291,7 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
 // eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -312,7 +354,7 @@ __device__ __forceinline__ float q2_q8_dot(const Q20Block* __restrict__ w,
 
 // Q2_0 generic MMVQ: QK=64, QI=2, VDR=1, 64 blocks per iteration.
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -349,11 +391,23 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
     }
 }
 
-// Direct align-2 32-bit global load on gfx1101 (lowers to a single unaligned global_load_b32).
+// Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
+// On RDNA3/RDNA4 (gfx11/gfx12), __builtin_memcpy preserves align-2 semantics while letting AMDGPU lower
+// unaligned 32-bit global loads directly instead of two 16-bit loads + shift + OR. Older targets and CUDA keep
+// the pinned pair of 16-bit loads and little-endian combine.
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+                           defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+                           defined(__gfx1200__) || defined(__gfx1201__))
     int value;
     __builtin_memcpy(&value, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
     return value;
+#else
+    const auto* x = static_cast<const uint16_t*>(ptr);
+    int value = x[2 * i32] << 0;
+    value |= x[2 * i32 + 1] << 16;
+    return value;
+#endif
 }
 
 __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
@@ -398,7 +452,7 @@ __device__ __forceinline__ float q3_q8_dot(const Q3KBlock* __restrict__ w,
 
 // Q3_K generic MMVQ: QK=256, QI=16, VDR=1, eight blocks per iteration.
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -441,6 +495,8 @@ __device__ __align__(4) int8_t iq4nl_values[16] = {
 };
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
+#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     const uint32_t q_even = static_cast<uint32_t>(q4);
     const uint32_t q_odd = static_cast<uint32_t>(q4) >> 4;
@@ -450,6 +506,19 @@ __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
     const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
     return make_int2(static_cast<int>(__builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1))),
                      static_cast<int>(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1))));
+#else
+    const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
+    uint32_t tmp[2];
+    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16 * i;
+        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
+    }
+    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
 }
 
 // Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock.
@@ -474,7 +543,7 @@ __device__ __forceinline__ float iq4_xs_q8_dot(const IQ4XSBlock* __restrict__ w,
 
 // IQ4_XS generic MMVQ: QK=256, QI=32, VDR=4, 16 blocks per iteration.
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
                                          const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {
@@ -568,7 +637,7 @@ __device__ __forceinline__ float q4_q8_dot(const Q4KBlock* __restrict__ bq4,
 
 // The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K).
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -636,6 +705,50 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
     }
     return d * sumf;
 }
+#if !defined(__HIPCC__)   // CUDA only: the native_mmvq_il_pf_kernel family below (itself CUDA only) is the only user
+
+// P1: loads the compiler may not sink into a later branch (it moved the Q6_K scale and d loads of the hoisted group
+// into the dot sections, where each one is a dependent L1 round trip); the same ld.global.nc the __restrict__ loads use
+__device__ __forceinline__ int ldg_nc_u16(const void* p) { unsigned v; asm volatile("ld.global.nc.u16 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
+__device__ __forceinline__ int ldg_nc_s8(const void* p) { int v; asm volatile("ld.global.nc.s8 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ int ldg_nc_u8(const void* p) { unsigned v; asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
+__device__ __forceinline__ int ldg_nc_s32(const void* p) { int v; asm volatile("ld.global.nc.s32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
+    const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
+    return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
+}
+// P1: base + k * stride as one IMAD.WIDE.U32 (an asm so the front end does not share k * stride between pointers and
+// turn each into a 64-bit add pair)
+__device__ __forceinline__ const void* madw(const void* base, int k, int stride) {
+    const void* r;
+    asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(k), "r"(stride), "l"(base));
+    return r;
+}
+// P2: (float) p for |p| < 2^22 as an add on the FMA pipe instead of the quarter-rate I2F: p + 1.5 * 2^23
+// as float bits is exactly 1.5 * 2^23 + p (unit ulp), and the subtraction is exact (Sterbenz), so the value is the
+// conversion's, +0 included
+__device__ __forceinline__ float i2f_small(int p_plus_magic) { return __int_as_float(p_plus_magic) - 12582912.0f; }
+constexpr int kI2fMagic = 0x4B400000;
+// P2: __vsubss4(x, 0x20202020) for bytes of x in [0, 63] (Q6_K's codes, so nothing saturates): x | 0x80 is x + 0x80 per
+// byte, minus 0x20 never borrows (0x60..0x9f), and the xor takes the 0x80 back: the same int8 bytes, 2 instructions
+// instead of ptxas's 8 for the saturating subtract sm_80 lacks
+__device__ __forceinline__ int sub32_bytes(int x) { return (x + 0x60606060) ^ 0x80808080; }
+// q6_q8_dot_sc with P2's integer forms: the dp4a inputs are the same 32-bit values, (dp * sc) the same int, and
+// i2f_small its exact float (|dp * sc| <= 4 * 32 * 127 * 128 = 2.1M < 2^22), so every FFMA sees the bits q6_q8_dot_impl's does
+__device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
+                                              const float* __restrict__ d8) {
+    float sumf = 0.0f;
+    const int scs[2] = {sc0, sc1};
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = sub32_bytes(vil | vih);
+        sumf += d8[i] * i2f_small(STRATA_DP4A(vi, u[i], 0) * scs[i] + kI2fMagic);
+    }
+    return d * sumf;
+}
+#endif  // !__HIPCC__
 
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
@@ -656,7 +769,7 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
 template<bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
@@ -767,7 +880,7 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
 template<typename Weight, int Qi, bool SmallK>
-__launch_bounds__(WARPS * WARP, 4)
+__launch_bounds__(WARPS * WARP, STRATA_MMVQ_MIN_BLOCKS_HIP4)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
                                          float* __restrict__ y, int n_in, int n_out) {

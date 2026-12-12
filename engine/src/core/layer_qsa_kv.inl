@@ -49,19 +49,25 @@ uint64_t g_kv_host_bytes = 0;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, with mmap + cudaHostRegister
 // as fallback (or first when STRATA_KV_HOST_REGISTER=1 or /dev/dxg is present).
-uint8_t* kv_host_alloc(uint64_t bytes) {
+uint8_t* kv_host_alloc(uint64_t bytes, bool* via_register_out = nullptr) {
+    if (via_register_out) *via_register_out = false;
+    if (bytes == 0 || bytes > (uint64_t) std::numeric_limits<size_t>::max()) return nullptr;
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
         if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
         (void) cudaGetLastError();
         return nullptr;
     };
-    static const bool register_first = [] {
-        const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
-        if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
-        return std::filesystem::exists("/dev/dxg");
+    static const bool has_dxg = [] {
+        std::error_code ec;
+        return std::filesystem::exists("/dev/dxg", ec);
     }();
+    const char* reg_env = std::getenv("STRATA_KV_HOST_REGISTER");
+    const bool register_first = (reg_env != nullptr && (reg_env[0] == '0' || reg_env[0] == '1'))
+                                    ? (reg_env[0] == '1')
+                                    : has_dxg;
     auto register_anon = [](uint64_t n) -> uint8_t* {
+#ifndef _WIN32
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
@@ -75,13 +81,34 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             said = true;
         }
         return (uint8_t*) m;
+#else
+        (void) n;
+        return nullptr;
+#endif
     };
     if (register_first) {
-        if (uint8_t* m = register_anon(bytes)) return m;
+        if (uint8_t* m = register_anon(bytes)) { if (via_register_out) *via_register_out = true; return m; }
         return host_alloc(bytes);
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
-    return register_anon(bytes);
+    if (uint8_t* m = register_anon(bytes)) { if (via_register_out) *via_register_out = true; return m; }
+    return nullptr;
+}
+
+void kv_host_free(uint8_t* h, uint64_t bytes, bool via_register) {
+    if (h == nullptr) return;
+    if (via_register) {
+#ifndef _WIN32
+        (void) cudaHostUnregister(h);
+        (void) cudaGetLastError();
+        munmap(h, (size_t) bytes);
+#else
+        (void) bytes;
+#endif
+    } else {
+        (void) cudaFreeHost(h);
+        (void) cudaGetLastError();
+    }
 }
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -96,16 +123,20 @@ std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
     const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0 || slots <= 0 || a >= p.per_slot.size()) return 0;
     return (int64_t) (((uint64_t) slots * p.per_slot[a] + G - 1) / G);
 }
 int64_t pool_slots(const ElasticPool& p, int64_t cells) {
+    if (p.page_size <= 0 || p.n_slots <= 0) return 0;
     return std::min<int64_t>(p.n_slots, std::max<int64_t>((cells + p.page_size - 1) / p.page_size, 1));
 }
 /// Whole page slots every array of the pool has mapped.
 int64_t pool_slots_mapped(const ElasticPool& p) {
     const uint64_t G = strata::core::vmm_granularity();
+    if (G == 0) return 0;
     int64_t slots = p.n_slots;
     for (size_t a = 0; a < p.off.size(); ++a) {
+        if (p.per_slot[a] == 0) return 0;
         const int64_t c0 = (int64_t) (p.off[a] / G);
         const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
         int64_t c = 0;
@@ -212,13 +243,14 @@ struct KvPlan {
 };
 KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     KvPlan p;
+    if (s.page_size <= 0 || s.idx_block <= 0 || max_cells <= 0) return p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
-    static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
-    static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
+    const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
+    const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
     if (ring_cells > 0 ? ring_off : main_off) return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
@@ -245,12 +277,9 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 // The least KV window a streamed session keeps in VRAM (cells): 4096. STRATA_KV_RESIDENT_MIN=N overrides.
 int64_t qsa_kv_resident_min() {
-    static const int64_t v = [] {
-        const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
-        const long long n = e != nullptr ? std::atoll(e) : 0;
-        return n >= 1024 ? (int64_t) n : (int64_t) 4096;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
+    const long long n = e != nullptr ? std::atoll(e) : 0;
+    return n >= 1024 ? (int64_t) n : (int64_t) 4096;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
@@ -295,6 +324,26 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
+    bool elastic_pushed = false;
+    bool host_via_register = false;
+    uint64_t host_bytes_added = 0;
+    auto rollback_init = [&]() {
+        if (st.host_step != nullptr) { (void) cudaFreeHost(st.host_step); st.host_step = nullptr; }
+        if (st.host_pos != nullptr) { (void) cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
+        if (st.host_cpu_base != nullptr) {
+            kv_host_free(st.host_cpu_base, host_bytes_added, host_via_register);
+            if (g_kv_host_bytes >= host_bytes_added) g_kv_host_bytes -= host_bytes_added;
+            st.host_cpu_base = nullptr;
+            st.host_device_base = nullptr;
+            st.host_allocation_bytes = 0;
+            st.host = strata::kernels::KvHostPools{};
+        }
+        if (elastic_pushed && !g_pools.empty()) {
+            g_pools.pop_back();
+            st.kv_elastic = -1;
+        }
+        (void) cudaGetLastError();
+    };
     if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
@@ -329,6 +378,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else { st.k_pool = (uint16_t*) (b + o[0]); st.v_pool = (uint16_t*) (b + o[1]); }
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
+        elastic_pushed = true;
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -379,10 +429,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
+    st.host_step = nullptr;
+    st.host_pos = nullptr;
     if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
             cudaSuccess) {
+        rollback_init();
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
     st.host_step[strata::kernels::kStepCount] = 0;
@@ -396,16 +449,19 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
+        if ((h = kv_host_alloc(bytes, &host_via_register)) == nullptr ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+            if (h != nullptr) kv_host_free(h, bytes, host_via_register);
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
                                  "or run without --kv-resident\n", (double) bytes / 1073741824.0,
                                  (double) g_kv_host_bytes / 1073741824.0);
+            rollback_init();
             return 0;
         }
         g_kv_host_bytes += bytes;
+        host_bytes_added = bytes;
         st.host_cpu_base = h;
         st.host_device_base = d;
         st.host_allocation_bytes = (size_t) bytes;
@@ -435,8 +491,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         hs.resize((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
-        cudaMemcpyAsync(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, init_stream.s);
-        cudaMemcpyAsync(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, init_stream.s);
+        if (cudaMemcpyAsync(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess ||
+            cudaMemcpyAsync(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
+            (void) init_stream.sync();
+            rollback_init();
+            return 0;
+        }
         st.owns_rope = true;
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
@@ -446,13 +506,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     if (p.mode == 0) {
         tab.resize((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        cudaMemcpyAsync(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, init_stream.s);
+        if (cudaMemcpyAsync(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, init_stream.s) != cudaSuccess) {
+            (void) init_stream.sync();
+            rollback_init();
+            return 0;
+        }
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, init_stream.s);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, init_stream.s);
     }
-    (void) init_stream.sync();
+    if (!init_stream.sync()) {
+        rollback_init();
+        return 0;
+    }
     return c.used;
 }
 
@@ -460,7 +527,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
-    const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
+    const int64_t live_slots = (st.kv_elastic >= 0 && (size_t) st.kv_elastic < g_pools.size())
+                                   ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic])
+                                   : st.n_slots;
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
@@ -567,10 +636,22 @@ static StageTimer g_st;
 
 bool stage_timing_enable() {
     if (g_st.on) return true;
+    auto cleanup = []() {
+        for (int l = 0; l < 64; ++l) {
+            for (int s = 0; s < STAGE_SLOTS; ++s) {
+                if (g_st.a[l][s]) { (void) cudaEventDestroy(g_st.a[l][s]); g_st.a[l][s] = nullptr; }
+                if (g_st.b[l][s]) { (void) cudaEventDestroy(g_st.b[l][s]); g_st.b[l][s] = nullptr; }
+            }
+        }
+        (void) cudaGetLastError();
+    };
     for (int l = 0; l < 64; ++l) {
         for (int s = 0; s < STAGE_SLOTS; ++s) {
-            if (cudaEventCreate(&g_st.a[l][s]) != cudaSuccess) return false;
-            if (cudaEventCreate(&g_st.b[l][s]) != cudaSuccess) return false;
+            if (cudaEventCreate(&g_st.a[l][s]) != cudaSuccess ||
+                cudaEventCreate(&g_st.b[l][s]) != cudaSuccess) {
+                cleanup();
+                return false;
+            }
         }
     }
     g_st.on = true;
@@ -588,15 +669,17 @@ void stage_mark_begin(int64_t layer, int slot, void* stream) { st_begin(layer, s
 void stage_mark_end(int64_t layer, int slot, void* stream) { st_end(layer, slot, stream); }
 
 static void st_begin(int64_t layer, int slot, void* stream) {
-    if (g_st.on && layer < 64) cudaEventRecord(g_st.a[layer][slot], (cudaStream_t) stream);
+    if (g_st.on && layer >= 0 && layer < 64 && slot >= 0 && slot < STAGE_SLOTS)
+        cudaEventRecord(g_st.a[layer][slot], (cudaStream_t) stream);
 }
 
 static void st_end(int64_t layer, int slot, void* stream) {
-    if (g_st.on && layer < 64) cudaEventRecord(g_st.b[layer][slot], (cudaStream_t) stream);
+    if (g_st.on && layer >= 0 && layer < 64 && slot >= 0 && slot < STAGE_SLOTS)
+        cudaEventRecord(g_st.b[layer][slot], (cudaStream_t) stream);
 }
 
 void stage_timing_report(int64_t n_layers) {
-    if (!g_st.on) return;
+    if (!g_st.on || n_layers <= 0) return;
     cudaDeviceSynchronize();
     double tot[STAGE_SLOTS] = {};
     for (int s = 0; s < g_st.nslots; ++s) {

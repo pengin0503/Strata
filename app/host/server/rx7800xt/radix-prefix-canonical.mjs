@@ -52,7 +52,7 @@ const DIAGNOSTIC_LINE_RE =
   /(?:error|exception|traceback|assertionerror|failed|fail\b|fatal|panic|segfault|exit\s+code\s+[1-9]|\b[a-zA-Z0-9_./-]+\.(?:mjs|js|ts|tsx|py|cpp|hpp|c|h|rs|java|cs):\d+)/i;
 
 export function sha256Hex(input) {
-  return createHash('sha256').update(input, 'utf8').digest('hex');
+  return createHash('sha256').update(typeof input === 'string' ? input : String(input ?? ''), 'utf8').digest('hex');
 }
 
 export function normalizeLineEndings(text) {
@@ -72,14 +72,14 @@ export function resolveEnvFingerprintString(envFingerprint) {
  * Recursively sorts object keys lexicographically and serializes to canonical JSON.
  * Handles arrays deterministically; optionally sorts JSON-Schema `required` string arrays.
  */
-export function canonicalizeValue(
-  value,
-  { sortSchemaRequired = true, parentKey = '', _seen = null } = {},
-) {
+export function canonicalizeValue(value, options = {}) {
+  const { sortSchemaRequired = true, parentKey = '', _seen = null } =
+    options && typeof options === 'object' ? options : {};
   if (value === null || value === undefined) return value;
   if (typeof value === 'number') {
     return Number.isFinite(value) ? value : null;
   }
+  if (typeof value === 'bigint') return value.toString();
   if (typeof value !== 'object') return value;
   if (value instanceof Date) {
     return Number.isFinite(value.getTime()) ? value.toISOString() : null;
@@ -172,7 +172,8 @@ export function canonicalizeTools(tools = []) {
  * Extracts volatile metadata blocks (current time, `<environment_details>`, trace IDs, etc.)
  * from text and returns a clean immutable body plus the extracted items to defer to a trailing suffix.
  */
-export function extractAndDeferVolatileMetadata(text, { extraPatterns = [] } = {}) {
+export function extractAndDeferVolatileMetadata(text, options = {}) {
+  const { extraPatterns = [] } = options && typeof options === 'object' ? options : {};
   const normalized = normalizeLineEndings(text);
   const extracted = [];
   let stable = normalized;
@@ -184,6 +185,7 @@ export function extractAndDeferVolatileMetadata(text, { extraPatterns = [] } = {
       if (trimmed.length > 0) extracted.push(trimmed);
       return '';
     });
+    re.lastIndex = 0;
   };
 
   for (let i = 0; i < DEFAULT_VOLATILE_BLOCK_PATTERNS.length; i++) {
@@ -293,16 +295,14 @@ export function toRadixUnits(tokens, chunkSize = DEFAULT_CHUNK_SIZE) {
  * Preserves head lines, critical diagnostic/error lines, and tail lines within budget,
  * guaranteeing byte-identical output for identical inputs across re-evaluations.
  */
-export function compactToolOutputDeterministic(
-  rawOutput,
-  {
+export function compactToolOutputDeterministic(rawOutput, options = {}) {
+  const {
     maxChars = 2048,
     headLines = 12,
     tailLines = 12,
     maxDiagnosticLines = 24,
     spoolPath = null,
-  } = {},
-) {
+  } = options && typeof options === 'object' ? options : {};
   const normalized = normalizeLineEndings(rawOutput);
   const budget = Math.max(128, parsePositiveInt(maxChars, 2048));
   const safeHeadLines = parseNonNegativeInt(headLines, 12);
@@ -470,12 +470,13 @@ export class WriteOnceToolCompactor {
  * (preventing Qwen4 Jinja template `"Reasoning effort is set to <level>"` prefix invalidation).
  */
 export class SessionPrefixGuard {
-  constructor({
-    throwOnViolation = false,
-    defaultReasoningEffort = 'high',
-    maxSessions = DEFAULT_MAX_SESSIONS,
-    maxViolationsPerSession = DEFAULT_MAX_VIOLATIONS_PER_SESSION,
-  } = {}) {
+  constructor(options = {}) {
+    const {
+      throwOnViolation = false,
+      defaultReasoningEffort = 'high',
+      maxSessions = DEFAULT_MAX_SESSIONS,
+      maxViolationsPerSession = DEFAULT_MAX_VIOLATIONS_PER_SESSION,
+    } = options && typeof options === 'object' ? options : {};
     this._throwOnViolation = Boolean(throwOnViolation);
     this._defaultReasoningEffort = String(defaultReasoningEffort).trim().toLowerCase() || 'high';
     this._maxSessions = parsePositiveInt(maxSessions, DEFAULT_MAX_SESSIONS);
@@ -525,7 +526,7 @@ export class SessionPrefixGuard {
       });
     }
     out.preserve_thinking = true;
-    if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object') {
+    if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
       out.chat_template_kwargs = {
         ...out.chat_template_kwargs,
         preserve_thinking: true,

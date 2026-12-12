@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cstdio>
@@ -35,41 +36,37 @@ namespace {
 constexpr uint64_t kAllocGranule = 2ull << 20;
 constexpr uint64_t kSmallAlloc = 1ull << 20;
 uint64_t alloc_bytes(uint64_t bytes) {
-    return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
+    if (bytes < kSmallAlloc) return bytes;
+    if (bytes > (std::numeric_limits<uint64_t>::max)() - (kAllocGranule - 1)) return bytes;
+    return (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
 
-// Opt-in Qwen4-27B Dense 100%-VRAM fast-path guard (strictly default OFF => zero behavior change).
+// Opt-in Qwen4-27B Dense 100%-VRAM fast-path guard (strictly default OFF => zero behavior change; dynamic env check).
 bool qwen4_27b_dense_vram_guard_enabled() noexcept {
-    static const bool enabled = []() noexcept {
-        if (qwen4_27b_dense_planner_enabled()) return true;
-        const char* raw = std::getenv("STRATA_PR18_PACK");
-        if (raw == nullptr || raw[0] == '\0') return false;
-        auto eq_ci = [](const char* a, const char* b) noexcept {
-            while (*a && *b) {
-                if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) return false;
-                ++a; ++b;
-            }
-            return *a == '\0' && *b == '\0';
-        };
-        return eq_ci(raw, "gold") || eq_ci(raw, "silver");
-    }();
-    return enabled;
+    if (qwen4_27b_dense_planner_enabled()) return true;
+    const char* raw = std::getenv("STRATA_PR18_PACK");
+    if (raw == nullptr || raw[0] == '\0') return false;
+    auto eq_ci = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) return false;
+            ++a; ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return eq_ci(raw, "gold") || eq_ci(raw, "silver");
 }
 
 double qwen4_27b_safe_hip_cap_mib() noexcept {
-    static const double cap_mib = []() noexcept {
-        const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
-        if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
-        if (cap_env != nullptr && cap_env[0] != '\0') {
-            char* end = nullptr;
-            const unsigned long long mib = std::strtoull(cap_env, &end, 10);
-            if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
-                return static_cast<double>(mib);
-            }
+    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
+    if (cap_env != nullptr && cap_env[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(cap_env, &end, 10);
+        if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
+            return static_cast<double>(mib);
         }
-        return kQwen427BDenseSafeHipCapMiB;
-    }();
-    return cap_mib;
+    }
+    return kQwen427BDenseSafeHipCapMiB;
 }
 
 constexpr bool is_forbidden_iq2_gguf_type(uint32_t gguf_type) noexcept {
@@ -86,53 +83,55 @@ bool in_range(const std::string& name) {
 bool hc_q8_env() {
     // STRATA_HC_Q8: 1 = on (the GGUF's own Q8_0 projections, or - a bf16 pack - a Q8_0 copy quantized at load); 0 = off;
     // unset / auto = on for gfx12 (RDNA4: the R9700 decode +2.5 to +4%, KL 0.0003-0.0010 over its noise floor) unless
-    // STRATA_GFX12_DEFAULTS=0; also on for gfx1151 (Strix Halo, STRATA_HC_Q8=0 turns it off), off elsewhere
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_HC_Q8");
-        if (v != nullptr && v[0] == '1') return true;
-        if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
+    // STRATA_GFX12_DEFAULTS=0; also on for gfx1151 (Strix Halo, STRATA_HC_Q8=0 turns it off), off elsewhere.
+    // Evaluated dynamically so STRATA_HC_Q8=0 / apply_hc_q8_default() always take effect.
+    const char* v = std::getenv("STRATA_HC_Q8");
+    if (v != nullptr && v[0] == '1') return true;
+    if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
 #if defined(STRATA_USE_HIP)
-        int dev = 0;
-        cudaDeviceProp p{};
-        const bool has_prop = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
-        (void) cudaGetLastError();
-        if (!has_prop) return false;
-        // Strix Halo (gfx1151): on by default (decode +9.5%, json/code/tool/chat/agent +7.9..+10.7%); the answers differ in
-        // near-tie tokens by about the size of the engine's own CPU-vs-GPU expert rounding (docs/AMD_HIP.md);
-        // STRATA_HC_Q8=0 keeps the bf16 read
-        if (strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName)) {
+    static std::atomic<bool> logged{false};
+    int dev = 0;
+    cudaDeviceProp p{};
+    const bool has_prop = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+    (void) cudaGetLastError();
+    if (!has_prop) return false;
+    // Strix Halo (gfx1151): on by default (decode +9.5%, json/code/tool/chat/agent +7.9..+10.7%); the answers differ in
+    // near-tie tokens by about the size of the engine's own CPU-vs-GPU expert rounding (docs/AMD_HIP.md);
+    // STRATA_HC_Q8=0 keeps the bf16 read
+    if (strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName)) {
+        if (!logged.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata: Strix Halo (gfx1151): 8-bit hyper-connection weights are on (decode about 9%% faster, "
                                  "answers can differ in near-tie tokens); STRATA_HC_Q8=0 keeps the bf16 read\n");
-            return true;
-        }
-        // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102): Q8_0 hyper-connection projections halve verify HC memory traffic
-        if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026()) &&
-            !p.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName)) {
+        return true;
+    }
+    // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102): Q8_0 hyper-connection projections halve verify HC memory traffic
+    if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026()) &&
+        !p.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName)) {
+        if (!logged.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
                                  "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
-            return true;
-        }
-        const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
-        if (d != nullptr && d[0] == '0') return false;
-        const bool g12 = strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
-        if (g12) std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
-                                      "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
-        return g12;
+        return true;
+    }
+    const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
+    if (d != nullptr && d[0] == '0') return false;
+    const bool g12 = strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+    if (g12 && !logged.exchange(true, std::memory_order_relaxed))
+        std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
+                             "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
+    return g12;
 #else
-        return false;
+    return false;
 #endif
-    }();
-    return on;
 }
 // STRATA_HC_Q8_ALL_STAGES=1: the Q8_0 hyper-connection rows of every layer are copied to every stage (the behaviour before #3559)
 bool hc_q8_stage_local() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_ALL_STAGES"); return !(v != nullptr && v[0] == '1'); }();
-    return on;
+    const char* v = std::getenv("STRATA_HC_Q8_ALL_STAGES");
+    return !(v != nullptr && v[0] == '1');
 }
 // STRATA_HC_Q8_INJECT=1: the F32 inject rows get a Q8_0 copy too (S25)
 bool hc_q8_inject_env() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_HC_Q8_INJECT");
+    return v != nullptr && v[0] == '1';
 }
 bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
@@ -166,10 +165,14 @@ uint16_t half_bits(float f) {
     return (uint16_t) (sign | h);
 }
 void q8_0_of_into(const float* x, uint64_t n, std::vector<uint8_t>& out) {
+    if (!x || n < 32) { out.clear(); return; }
     out.resize((size_t) (n / 32 * 34));
     for (uint64_t b = 0; b < n / 32; ++b) {
         float amax = 0.0f;
-        for (int j = 0; j < 32; ++j) amax = (std::max)(amax, std::fabs(x[b * 32 + j]));
+        for (int j = 0; j < 32; ++j) {
+            const float ax = std::fabs(x[b * 32 + j]);
+            if (std::isfinite(ax) && ax > amax) amax = ax;
+        }
         const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
         uint8_t* o = out.data() + b * 34;
         const uint16_t hb = half_bits(d);
@@ -183,6 +186,7 @@ void q8_0_of_into(const float* x, uint64_t n, std::vector<uint8_t>& out) {
 }
 // A bf16 matrix (the pack file's values) as Q8_0, ggml's reference rounding; the blocks are independent, so a few threads
 void q8_0_of_bf16_into(const uint16_t* x, uint64_t n, std::vector<uint8_t>& out) {
+    if (!x || n < 32) { out.clear(); return; }
     out.resize((size_t) (n / 32 * 34));
     const uint64_t nb = n / 32;
     auto work = [&](uint64_t b0, uint64_t b1) {
@@ -191,7 +195,8 @@ void q8_0_of_bf16_into(const uint16_t* x, uint64_t n, std::vector<uint8_t>& out)
             for (int j = 0; j < 32; ++j) {
                 const uint32_t u = (uint32_t) x[b * 32 + j] << 16;
                 std::memcpy(&v[j], &u, 4);
-                amax = (std::max)(amax, std::fabs(v[j]));
+                const float ax = std::fabs(v[j]);
+                if (std::isfinite(ax) && ax > amax) amax = ax;
             }
             const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
             uint8_t* o = out.data() + b * 34;
@@ -328,7 +333,9 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 if (name.rfind("blk.", 0) != 0 || !in_stage(name) || !hc_q8_name(name) || hc_seen.count(name) ||
                     !(name.ends_with("_down.weight") || name.ends_with("_up.weight")))
                     continue;
-                if (ref.ne0 % 32 == 0 && ref.elements == ref.ne0 * ref.ne1) total += alloc_bytes((uint64_t) ref.elements / 32 * 34);
+                if (ref.ne0 > 0 && ref.ne1 > 0 && ref.ne0 <= (std::numeric_limits<int64_t>::max)() / ref.ne1 &&
+                    ref.ne0 % 32 == 0 && ref.elements == ref.ne0 * ref.ne1)
+                    total += alloc_bytes((uint64_t) ref.elements / 32 * 34);
             }
         out = total;
         return true;
@@ -474,6 +481,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             // Validate every directory span, including tensors we do not upload:
             // an ignored tensor must not overlap the native matrix that follows it.
+            if (gguf.file_size() < gguf.data_start()) {
+                err = "native dense: truncated GGUF header"; return false;
+            }
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
                 int block_elements = 0, block_bytes = 0;
@@ -520,6 +530,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
                     q8_0_of_bf16_into((const uint16_t*) gguf.tensor_data(tensor), n, q8_buf);
+                    if (!check_dense_vram_guard(alloc_bytes(q8_buf.size()), tensor.name)) return false;
                     void* allocation = nullptr;
                     auto status = cudaMalloc(&allocation, q8_buf.size());
                     DevicePtr data(allocation);
@@ -673,7 +684,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
-                if (ref.ne0 % 32 != 0 || ref.elements != ref.ne0 * ref.ne1 || (!skipped && ref.bytes != (uint64_t) ref.elements * 2)) {
+                if (ref.ne0 <= 0 || ref.ne1 <= 0 || ref.ne0 > (std::numeric_limits<int64_t>::max)() / ref.ne1 ||
+                    ref.ne0 % 32 != 0 || ref.elements != ref.ne0 * ref.ne1 || (!skipped && ref.bytes != (uint64_t) ref.elements * 2)) {
                     err = "native dense (STRATA_HC_Q8): " + name + " is not a bf16 matrix"; return false;
                 }
                 const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
@@ -704,7 +716,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             for (const auto& [name, ref] : table.table_)
                 if (ref.hc_q8 != nullptr && ref.data == nullptr) elems = (std::max)(elems, (uint64_t) ref.elements);
             int dev = 0;
-            if (elems != 0 && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_hc_scratch[dev][0][0] == nullptr) {
+            if (elems != 0 && elems <= (std::numeric_limits<size_t>::max)() / 2 &&
+                cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && g_hc_scratch[dev][0][0] == nullptr) {
                 for (int c = 0; c < 2; ++c)
                     for (int i = 0; i < 2; ++i) {
                         void* b = nullptr;
@@ -806,11 +819,12 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
 
 const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int slot, int cls) {
     if (w.data != nullptr) return (const uint16_t*) w.data;
-    if (w.hc_q8 == nullptr) return nullptr;
+    if (w.hc_q8 == nullptr || w.elements <= 0 || w.elements % 32 != 0) return nullptr;
     // the device's scratch (allocated at load, one pair per device): the prompt path and the single-token read run one
     // after the other on a device, and each use is stream-ordered after the previous GEMM that read the slot
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+    if (dev < 0 || dev >= 64 || slot < 0 || slot > 1 || cls < 0 || cls > 1) return nullptr;
     void* buf = g_hc_scratch[dev][cls][slot];
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
@@ -821,7 +835,9 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
 
 void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     int dev = 0;
-    if (cls != 0 || slot < 0 || slot > 1 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_hc_ev[dev][slot] == nullptr) return;
+    if (cls != 0 || slot < 0 || slot > 1) return;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    if (dev < 0 || dev >= 64 || g_hc_ev[dev][slot] == nullptr) return;
     cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream);
     g_hc_ev_set[dev][slot] = true;
 }

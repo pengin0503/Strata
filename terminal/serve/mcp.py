@@ -34,7 +34,6 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -106,6 +105,8 @@ def _session_gone_text(body: str) -> bool:
 
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
     """Wait for a response, checking the chat's stop button and the deadline a few times a second."""
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        timeout = DEFAULTS["timeout_s"]
     deadline = time.monotonic() + timeout
     while not slot.done.wait(0.05):
         if cancel is not None and cancel.is_set():
@@ -138,8 +139,12 @@ class StdioTransport:
         self.next_id = 0
         self.stderr = collections.deque(maxlen=40)       # its last log lines, for the error message when it fails
         self.protocol = PROTOCOL
+        self.ended = False
 
     def start(self):
+        if self.proc is not None:
+            self.close()
+        self.ended = False
         env = dict(os.environ)
         env.update({str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()})
         command = str(self.cfg["command"])
@@ -172,7 +177,10 @@ class StdioTransport:
             return
 
     def _read_stderr(self):
-        for raw in self._lines(self.proc.stderr):
+        p = self.proc
+        if p is None or p.stderr is None:
+            return
+        for raw in self._lines(p.stderr):
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
                 self.stderr.append(line)
@@ -180,7 +188,11 @@ class StdioTransport:
                     print(f"[mcp {self.name}] {line}", flush=True)
 
     def _read(self):
-        for raw in self._lines(self.proc.stdout):
+        p = self.proc
+        if p is None or p.stdout is None:
+            self.ended = True
+            return
+        for raw in self._lines(p.stdout):
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
@@ -196,7 +208,7 @@ class StdioTransport:
         # the server's last log line says why it stopped: let the stderr reader take it first (the pipe closes with
         # the process), or the error raced it and said only "the server stopped"
         self._err_reader.join(1.0)
-        code = self.proc.poll()
+        code = p.poll()
         err = McpError(f"the server stopped{f' (exit code {code})' if code is not None else ''}{self._tail()}")
         with self.lock:
             slots, self.pending = list(self.pending.values()), {}
@@ -226,11 +238,14 @@ class StdioTransport:
             slot.done.set()
 
     def _send(self, msg: dict):
+        p = self.proc
+        if p is None or p.stdin is None:
+            raise McpError(f"the server stopped{self._tail()}")
         data = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
             with self.write_lock:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
+                p.stdin.write(data)
+                p.stdin.flush()
         except (OSError, ValueError):
             raise McpError(f"the server stopped{self._tail()}") from None
 
@@ -262,19 +277,22 @@ class StdioTransport:
         p = self.proc
         if p is None:
             return
-        try:
-            p.stdin.close()
-        except OSError:
-            pass
+        self.proc = None
+        if p.stdin is not None:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
         try:
             p.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self._kill_tree(p)
         for f in (p.stdout, p.stderr):
-            try:
-                f.close()
-            except OSError:
-                pass
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
 
     @staticmethod
     def _kill_tree(p):
@@ -435,7 +453,13 @@ class HttpTransport:
             return
         try:                                             # end the session on the server (it may not allow that)
             req = urllib.request.Request(self.url, headers=self._headers(), method="DELETE")
-            urllib.request.urlopen(req, timeout=3).close()
+            with urllib.request.urlopen(req, timeout=3):
+                pass
+        except urllib.error.HTTPError as e:
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
         except (OSError, ValueError):
             pass
 
@@ -567,6 +591,8 @@ def result_text(result: dict) -> str:
 
 def cache_images(result, directory):
     """Keep raster tool outputs outside chat history; never expose arbitrary tool paths."""
+    if not isinstance(result, dict):
+        return []
     images = []
     directory = Path(directory)
     types = {"image/png": ("png", b"\x89PNG\r\n\x1a\n"), "image/jpeg": ("jpg", b"\xff\xd8\xff"),
@@ -654,7 +680,9 @@ class McpHub:
         for name, (s, tool) in self.routes().items():
             if name in exclude:
                 continue
-            t = next(x for x in s.tools if x["name"] == tool)
+            t = next((x for x in list(s.tools) if isinstance(x, dict) and x.get("name") == tool), None)
+            if t is None:
+                continue
             schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
             out.append({"name": name, "description": str(t.get("description") or t.get("title") or ""),
                         "parameters": schema or {"type": "object", "properties": {}}})
@@ -808,6 +836,8 @@ if __name__ == "__main__":                               # python -m serve.mcp c
                           sys.argv[2] if len(sys.argv) > 2 else None)
     if hub is None:
         sys.exit("no MCP servers configured")
-    hub.start(wait=True)
-    print(json.dumps(hub.status(), indent=1))
-    hub.close()
+    try:
+        hub.start(wait=True)
+        print(json.dumps(hub.status(), indent=1))
+    finally:
+        hub.close()

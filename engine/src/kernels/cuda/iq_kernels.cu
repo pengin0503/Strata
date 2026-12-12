@@ -5,6 +5,9 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#if !defined(__HIP_PLATFORM_AMD__)
+#include "strata/kernels/nvfp4_decode_sm120.hpp"
+#endif
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -14,7 +17,9 @@
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
+#endif
 #include "s26_tsum.cuh"
 
 #include <cuda_fp16.h>
@@ -25,6 +30,9 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels requires Wave32 on RX 7
 #endif
 
 #ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_HIP_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
 // WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
 #define STRATA_HIP_LDS_BARRIER()                                        \
     do {                                                                \
@@ -33,6 +41,9 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels requires Wave32 on RX 7
         __builtin_amdgcn_s_barrier();                                   \
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
     } while (0)
+#else
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 #endif
 
 #define GGML_COMMON_DECL_CUDA
@@ -131,7 +142,12 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 }
 
 namespace {
-__global__ void __launch_bounds__(32, 4) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(32, 4) embed_rows_kernel(
+#else
+__global__ void __launch_bounds__(32) embed_rows_kernel(
+#endif
+int ty, const uint8_t* __restrict__ table, size_t row_bytes,
                                   const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
     const int t = blockIdx.y;
     const int64_t b = blockIdx.x;
@@ -206,6 +222,7 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
 
 const float* hadamard_device_signs(const float* host, int width) {
     if (host == nullptr || width <= 0) return nullptr;
+#if defined(__HIP_PLATFORM_AMD__)
     // Lock-free atomic fast-path for repeated lookups on single-GPU RX 7800 XT (gfx1101)
     static std::atomic<const float*> last_host{nullptr};
     static std::atomic<int> last_width{0};
@@ -215,6 +232,7 @@ const float* hadamard_device_signs(const float* host, int width) {
         float* fast_d = last_dev_ptr.load(std::memory_order_acquire);
         if (fast_d != nullptr) return fast_d;
     }
+#endif
     static std::mutex mu;
     static std::map<std::tuple<int, const float*, int>, float*> table;   // (device, host vector, width)
     int dev = 0;
@@ -228,11 +246,13 @@ const float* hadamard_device_signs(const float* host, int width) {
             std::exit(1);
         }
     }
+#if defined(__HIP_PLATFORM_AMD__)
     if (dev == 0) {
         last_dev_ptr.store(d, std::memory_order_release);
         last_width.store(width, std::memory_order_relaxed);
         last_host.store(host, std::memory_order_release);
     }
+#endif
     return d;
 }
 
@@ -353,6 +373,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+#if !defined(__HIP_PLATFORM_AMD__)
+    // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
+    // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
+    if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
+        nvfp4_decode_sm120_available()) {
+        const size_t f0 = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
+        const size_t fa0 = (f0 + 255) & ~(size_t) 255;
+        void* hq_ptr = (uint8_t*) scratch + 3 * fa0;
+        if (nvfp4_decode_sm120_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                       cap_groups, cap_entries, x_q8_1, hq_ptr, out, stream)) {
+            return;
+        }
+    }
+#endif
     // (OWN-I8: this fallback no longer hands its calls to native_expert_i8: that kernel reads its own activation image, native_expert_i8_quantize's, and this call's rows are q8_1
     //  blocks.  The prompt path's MMQ groups, where the kernel was measured, quantize the image themselves.)
     cudaStream_t s = (cudaStream_t) stream;

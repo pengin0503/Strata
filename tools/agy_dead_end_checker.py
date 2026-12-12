@@ -203,7 +203,6 @@ DEAD_END_REGISTRY: Final[tuple[DeadEndRule, ...]] = (
         canonical_name="MAX_T=8 / lm_head_lora_proj_b_kernel MAX_T=8",
         patterns=(
             _compile(r"(?<![A-Z0-9_])MAX_T\s*=\s*8(?![A-Z0-9_])"),
-            _compile(r"\blm_head_lora_proj_b_kernel\b.*\bMAX_T\s*=\s*8\b"),
         ),
         scope="all-os",
         prior_evidence=(
@@ -259,7 +258,8 @@ DEAD_END_REGISTRY: Final[tuple[DeadEndRule, ...]] = (
 
 def detect_repo_root(start: Path | None = None) -> Path:
     """Auto-detect the Strata repository root by walking upward from this script."""
-    origin = (start or Path(__file__).resolve()).resolve()
+    script_path = Path(__file__).resolve()
+    origin = start.resolve() if start is not None else script_path
     search_dirs = [origin] if origin.is_dir() else [origin.parent]
     search_dirs.extend(search_dirs[0].parents)
 
@@ -269,9 +269,8 @@ def detect_repo_root(start: Path | None = None) -> Path:
         ).is_file():
             return candidate
 
-    script_parent = Path(__file__).resolve().parent
-    if script_parent.name == "tools":
-        return script_parent.parent
+    if script_path.parent.name == "tools":
+        return script_path.parent.parent
     return Path.cwd()
 
 
@@ -281,20 +280,11 @@ def _extract_search_tokens(target: str) -> tuple[str, ...]:
     if not cleaned:
         return ()
 
-    tokens: list[str] = [cleaned]
     if "=" in cleaned:
         key = cleaned.split("=", 1)[0].strip()
         if len(key) >= 4 and key.lower() != cleaned.lower():
-            tokens.append(key)
-
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for tok in tokens:
-        low = tok.lower()
-        if low not in seen:
-            seen.add(low)
-            deduped.append(tok)
-    return tuple(deduped)
+            return (cleaned, key)
+    return (cleaned,)
 
 
 def scan_repo_ledgers(
@@ -304,6 +294,8 @@ def scan_repo_ledgers(
     max_hits: int = MAX_LEDGER_HITS,
 ) -> tuple[LedgerHit, ...]:
     """Scan known ledger files for additional keyword hits (graceful if missing)."""
+    if max_hits <= 0:
+        return ()
     tokens = _extract_search_tokens(target)
     if not tokens:
         return ()
@@ -315,27 +307,26 @@ def scan_repo_ledgers(
         full_path = repo_root / rel_path
         if not full_path.is_file():
             continue
+        rel_posix = rel_path.as_posix()
         try:
-            text = full_path.read_text(encoding="utf-8", errors="replace")
+            with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    lowered_line = raw_line.lower()
+                    if any(tok in lowered_line for tok in lowered_tokens):
+                        snippet = " ".join(raw_line.strip().split())
+                        if len(snippet) > MAX_SNIPPET_LEN:
+                            snippet = snippet[: MAX_SNIPPET_LEN - 3] + "..."
+                        hits.append(
+                            LedgerHit(
+                                file=rel_posix,
+                                line=line_no,
+                                snippet=snippet,
+                            )
+                        )
+                        if len(hits) >= max_hits:
+                            return tuple(hits)
         except OSError:
             continue
-
-        rel_posix = rel_path.as_posix()
-        for line_no, raw_line in enumerate(text.splitlines(), start=1):
-            lowered_line = raw_line.lower()
-            if any(tok in lowered_line for tok in lowered_tokens):
-                snippet = " ".join(raw_line.strip().split())
-                if len(snippet) > MAX_SNIPPET_LEN:
-                    snippet = snippet[: MAX_SNIPPET_LEN - 3] + "..."
-                hits.append(
-                    LedgerHit(
-                        file=rel_posix,
-                        line=line_no,
-                        snippet=snippet,
-                    )
-                )
-                if len(hits) >= max_hits:
-                    return tuple(hits)
 
     return tuple(hits)
 

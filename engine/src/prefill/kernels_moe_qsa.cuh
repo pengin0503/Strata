@@ -1,12 +1,16 @@
 // Split module from engine/src/prefill/kernels.cu: MoE, QSA, KV-append, cast, and GR-upmix kernels.
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
+// Supports AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+).
 #pragma once
 
 __device__ __forceinline__ void qsa_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 // ---------------------------------------------------------------- MoE
@@ -272,7 +276,9 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
     // square) is another rounding than the sum of two rounded squares; hip_qsa_nr_parity found it on gfx1151, and __fmul_rn
     // does not stop it: it compiles to the same v_fmac).
     float ss = x * x;
+#if defined(__HIP_DEVICE_COMPILE__)
     asm volatile("" : "+v"(ss));
+#endif
     const float sc = rsqrtf(block_sum(ss, sh) / (float) dim + eps);
     if (tid < dim) sv[tid] = sc * x * w[tid];
     qsa_lds_barrier();
@@ -355,7 +361,11 @@ __global__ void __launch_bounds__(64, 8) kv_append_kernel(const float* __restric
 }
 __global__ void __launch_bounds__(256, 4) to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = hf_sat(x[i]);
+#if defined(__HIPCC__)
+        y[i] = hf_sat(x[i]);   // saturated and counted like every other FP16 image (the hc / embedding image on gfx103x)
+#else
+        y[i] = hf(x[i]);       // CUDA: as it was
+#endif
 }
 __global__ void __launch_bounds__(256, 4) round_f16_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
@@ -376,10 +386,15 @@ __global__ void __launch_bounds__(256, 4) to_bf16_kernel(const float* __restrict
 // lo16 and w_up tiles staged in LDS), and each lane already holds the 4 streams' values of its (token, column) - the
 // mix (x_c = R * rs * w, sum of x_c * sigmoid(gated_c), / 4) runs in registers, in gr_mix_r_kernel's order.  The
 // GEMM sums K in another order than hipBLASLt: rounding-level, hence opt-in and quality-gated.
+#if defined(__HIPCC__)
 typedef __bf16 um_b16 __attribute__((ext_vector_type(16)));
 typedef float um_f8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     return pf_wmma_bf16_w32(a, b, c);
+#else
+    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
+#endif
 }
 constexpr int UM_T = 256, UM_D = 16, UM_LD = LR + 8;   // a block: 256 tokens x 16 columns x the 4 streams
 __device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 bytes, 16-byte aligned)
@@ -392,7 +407,11 @@ __device__ __forceinline__ um_b16 um_frag(const uint16_t* p) {   // 16 BF16 (32 
 // a BF16 value is exact in FP16 above 6e-5).  FP32 accumulate, same K order as the BF16 kernel.
 typedef _Float16 um_h16 __attribute__((ext_vector_type(16)));
 __device__ __forceinline__ um_f8 um_wmma_h(um_h16 a, um_h16 b, um_f8 c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
+#endif
 }
 __device__ __forceinline__ um_h16 um_frag_h(const uint16_t* p) {   // 16 FP16 (32 bytes, 16-byte aligned)
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
@@ -471,3 +490,124 @@ __global__ void __launch_bounds__(512) gr_upmix_kernel(const uint16_t* __restric
         if (mixed_h) mixed_h[t * N + d] = hf(s);
     }
 }
+#endif
+#if !defined(__HIPCC__)
+// S23 on CUDA (sm_80+ / sm_86; opt-in STRATA_HC_UPMIX=1): hyper-connection read up-projection + gr_mix_r epilogue.
+constexpr int UC_BM = 128, UC_BD = 32;   // tokens, columns a stream
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800   // cp.async, bf16 mma: the kernel is empty before sm_80
+constexpr int UC_KC = 32, UC_LD = UC_KC + 8;   // k a slice, a staged row
+__device__ __forceinline__ void uc_pf_l2(const float* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+__device__ __forceinline__ void uc_cp16(void* s, const void* g) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(s)), "l"(g));
+}
+__device__ __forceinline__ void uc_ldm4(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned) __cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+__global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
+                                                              const uint16_t* __restrict__ wu,
+                                                              const float* __restrict__ R, const float* __restrict__ rs,
+                                                              const float* __restrict__ w, float* __restrict__ mixed,
+                                                              uint16_t* __restrict__ mixed16,
+                                                              uint16_t* __restrict__ mixed_h,
+                                                              int64_t T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t sA[2][UC_BM][UC_LD];
+    __shared__ __align__(16) uint16_t sB[2][HC * UC_BD][UC_LD];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
+    const int d0 = blockIdx.x * UC_BD;
+    for (int i = tid; i < UC_BM * HC; i += 256) {
+        const int64_t t = t0 + i / HC;
+        if (t < T) uc_pf_l2(R + t * D + (i % HC) * N + d0);
+    }
+    auto stage = [&](int kc, int buf) {
+        for (int i = tid; i < UC_BM * (UC_KC / 8); i += 256) {
+            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+            const int64_t t = t0 + r < T ? t0 + r : T - 1;
+            uc_cp16(&sA[buf][r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
+        }
+        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
+            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+            uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N + d0 + r % UC_BD) * LR + kc * UC_KC + q * 8);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float acc[2][HC][2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+#pragma unroll
+            for (int s = 0; s < 2; ++s)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[mt][c][s][i] = 0.0f;
+    constexpr int NK = LR / UC_KC;
+    stage(0, 0);
+    for (int kc = 0; kc < NK; ++kc) {
+        const int buf = kc & 1;
+        if (kc + 1 < NK) {
+            stage(kc + 1, buf ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < UC_KC / 16; ++ks) {
+            unsigned a[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sA[buf][wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                unsigned b[4];
+                uc_ldm4(b, &sB[buf][c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
+                    uc_mma(acc[mt][c][1], a[mt], b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int64_t t = t0 + wm * 32 + mt * 16 + (lane >> 2) + h * 8;
+            if (t >= T) continue;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int d = d0 + wn * 16 + s * 8 + (lane & 3) * 2;
+                float sm[2] = {0.0f, 0.0f};
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    const float2 r2 = *reinterpret_cast<const float2*>(R + t * D + c * N + d);
+                    const float2 w2 = *reinterpret_cast<const float2*>(w + c * N + d);
+                    const float rsc = rs[t * HC + c];
+                    const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;
+                    sm[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), sm[0]);
+                    sm[1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), sm[1]);
+                }
+                sm[0] /= (float) HC;
+                sm[1] /= (float) HC;
+                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed16)
+                    *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
+                        (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);
+                if (mixed_h)
+                    *reinterpret_cast<uint32_t*>(mixed_h + t * N + d) = (uint32_t) hf(sm[0]) | ((uint32_t) hf(sm[1]) << 16);
+            }
+        }
+#endif
+}
+#endif

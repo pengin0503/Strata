@@ -4,20 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import mmap
 import os
-import platform
 import re
-import signal
 import struct
 import subprocess
 import sys
 import tempfile
-import threading
-import unicodedata
 from pathlib import Path
-from typing import Iterator, Protocol
 from strata_control import engine_component
-from strata_control import reader_room
 from strata_control import gpu_roles
 
 from serve.server_parts.base import ENGINE_SILENCE_S
@@ -199,9 +194,11 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
-        b = p.resolve().parents[2] / rel
-        if b.is_file():
-            return str(b)
+        parents = p.resolve().parents
+        if len(parents) > 2:
+            b = parents[2] / rel
+            if b.is_file():
+                return str(b)
     return exe
 
 
@@ -252,7 +249,7 @@ def layer_split_value(cfg: dict) -> str:
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in (cfg.get("args") or ())
 
 
 def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:
@@ -261,7 +258,7 @@ def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> s
     try:
         from strata_control import custom_models, own_path_fit
         fit = custom_models.own_path_inputs(cfg) or own_path_fit.from_model_name(cfg.get("model_name"))      # a custom build: the closest published size's rule
-        if not fit or not vram_mib or "--max-context" not in args:
+        if not fit or vram_mib is None or isinstance(vram_mib, bool) or not math.isfinite(float(vram_mib)) or float(vram_mib) <= 0 or "--max-context" not in args:
             return None
         ctx = int(args[args.index("--max-context") + 1])
         return own_path_fit.warning(fit, float(vram_mib) / 1024, ctx, own_path_fit.MENU)
@@ -289,8 +286,9 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     if cfg.get("split_engine_note") and "--batch" in args:
         # the all-cards split engine: its run config carries --batch N (its lanes); "parallel" (the Terminal's --parallel, the app's Concurrent requests) sets N
         n = cfg.get("parallel")
-        if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
-            args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
+        idx = args.index("--batch") + 1
+        if isinstance(n, int) and not isinstance(n, bool) and n >= 1 and idx < len(args):
+            args[idx] = str(min(n, SPLIT_MAX_LANES))
         return []
     if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
         # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
@@ -399,7 +397,6 @@ _engine_texts: dict = {}
 
 def engine_has_text(exe: str, needle: bytes) -> bool | None:
     """Does the engine program contain `needle` (an option it knows)?  None when it cannot be read.  Read once per path, size and time."""
-    import mmap
     try:
         st = os.stat(exe)
     except (OSError, ValueError):
@@ -466,8 +463,12 @@ def hip_speed_scores(indices: list[int], root: str = "/sys/class/kfd/kfd/topolog
     cards = []
     for n in nodes:
         try:
-            with open(os.path.join(root, str(n), "properties")) as fh:
-                props = dict(line.split() for line in fh if len(line.split()) == 2)
+            props: dict[str, str] = {}
+            with open(os.path.join(root, str(n), "properties"), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) == 2:
+                        props[parts[0]] = parts[1]
             simd, clk = int(props.get("simd_count", 0)), int(props.get("max_engine_clk_fcompute", 0))
         except (OSError, ValueError):
             continue
@@ -499,7 +500,10 @@ def parse_hip_devices(text: str) -> list[dict]:
             continue
         a = re.match(r"arch\s+(gfx[0-9a-f]+)\s*,\s*([\d.]+)\s*GiB(.*)$", s)
         if a and not found[-1]["arch"]:
-            vram_gb = float(a.group(2))
+            try:
+                vram_gb = float(a.group(2))
+            except ValueError:
+                vram_gb = 0.0
             found[-1]["arch"], found[-1]["vram_gb"] = a.group(1), (vram_gb if math.isfinite(vram_gb) else 0.0)
             found[-1]["integrated"] = "integrated" in a.group(3)      # a newer engine says so itself
         elif s.startswith("cannot run:"):
@@ -624,7 +628,19 @@ def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict
         if cards is None:
             r = _run_cmd_reaped(["nvidia-smi", "--query-gpu=index,compute_cap", "--format=csv,noheader"],
                                 errors="replace", timeout=10)
-            cards = {int(i): int(round(float(c) * 10)) for i, c in (ln.split(",") for ln in (r.stdout or "").strip().splitlines())}
+            if r.returncode != 0:
+                return None
+            cards = {}
+            for ln in (r.stdout or "").strip().splitlines():
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) == 2:
+                    try:
+                        idx = int(parts[0])
+                        cap = float(parts[1])
+                    except (ValueError, OverflowError):
+                        continue
+                    if math.isfinite(cap):
+                        cards[idx] = int(round(cap * 10))
         used = gpu_list(cfg) or sorted(cards)
         miss = sorted({cards[i] for i in used if i in cards and cards[i] not in archs and not (built.get("ptx") and cards[i] > max(archs))})
         if not miss:

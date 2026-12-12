@@ -3,12 +3,9 @@
 namespace {
 bool mtp_hip_graph_disabled() {
     // MTP's 1-layer graph is safe and fast on ROCm 10.2 / gfx1101 (RX 7800 XT).
-    // Only disable via explicit opt-in STRATA_MTP_HIP_GRAPH=0 (do not inherit STRATA_HIP_GRAPH=0).
-    static const bool disabled = [] {
-        const char* v = std::getenv("STRATA_MTP_HIP_GRAPH");
-        return v != nullptr && v[0] == '0' && v[1] == '\0';
-    }();
-    return disabled;
+    // Evaluated dynamically: only disable via explicit opt-in STRATA_MTP_HIP_GRAPH=0 (do not inherit STRATA_HIP_GRAPH=0).
+    const char* v = std::getenv("STRATA_MTP_HIP_GRAPH");
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 thread_local bool g_mtp_eager_run = false;
 struct ScopedMtpEager {
@@ -31,6 +28,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed
         return false;
     }
+    if (exec) cudaGraphExecDestroy(exec);
     exec = got;
     mtp_list_nodes(graph, what);
     cudaGraphDestroy(graph);
@@ -42,6 +40,7 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
 }  // namespace
 
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    if (T < 1 || T > max_t_ || T >= 9) { err = "mtp: prefill T out of range"; return false; }
     const bool eager = mtp_hip_graph_disabled();
     if (eager && !g_mtp_eager_run) return true;
     if (!eager && prefill_exec_[T]) return true;
@@ -56,6 +55,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    if (T < 1 || T > max_t_ || T >= 9) { err = "mtp: prefill T out of range"; return false; }
     const bool eager = mtp_hip_graph_disabled();
     if (eager && !g_mtp_eager_run) return true;
     if (!eager && prefill_dev_exec_[T]) return true;
@@ -66,6 +66,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
+    if (T < 1 || T > max_t_ || T >= 9) { err = "mtp: round T out of range"; return false; }
     const bool eager = mtp_hip_graph_disabled();
     if (eager && !g_mtp_eager_run) return true;
     cudaGraphExec_t& exec = coupled ? round_exec_c_[T] : round_exec_[T];
@@ -110,6 +111,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
+    if (j < 1 || j >= max_t_ - 1 || j >= 9) { err = "mtp: step index out of range"; return false; }
     const bool eager = mtp_hip_graph_disabled();
     if (eager && !g_mtp_eager_run) return true;
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
@@ -147,33 +149,41 @@ void MtpDrafter::kv_restore(int64_t upto) {
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
+    if (g_ == nullptr || max_t_ < 1) { err = "mtp prefill: uninitialized drafter"; return false; }
     const OnDevice on_device(device_);
     const int64_t per_row = 1 + 4 + g_->n_head;
-    if (pf_cap_ < (int64_t) max_t_ * per_row) {
+    if (per_row <= 0 || (uint64_t) max_t_ > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row) {
+        err = "mtp prefill: input records size overflow";
+        return false;
+    }
+    const int64_t need = (int64_t) max_t_ * per_row;
+    if (pf_cap_ < need) {
         if (pf_dev_) cudaFree(pf_dev_);
         pf_dev_ = nullptr;
         pf_cap_ = 0;
-        if (cudaMalloc((void**) &pf_dev_, (size_t) (max_t_ * per_row) * sizeof(int32_t)) != cudaSuccess) {
+        if (cudaMalloc((void**) &pf_dev_, (size_t) need * sizeof(int32_t)) != cudaSuccess) {
             err = "mtp prefill: the input records do not fit";
             return false;
         }
-        pf_cap_ = max_t_ * per_row;
+        pf_cap_ = need;
     }
     for (int T = 1; T <= max_t_; ++T)
         if (!capture_prefill_dev(T, err)) return false;   // (STRATA_MTP_PREFILL_SYNC's loop syncs anyway)
     return true;
 }
 
-// STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP default is 1.
+// STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP default is 1, CUDA default is 0 (E-4).
 static bool prefill_per_group_sync() {
-    static const bool v = [] {
-        if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
-        return true;
-    }();
-    return v;
+    if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
+#if defined(STRATA_USE_HIP)
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
+    if (g_ == nullptr || max_t_ < 1) { err = "mtp prefill: uninitialized drafter"; return false; }
     const OnDevice on_device(device_);
     if (prefill_per_group_sync()) {
         for (int T = 1; T <= max_t_; ++T)
@@ -183,25 +193,36 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     if (!prepare_prefill(err)) return false;
     const int64_t per_row = 1 + 4 + g_->n_head;
     if (n <= 0) return true;
+    if (per_row <= 0 || (uint64_t) n > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
+        n > std::numeric_limits<int64_t>::max() / per_row) {
+        err = "mtp prefill: input records size overflow";
+        return false;
+    }
+    const int64_t total_i32 = n * per_row;
     // the records' pinned upload slots too (#1996's ring grows a slot at its first larger upload: a pinned free and
     // allocation, which take the driver's lock)
-    if (!pf_ring_.reserve((size_t) (n * per_row) * sizeof(int32_t)))
+    if (!pf_ring_.reserve((size_t) total_i32 * sizeof(int32_t)))
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
                              "first use)\n");
-    if (pf_cap_ >= n * per_row) return true;
+    if (pf_cap_ >= total_i32) return true;
     if (pf_dev_) cudaFree(pf_dev_);
     pf_dev_ = nullptr;
     pf_cap_ = 0;
-    if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+    if (cudaMalloc((void**) &pf_dev_, (size_t) total_i32 * sizeof(int32_t)) != cudaSuccess) {
         err = "mtp prefill: the input records do not fit";
         return false;
     }
-    pf_cap_ = n * per_row;
+    pf_cap_ = total_i32;
     return true;
 }
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
+    if (n <= 0) return true;
+    if (g_ == nullptr || R_rows == nullptr || next_tokens == nullptr || max_t_ < 1) {
+        err = "mtp prefill: invalid arguments";
+        return false;
+    }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -213,15 +234,21 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
-        if (pf_cap_ < n * per_row) {
+        if (per_row <= 0 || (uint64_t) n > (uint64_t) (std::numeric_limits<size_t>::max() / sizeof(int32_t)) / (uint64_t) per_row ||
+            n > std::numeric_limits<int64_t>::max() / per_row) {
+            err = "mtp prefill: input records size overflow";
+            return false;
+        }
+        const int64_t total_i32 = n * per_row;
+        if (pf_cap_ < total_i32) {
             if (pf_dev_) cudaFree(pf_dev_);
             pf_dev_ = nullptr;
             pf_cap_ = 0;
-            if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+            if (cudaMalloc((void**) &pf_dev_, (size_t) total_i32 * sizeof(int32_t)) != cudaSuccess) {
                 err = "mtp prefill: the input records do not fit";
                 return false;
             }
-            pf_cap_ = n * per_row;
+            pf_cap_ = total_i32;
         }
         // Reusable thread-local staging vector avoids per-prefill heap allocation.
         thread_local std::vector<int32_t> rec;
@@ -326,8 +353,17 @@ struct DraftTiming {
     }
     void init() {
         if (!on || eb[0] != nullptr) return;
-        for (int i = 0; i < 16; ++i)
-            if (cudaEventCreate(&eb[i]) != cudaSuccess || cudaEventCreate(&ea[i]) != cudaSuccess) { on = false; (void) cudaGetLastError(); return; }
+        for (int i = 0; i < 16; ++i) {
+            if (cudaEventCreate(&eb[i]) != cudaSuccess || cudaEventCreate(&ea[i]) != cudaSuccess) {
+                for (int k = 0; k <= i; ++k) {
+                    if (eb[k]) { (void) cudaEventDestroy(eb[k]); eb[k] = nullptr; }
+                    if (ea[k]) { (void) cudaEventDestroy(ea[k]); ea[k] = nullptr; }
+                }
+                on = false;
+                (void) cudaGetLastError();
+                return;
+            }
+        }
     }
     void report() const {
         if (rounds == 0) return;
@@ -348,6 +384,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
+    if (g_ == nullptr || tokens == nullptr || drafts == nullptr) { err = "mtp: null draft argument"; return false; }
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
@@ -358,7 +395,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!capture_round(T, cp, err)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
-    const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    const int max_steps = (int) std::max<int64_t>(0, std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a)));
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
     if (!mtp_tail_wait(this, &err)) return false;
@@ -455,7 +492,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         n = max_steps;
     } else if (max_steps > 0) {
         g_dt.init();
-        const bool dt = g_dt.on;
+        const bool dt = g_dt.on && max_steps <= 16;
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
@@ -538,6 +575,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, float min_p, int* n_drafts, DraftResult* result) {
+    if (g_ == nullptr || tokens == nullptr || drafts == nullptr) {
+        err = "mtp: null draft argument";
+        return false;
+    }
     if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
         return false;
@@ -594,7 +635,11 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!decode_ready(err)) return false;   // the chain's step graphs read the 512 experts
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
     if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
-    if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
+    if (g_ == nullptr || tokens == nullptr || (n_force > 0 && force == nullptr)) {
+        err = "mtp: null chain argument";
+        return false;
+    }
+    if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_out > 8 || n_force < 0 || n_force > n_out ||
         n_force > 16) {
         err = "mtp: chain arguments out of range";
         return false;
@@ -660,7 +705,7 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     const OnDevice on_device(device_);
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (!decode_ready(err)) return false;
-    if (n_out > max_t_ - 1 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
+    if (n_out > max_t_ - 1 || n_out > 8 || chain_early_ != chain_n_) { err = "mtp: chain arguments out of range"; return false; }
     if (!mtp_hip_graph_disabled()) {
         for (int j = chain_n_; j < n_out; ++j)
             if (step_exec_[j] == nullptr) { err = "mtp: chain graphs not prepared"; return false; }
@@ -720,6 +765,10 @@ int MtpDrafter::chain_poll(std::string& err) {
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                              float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
+    if (g_ == nullptr || R_row == nullptr || drafts == nullptr || T < 1 || T > max_t_) {
+        err = "mtp: draft_first arguments out of range";
+        return false;
+    }
     if (!decode_ready(err)) return false;   // the first round's steps read the 512 experts
     const OnDevice on_device(device_);
     // row 0 is the real pair; rows 1.. are only read when STRATA_MTP_CATCHUP_ALL=1

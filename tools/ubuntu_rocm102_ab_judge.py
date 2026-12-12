@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import pathlib
 import sys
 from typing import Any
@@ -42,16 +43,50 @@ class AbCaseJudgment:
 
 
 def _safe_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
-        return float(val)
+        fval = float(val)
     except (TypeError, ValueError):
         return None
+    return fval if math.isfinite(fval) else None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        if isinstance(val, float):
+            return int(val) if math.isfinite(val) else default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_bool(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"false", "0", "no", "off", ""}:
+            return False
+        if low in {"true", "1", "yes", "on"}:
+            return True
+    return bool(val)
+
+
+def _total_gpu_power(rec: dict[str, Any]) -> float | None:
+    primary = _safe_float(rec.get("avg_power_w"))
+    secondary = _safe_float(rec.get("secondary_gpu_power_w"))
+    if primary is not None and secondary is not None and secondary > 0.0:
+        return round(primary + secondary, 4)
+    return primary
 
 
 def _pct_delta(cur: float | None, base: float | None) -> float | None:
-    if cur is None or base is None or base <= 0.0:
+    if cur is None or base is None or not math.isfinite(cur) or not math.isfinite(base) or base <= 0.0:
         return None
     return round(100.0 * (cur - base) / base, 2)
 
@@ -62,13 +97,15 @@ def judge_records(
     min_adopt_gain_pct: float = 1.0,
     max_tok_j_drop_pct: float = 5.0,
 ) -> list[AbCaseJudgment]:
+    if not math.isfinite(min_adopt_gain_pct) or not math.isfinite(max_tok_j_drop_pct):
+        raise ValueError("min_adopt_gain_pct and max_tok_j_drop_pct must be finite.")
     if not records:
         return []
 
     base_rec = next((r for r in records if r.get("case") == "baseline"), records[0])
     base_dec = _safe_float(base_rec.get("decode_tok_s"))
     base_pre = _safe_float(base_rec.get("prefill_tok_s"))
-    base_pwr = _safe_float(base_rec.get("avg_power_w"))
+    base_pwr = _total_gpu_power(base_rec)
     base_tpj = (
         round(base_dec / base_pwr, 4)
         if (base_dec is not None and base_pwr is not None and base_pwr > 0.0)
@@ -80,18 +117,18 @@ def judge_records(
         name = str(rec.get("case", "unknown"))
         dec = _safe_float(rec.get("decode_tok_s"))
         pre = _safe_float(rec.get("prefill_tok_s"))
-        pwr = _safe_float(rec.get("avg_power_w"))
+        pwr = _total_gpu_power(rec)
         tpj = (
             round(dec / pwr, 4)
             if (dec is not None and pwr is not None and pwr > 0.0)
             else None
         )
 
-        d_in = int(rec.get("pswpin_delta", 0))
-        d_out = int(rec.get("pswpout_delta", 0))
-        d_maj = int(rec.get("pgmajfault_delta", 0))
-        zero_ssd_ok = (d_in == 0 and d_out == 0 and d_maj == 0) and bool(
-            rec.get("zero_ssd_ok", True)
+        d_in = _safe_int(rec.get("pswpin_delta", 0))
+        d_out = _safe_int(rec.get("pswpout_delta", 0))
+        d_maj = _safe_int(rec.get("pgmajfault_delta", 0))
+        zero_ssd_ok = (d_in == 0 and d_out == 0 and d_maj == 0) and _safe_bool(
+            rec.get("zero_ssd_ok", True), default=True
         )
 
         delta_kld = _safe_float(rec.get("delta_kld"))
@@ -171,11 +208,18 @@ def judge_records(
 
 def load_jsonl(path: pathlib.Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        rows.append(json.loads(s))
+    with path.open("r", encoding="utf-8") as fh:
+        for lineno, raw_line in enumerate(fh, 1):
+            s = raw_line.strip()
+            if not s:
+                continue
+            try:
+                item = json.loads(s)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON at {path}:{lineno}: {exc}") from exc
+            if not isinstance(item, dict):
+                raise ValueError(f"Expected JSON object at {path}:{lineno}, got {type(item).__name__}")
+            rows.append(item)
     return rows
 
 
@@ -216,11 +260,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-gain-pct", type=float, default=1.0)
     args = p.parse_args(argv)
 
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
     records = load_jsonl(args.jsonl_path)
     judgments = judge_records(records, min_adopt_gain_pct=args.min_gain_pct)
 
     if args.json:
-        print(json.dumps([j.to_dict() for j in judgments], indent=2, ensure_ascii=False))
+        print(json.dumps([j.to_dict() for j in judgments], indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_markdown(judgments))
 

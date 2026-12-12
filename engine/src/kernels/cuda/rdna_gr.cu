@@ -28,6 +28,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
                         unsigned long long* sb = nullptr, int si = 0);
 void rdna_gr_init();
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
 constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
@@ -609,5 +610,13 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
         default: launch_gr<8>(m, st, sb, si, dev); break;
     }
 }
+
+#else
+
+bool rdna_gr_enabled() { return false; }
+void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
+void rdna_gr_init() {}
+
+#endif
 
 }  // namespace strata::kernels

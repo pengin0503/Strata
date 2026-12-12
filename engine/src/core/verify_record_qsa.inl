@@ -1,6 +1,10 @@
 // Split from verify.cpp: QSA attention/indexer branch inside Verifier::record_window::pre.
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
+                if (qi < 0 || (size_t) qi >= ss.qsa_states.size()) {
+                    err = "verify: invalid QSA layer index";
+                    return false;
+                }
                 const QsaState& st = ss.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -8,6 +12,10 @@
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                if (!wik->data || !wiq->data || !wqn->data || !wkn->data || !wiqn->data || !wikn->data) {
+                    err = v.name("qsa") + ": null weight data pointer";
+                    return false;
+                }
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
@@ -41,10 +49,8 @@
                 // long prompts), and the 6-token verify graph is 1950 nodes instead of 2610 (#2403: an RX 6900 XT faulted in
                 // the first verify graph launch with --kv q4_0 + KV streaming + MTP; whether the graph size is the cause is
                 // not confirmed)
-                static const bool qb_q4 = [] {
-                    const char* e = std::getenv("STRATA_DF_QB_Q4");
-                    return e == nullptr || std::atoi(e) != 0;
-                }();
+                const char* qb_q4_env = std::getenv("STRATA_DF_QB_Q4");
+                const bool qb_q4 = (qb_q4_env == nullptr || std::atoi(qb_q4_env) != 0);
                 const bool qb = dec_batch && n > 1 && nat_qsa && nat_rope && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
@@ -137,7 +143,9 @@
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         const int ntok = t - first;
-                        const QsaState& sx = slot_ss(first).qsa_states[qi];
+                        const auto& slot_qsa = slot_ss(first).qsa_states;
+                        if ((size_t) qi >= slot_qsa.size()) { stream_opt_ok = false; break; }
+                        const QsaState& sx = slot_qsa[qi];
                         if (sg.ng >= strata::kernels::kScoreMaxGroups || ntok > 8 || !sx.idx_pooled || !sx.idx_dead) {
                             stream_opt_ok = false;
                             break;
@@ -184,7 +192,7 @@
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
                 // instead of 3-4 one-row launches per row; the same per-row arithmetic.  Not with KV streaming
                 // (qsa_kv_resolve has work per slot then).
-                bool rows_ok = batch_rec_ && !stream_opt_ok && g_batch_attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
+                bool rows_ok = batch_rec_ && !stream_opt_ok && g_batch_attn_rows && te > tb && te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
                     if (batch_rec_) {
@@ -315,7 +323,7 @@
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
                 if (side_proj) {   // the queries beside the keys and values (fork b063c13)
-                    if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
+                    if (q_il && !il_ready && n >= 2 && xq_ != nullptr && xil_ != nullptr) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
                     }
@@ -567,7 +575,8 @@
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
-                static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+                const char* split_attn_env = std::getenv("STRATA_QSA_SPLIT_ATTN");
+                const bool split_attn = (split_attn_env != nullptr && std::atoi(split_attn_env) != 0);
                 if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,

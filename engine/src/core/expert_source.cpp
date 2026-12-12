@@ -66,10 +66,8 @@
 #endif
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #endif
 #if defined(__linux__)
-#include <cerrno>
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sched.h>
 #include <sys/syscall.h>
@@ -93,7 +91,9 @@ static uint64_t arena_this_pid() {
 #endif
 }
 static bool arena_pid_alive(uint64_t pid) {
+    if (pid == 0) return false;
 #ifdef _WIN32
+    if (pid > (uint64_t) std::numeric_limits<DWORD>::max()) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) pid);
     if (h == nullptr) return GetLastError() == ERROR_ACCESS_DENIED;     // (denied: it exists; invalid parameter: it does not)
     DWORD code = 0;
@@ -101,6 +101,7 @@ static bool arena_pid_alive(uint64_t pid) {
     CloseHandle(h);
     return alive;
 #else
+    if (pid > (uint64_t) std::numeric_limits<pid_t>::max()) return false;
     return !(kill((pid_t) pid, 0) != 0 && errno == ESRCH);
 #endif
 }

@@ -2,7 +2,7 @@
 //
 // RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 HIP) exclusive:
 //   - Dead CUDA warp-sync fallbacks stripped; pure Wave32 DPP FP64 reductions.
-//   - STRATA_HIP_LDS_BARRIER() for intra-block LDS sync, __launch_bounds__(256, 4).
+//   - STRATA_HIP_LDS_BARRIER() for intra-block LDS sync, STRATA_PLE_LAUNCH_BOUNDS(256, 4).
 //   - 128-bit float4 / uint4 __ldg vectorization with exact ggml f32-product-widened-to-f64 rounding (Delta-KLD = 0).
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -34,8 +34,24 @@ constexpr int THREADS = 256;
 bool native_bf16 = false;
 bool native_postops = false;
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kPleWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kPleWarpFullMask = 0xffffffffu;
+#endif
+
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ple.cu gfx1101 path requires Wave32");
+#endif
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_PLE_DPP_W32 1
+#define STRATA_PLE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_PLE_DPP_W32 0
+#define STRATA_PLE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
 #endif
 
 inline bool is_aligned16(const void* p) {
@@ -44,15 +60,20 @@ inline bool is_aligned16(const void* p) {
 
 template <int O>
 __device__ __forceinline__ int ple_shfl_xor_i32(int v) {
+#if STRATA_PLE_DPP_W32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
     }
+#else
+    return __shfl_xor_sync(kPleWarpFullMask, v, O);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ double ple_shfl_xor_f64(double v) {
+#if STRATA_PLE_DPP_W32
     int halves[2];
     memcpy(halves, &v, sizeof(double));
     halves[0] = ple_shfl_xor_i32<O>(halves[0]);
@@ -60,14 +81,22 @@ __device__ __forceinline__ double ple_shfl_xor_f64(double v) {
     double out;
     memcpy(&out, halves, sizeof(double));
     return out;
+#else
+    return __shfl_xor_sync(kPleWarpFullMask, v, O);
+#endif
 }
 
 __device__ __forceinline__ double ple_warp_sum_f64(double v) {
+#if STRATA_PLE_DPP_W32
     v += ple_shfl_xor_f64<16>(v);
     v += ple_shfl_xor_f64<8>(v);
     v += ple_shfl_xor_f64<4>(v);
     v += ple_shfl_xor_f64<2>(v);
     v += ple_shfl_xor_f64<1>(v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kPleWarpFullMask, v, off);
+#endif
     return v;
 }
 
@@ -77,7 +106,7 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= NG_HC_DIM) return;
@@ -128,7 +157,7 @@ __device__ double block_sum(double v, double* scratch) {
 }
 
 /// `grouped_norm`, ONE BLOCK PER STREAM.
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                              float* __restrict__ y, int n_embd, float eps) {
     __shared__ double scratch[8];
@@ -174,7 +203,7 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
 }
 
 /// `s[c] = sum_d key[c][d]*query[c][d] / sqrt(n_embd)`, then signed sqrt and sigmoid.
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void gate_kernel(const float* __restrict__ key, const float* __restrict__ query,
                             float* __restrict__ gate, int n_embd, float inv_sqrt_n) {
     __shared__ double scratch[8];
@@ -204,7 +233,7 @@ __global__ void gate_kernel(const float* __restrict__ key, const float* __restri
 }
 
 /// `gated[c][d] = value[d] * gate[c]` - the value broadcast across the hc streams.
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void bcast_kernel(const float* __restrict__ value, const float* __restrict__ gate,
                              float* __restrict__ gated, int n_embd, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -212,7 +241,7 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
     gated[i] = __ldg(value + (i % n_embd)) * __ldg(gate + (i / n_embd));
 }
 
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void bcast_vec4_kernel(const float4* __restrict__ value4, const float* __restrict__ gate,
                                   float4* __restrict__ gated4, int n4, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -225,7 +254,7 @@ __global__ void bcast_vec4_kernel(const float4* __restrict__ value4, const float
 }
 
 /// Depthwise causal dilated conv, then SiLU. One thread per channel.
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void conv_kernel(const float* __restrict__ hist, const float* __restrict__ norm,
                             const uint16_t* __restrict__ kW, float* __restrict__ out, int hc_dim, int kern,
                             int dil, int nhist) {
@@ -241,14 +270,14 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
 }
 
 /// `result = hidden + gated + conv`, elementwise over hc_dim.
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void add3_kernel(const float* __restrict__ hidden, const float* __restrict__ gated,
                             const float* __restrict__ conv, float* __restrict__ result, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) result[i] = __ldg(hidden + i) + __ldg(gated + i) + __ldg(conv + i);
 }
 
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void add3_vec4_kernel(const float4* __restrict__ hidden4, const float4* __restrict__ gated4,
                                  const float4* __restrict__ conv4, float4* __restrict__ result4, int n4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -260,7 +289,7 @@ __global__ void add3_vec4_kernel(const float4* __restrict__ hidden4, const float
 }
 
 /// `y[o] = sum_i bf16(x[i]) * bf16(w[o*n_in + i])`.
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                  float* __restrict__ y, int n_in, int n_out) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
@@ -285,13 +314,13 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t*
     y[o] = (float) acc;
 }
 
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = bf16_bits(__ldg(x + i));
 }
 
-__launch_bounds__(THREADS, 4)
+STRATA_PLE_LAUNCH_BOUNDS(THREADS, 4)
 __global__ void to_bf16_vec4_kernel(const float4* __restrict__ x4, uint2* __restrict__ y2, int n4) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
@@ -495,7 +524,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 
 namespace {
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-__launch_bounds__(256, 4)
+STRATA_PLE_LAUNCH_BOUNDS(256, 4)
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;

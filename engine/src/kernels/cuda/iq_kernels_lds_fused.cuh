@@ -429,7 +429,11 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_fused_kernel(const unsigned l
         rowdot_sync_lds();
         if (warp < cn) {   // swiglu_entries_kernel + quantize_q8_1_kernel, one block of 32 h values per entry
             const float gg = res[warp][lane] * s_gate, uu = res[warp][32 + lane] * s_up;
+#if defined(__HIPCC__)
             const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+#else
+            const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+#endif
             float amax = fabsf(xi), sum = xi;
             amax = iq_dpp_max_f32<16>(amax);
             sum = iq_dpp_sum_f32<16>(sum);
@@ -448,7 +452,12 @@ __global__ void STRATA_LDS_LAUNCH_BOUNDS native_gu_fused_kernel(const unsigned l
 //   - gfx1100 RX 7900 XT IQ2_XS: gen128 94.4 -> 96.9 tps (+2.6% decode, 128/128 bit-identical).
 // STRATA_GFX1151_EXP8=0 (or STRATA_GFX11_EXP8=0 / STRATA_GFX11_DEFAULTS=0 on discrete gfx11) keeps the old layout.
 bool gfx1151_exp8(int dev) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     return strata::kernels::hip_unsloth::hip_exp8_auto_enabled(dev);
+#else
+    (void) dev;
+    return false;
+#endif
 }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
@@ -462,12 +471,43 @@ int exp_mode() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return kExpModeDefault;
     int cached = per_dev[dev].load(std::memory_order_acquire);
     if (!cached) {
-        cached = 1 + (gfx1151_exp8(dev) ? 8 : kExpModeDefault);
+        if (gfx1151_exp8(dev)) {
+            cached = 1 + 8;
+        } else {
+#if !defined(__HIPCC__)
+            const IqDevProps* dp = iq_dev_props(dev);
+            const int major = dp ? dp->major : 0, minor = dp ? dp->minor : 0;
+            static const bool sm70_on = [] { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }();
+            static const bool sm60_on = [] { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }();
+            static const bool sm61_on = [] { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }();
+            static const bool sm121_on = [] { const char* v = std::getenv("STRATA_SM121_PERF"); return v == nullptr || std::atoi(v) != 0; }();
+            const bool p100 = major == 6 && minor == 0 && sm60_on;
+            const bool p40 = major == 6 && minor == 1 && sm61_on;
+            const bool gb10 = major == 12 && minor == 1 && !strata::qwen_defaults_026() && sm121_on;
+            const bool turing = strata::sm75_switch("STRATA_SM75_EXP", major, minor);
+            cached = 1 + ((major == 7 && minor == 0 && sm70_on) || p100 || p40 || gb10 ? 8 : turing ? 4 : kExpModeDefault);
+#else
+            cached = 1 + kExpModeDefault;
+#endif
+        }
         per_dev[dev].store(cached, std::memory_order_release);
     }
     return cached - 1;
 }
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+// The down projection's mode on Turing's default: mode 4 is slower than the CUDA layout once groups have 3+ entries
+// (12 x 3: 36.5 -> 40.8 us, 16 x 4: 56.9 -> 68.9) - windows of 4+ tokens (cap_groups > 30) keep mode 0 there.
+int sm75_down_em(int em0, int64_t cap_groups) {
+    static const bool exp_mode_env_set = std::getenv("STRATA_EXP_MODE") != nullptr;
+    if (em0 != 4 || g_exp_mode >= 0 || exp_mode_env_set || cap_groups <= 30) return em0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return em0;
+    const IqDevProps* dp = iq_dev_props(dev);
+    return (dp && strata::is_sm75(dp->major, dp->minor)) ? 0 : em0;
+}
+#else
 int sm75_down_em(int em0, int64_t) { return em0; }
+#endif
 

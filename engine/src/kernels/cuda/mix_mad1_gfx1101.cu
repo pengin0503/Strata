@@ -47,7 +47,7 @@ __device__ __forceinline__ float wave32_dpp_xor_f32(float v) {
     const int iv = __float_as_int(v);
     if constexpr (Off == 16) {
         return __int_as_float(
-            __builtin_amdgcn_permlanex16(0, iv, 0x76543210u, 0xfedcba98u, false, false));
+            __builtin_amdgcn_permlanex16(iv, iv, 0x76543210u, 0xfedcba98u, false, false));
     } else {
         static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8,
                       "wave32_dpp_xor_f32 offset must be in {1,2,4,8,16}");
@@ -242,8 +242,10 @@ moe_swiglu_fwht128_f16_kernel(const float* __restrict__ d_gu, uint16_t* __restri
     fwht128_wave32_inplace(a0, a1, a2, a3, lane);
 
     auto f2h2 = [](float x, float y) -> uint32_t {
-        __half2 h = __floats2half2_rn(x, y);
-        return *reinterpret_cast<const uint32_t*>(&h);
+        const __half2 h = __floats2half2_rn(x, y);
+        uint32_t u;
+        __builtin_memcpy(&u, &h, sizeof(uint32_t));
+        return u;
     };
     reinterpret_cast<uint2*>(d_h_rot_f16 + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] =
         make_uint2(f2h2(a0, a1), f2h2(a2, a3));
@@ -559,6 +561,10 @@ mix_bf16_gemv_kernel(
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xv.z, sum);
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xv.w, sum);
         }
+        const uint16_t* row_w1 = w_bf16 + static_cast<size_t>(row) * K;
+        for (int i = (k4 << 2) + lane; i < K; i += 32) {
+            sum = fmaf(bf16_to_f32(row_w1[i]), x[i], sum);
+        }
     }
     if constexpr (USE_DPP) {
         sum = wave32_sum_dpp(sum);
@@ -760,6 +766,7 @@ void launch_v2(
 
 void mix_fwht128_f32(const float* d_x, float* d_x_rot, int K, void* stream) {
     const int n_blocks = K / kBlockK;
+    if (n_blocks <= 0 || !d_x || !d_x_rot) return;
     hipLaunchKernelGGL(
         fwht128_vec_kernel,
         dim3(static_cast<unsigned>(n_blocks)),
@@ -781,6 +788,7 @@ void mix_mad1_gemv_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
+    if (N <= 0 || K <= 0 || (K % kBlockK) != 0 || !d_codes || !d_scale || !d_x_rot || !d_y) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (group_bf16_scale) {
         switch (bits) {
@@ -817,6 +825,8 @@ void mix_mad1_moe_topk_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
+    if (top_k <= 0 || n_embd <= 0 || n_ff <= 0 || !d_gate_up_table || !d_down_table ||
+        !d_top_ids || !d_top_weights || !d_x_rot || !d_gu || !d_h_rot || !d_out) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int n_gu = 2 * n_ff;
 
@@ -863,6 +873,7 @@ void mix_i8_bf16g_gemv_f32(
     int N,
     int K,
     void* stream) {
+    if (N <= 0 || K <= 0 || !d_codes || !d_scale_bf16 || !d_x || !d_y) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
     if (env_mix_dpp_reduce()) {
@@ -881,6 +892,7 @@ void mix_bf16_gemv_f32(
     int N,
     int K,
     void* stream) {
+    if (N <= 0 || K <= 0 || !d_w_bf16 || !d_x || !d_y) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((N + 3) / 4));
     if (env_mix_dpp_reduce()) {
@@ -898,6 +910,7 @@ void mix_swiglu_mul_f32(
     float* d_out,
     int n,
     void* stream) {
+    if (n <= 0 || !d_gate || !d_up || !d_out) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((n + 255) / 256));
     hipLaunchKernelGGL(mix_swiglu_mul_kernel, grid, dim3(256), 0, s, d_gate, d_up, d_out, n);
@@ -912,8 +925,9 @@ void mix_moe_add_shared_hc_inject_f32(
     int hc,
     int D,
     void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
     const int D4 = D >> 2;
+    if (hc <= 0 || D4 <= 0 || !d_h || !d_routed || !d_shared || !d_sg || !d_raw) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>((D4 + 255) / 256));
     hipLaunchKernelGGL(mix_moe_add_shared_hc_inject_kernel, grid, dim3(256), 0, s,
                        d_h, d_routed, d_shared, d_sg, d_raw, hc, D);
@@ -929,6 +943,7 @@ void mix_hc_down_inject_bf16_f32(
     int hc,
     int D,
     void* stream) {
+    if (hc_rank <= 0 || hc <= 0 || hc > 4 || D <= 0 || !d_w_down || !d_hn || !d_t || (d_w_inject && !d_raw)) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int down_blocks = (hc_rank + 3) >> 2;
     const int total_blocks = down_blocks + (d_w_inject ? 1 : 0);
@@ -953,6 +968,7 @@ void mix_hc_up_mix_bf16_f32(
     int hc_rank,
     void* stream) {
     (void)hc_rank;
+    if (hc <= 0 || hc > 4 || D <= 0 || !d_w_up || !d_t || !d_hn || !d_x) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (env_mix_dpp_reduce()) {
         hipLaunchKernelGGL((mix_hc_up_mix_bf16_kernel<true>),

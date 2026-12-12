@@ -26,8 +26,8 @@ export function compareVersions(a, b) {
 
 async function readManifest(folder) {
   try {
-    const data = JSON.parse((await readFile(join(folder, MANIFEST), 'utf8')).replace(/^﻿/, ''));
-    if (!data || data.id !== 'strata-engine' || typeof data.version !== 'string' || typeof data.platform !== 'string' || typeof data.backend !== 'string') return null;
+    const data = JSON.parse((await readFile(join(folder, MANIFEST), 'utf8')).replace(/^\uFEFF/, ''));
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.id !== 'strata-engine' || typeof data.version !== 'string' || typeof data.platform !== 'string' || typeof data.backend !== 'string') return null;
     if (!Array.isArray(data.files) || !data.files.length || typeof data.entrypoint !== 'string') return null;
     return data;
   } catch { return null; }
@@ -42,7 +42,10 @@ function plainRelative(path) {
 function sha256(path) {
   return new Promise((resolveHash, reject) => {
     const hash = createHash('sha256');
-    createReadStream(path).on('data', d => hash.update(d)).on('error', reject).on('end', () => resolveHash(hash.digest('hex')));
+    const stream = createReadStream(path);
+    stream.on('data', d => hash.update(d));
+    stream.on('error', err => { stream.destroy(); reject(err); });
+    stream.on('end', () => resolveHash(hash.digest('hex')));
   });
 }
 
@@ -104,10 +107,20 @@ const BACKEND_OF_VENDOR = [['10de', 'cuda'], ['1002', 'hip'], ['8086', 'sycl']];
  * Every engine family this PC's graphics cards can run, in the order NVIDIA, AMD, Intel; STRATA_ENGINE_BACKEND wins. A PC with two
  * makes lists both, so a build for either make is accepted (recommend, never force).
  */
-export function gpuBackendsHere(env = process.env, { vendors = windowsDisplayVendors(), drmDir = '/sys/class/drm', nvidiaDriver = nvidiaDriverVersion } = {}) {
-  const forced = String(env.STRATA_ENGINE_BACKEND ?? '').trim().toLowerCase();
-  if (forced) return ['cuda', 'hip', 'sycl'].includes(forced) ? [forced] : [];
-  if (vendors.size) {
+export function gpuBackendsHere(env = process.env, options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const { drmDir = '/sys/class/drm', nvidiaDriver = nvidiaDriverVersion } = safeOpts;
+  const forced = String(env?.STRATA_ENGINE_BACKEND ?? '').trim().toLowerCase();
+  if (forced) {
+    const tokens = forced.split(',').map(s => {
+      const t = s.trim();
+      return t === 'rocm' ? 'hip' : t;
+    }).filter(Boolean);
+    const valid = [...new Set(tokens.filter(t => ['cuda', 'hip', 'sycl'].includes(t)))];
+    return tokens.every(t => ['cuda', 'hip', 'sycl'].includes(t)) ? valid : [];
+  }
+  const vendors = safeOpts.vendors ?? windowsDisplayVendors();
+  if (vendors?.size) {
     const list = BACKEND_OF_VENDOR.filter(([vendor]) => vendors.has(vendor)).map(([, backend]) => backend);
     if (list.length) return list;
   }
@@ -139,8 +152,8 @@ const MAKE_NAME = { cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel' };
 
 /** The plain sentence for a build made for another make of graphics card than this PC has. */
 export function wrongMakeNotice(manifest, here) {
-  const built = manifest.backend;
-  const families = [...new Set((manifest.archs ?? []).map(a => HIP_FAMILIES.find(([, list]) => list.includes(a))?.[0]).filter(Boolean))];
+  const built = manifest?.backend ?? 'unknown';
+  const families = [...new Set((Array.isArray(manifest?.archs) ? manifest.archs : []).map(a => HIP_FAMILIES.find(([, list]) => list.includes(a))?.[0]).filter(Boolean))];
   const builtFor = built === 'hip' && families.length ? `AMD ${families.join(' and ')}` : MAKE_NAME[built] ?? built;
   return `This Strata is for ${builtFor} cards. Your PC has an ${MAKE_NAME[here] ?? here} card: download the ${MAKE_NAME[here] ?? here} version from ${RELEASES_URL}`;
 }
@@ -256,7 +269,9 @@ export async function installBundledEngine({ bundleDir, components, platform = n
       try {
         await mkdir(temp, { recursive: true });
         for (const item of [...manifest.files.map(f => f.path), MANIFEST]) {
-          const rel = plainRelative(item).split('/');
+          const relStr = plainRelative(item);
+          if (!relStr) throw new Error('a path in the manifest is not plain');
+          const rel = relStr.split('/');
           const target = join(temp, ...rel);
           if (!resolve(target).startsWith(resolve(temp) + sep)) throw new Error('a path leaves the package');
           await mkdir(dirname(target), { recursive: true });

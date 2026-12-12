@@ -208,10 +208,6 @@ def no_gpu_words(names: list[str] | None = None) -> str:
     return NO_GPU_PREFIX
 
 
-def _step_for(reason: str) -> str:
-    return NO_GPU_STEP if reason.startswith(NO_GPU_PREFIX) else NO_ENGINE_STEP
-
-
 def no_engine_warning(reason: str) -> str:
     """The plain warning shown before a model is downloaded on a computer with no engine to run it."""
     reason = reason.strip().rstrip(".")
@@ -510,11 +506,14 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int
             comp = catalog.computer()
             gpus = comp.usable_gpus
             if gpus and (comp.engine_vendor in (None, "nvidia")) and str(s.model or "") in inkling_fit.BUILDS:
-                arch = str(gpus[0].get("arch") or "")
-                # the card's total memory is not what is free: the driver and the desktop keep about 0.75 GiB
-                return inkling_fit.launch_parallel(str(s.model), max(0.0, float(vram_gb or 0.0) - 0.75), float(comp.ram_gb or 0.0),
-                                                   int(s.context or inkling_fit.DEFAULT_CONTEXT),
-                                                   table, backend="cuda", sm=int(arch) if arch.isdigit() else None)
+                nv_gpu = next((g for g in gpus if str(g.get("vendor") or "").lower() == "nvidia"),
+                              gpus[0] if comp.engine_vendor == "nvidia" else None)
+                if nv_gpu is not None:
+                    arch = str(nv_gpu.get("arch") or "")
+                    # the card's total memory is not what is free: the driver and the desktop keep about 0.75 GiB
+                    return inkling_fit.launch_parallel(str(s.model), max(0.0, float(vram_gb or 0.0) - 0.75), float(comp.ram_gb or 0.0),
+                                                       int(s.context or inkling_fit.DEFAULT_CONTEXT),
+                                                       table, backend="cuda", sm=int(arch) if arch.isdigit() else None)
         except Exception:                                    # noqa: BLE001 - the table as before when the plan cannot be made
             return table
         return table
@@ -1963,7 +1962,12 @@ class Runner:
             folder = launch_dir()
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{self.name}.setup.log"
-            path.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8", errors="replace")
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            try:
+                tmp.write_text("\n".join(lines[-400:]) + "\n", encoding="utf-8", errors="replace")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
             return str(path)
         except (OSError, ValueError):
             return None
@@ -3679,6 +3683,8 @@ def _reader_room_facts(config: Path | None, room: reader_room.NoRoom) -> tuple[i
     the cards its environment shows it, so its number is looked up in the list the server gave it (the config's cards in the engine's order, or the one card
     named by vision.cuda_device); the free memory is read after the failure, when the reader is gone, so it is what the reader had."""
     card = free = None
+    cfg: dict = {}
+    vision: dict = {}
     try:
         cfg = read_config(config) if config else {}
         vision = cfg.get("vision") or {}
@@ -3691,10 +3697,16 @@ def _reader_room_facts(config: Path | None, room: reader_room.NoRoom) -> tuple[i
     except Exception:                                    # noqa: BLE001 - the figures are a convenience; the sentence is complete without them
         card = None
     if card is not None:
+        vis_backend = str(vision.get("backend") or "").lower()
+        is_amd_vis = (vis_backend == "hip") if vis_backend else (cfg.get("backend") == "hip")
         try:
-            from strata_control import split_engine as SE
-            cards = SE.probe_cards([card])
-            free = cards[0].free_mib if cards else None
+            if is_amd_vis:
+                from serve.telemetry import free_vram_mib
+                free = free_vram_mib(card, amd=True)
+            else:
+                from strata_control import split_engine as SE
+                cards = SE.probe_cards([card])
+                free = cards[0].free_mib if cards else None
         except Exception:                                # noqa: BLE001
             free = None
     return card, free

@@ -85,7 +85,7 @@ def build(bundle: Path) -> dict:
                   "compatibility": COMPATIBILITY, "license": "MIT", "license_file": LICENSE_NOTICE,
                   "publisher_signature": None}
         temp_manifest = Path(directory) / manifest_path(bundle).name
-        temp_manifest.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        temp_manifest.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temp_bundle, bundle)
         try:
             os.replace(temp_manifest, manifest_path(bundle))
@@ -97,9 +97,10 @@ def build(bundle: Path) -> dict:
 
 def verify(bundle: Path) -> dict:
     for path, limit in ((bundle, MAX_BUNDLE_BYTES), (manifest_path(bundle), MAX_MANIFEST_BYTES)):
-        if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > limit:
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
             raise ValueError("bundle and manifest must be bounded regular files")
-    report = json.loads(manifest_path(bundle).read_text())
+    report = json.loads(manifest_path(bundle).read_text(encoding="utf-8"))
     if (not isinstance(report, dict) or type(report.get("schema_version")) is not int or
             report["schema_version"] not in (1, 2, 3, 4, 5, 6) or
             report.get("kind") != "strata-monitor-bundle" or
@@ -116,9 +117,10 @@ def verify(bundle: Path) -> dict:
         names = archive.namelist()
         if len(names) != len(members) + 1 or set(names) != set((*members, "strata_cli/")):
             raise ValueError("bundle contains missing, duplicate or unexpected files")
-        if any(info.flag_bits & 1 for info in archive.infolist()):
+        infos = archive.infolist()
+        if any(info.flag_bits & 1 for info in infos):
             raise ValueError("encrypted bundle members are unsupported")
-        if any(info.file_size > MAX_MEMBER_BYTES for info in archive.infolist()):
+        if any(info.file_size > MAX_MEMBER_BYTES for info in infos):
             raise ValueError("bundle member exceeds the size limit")
         if archive.testzip() is not None:
             raise ValueError("bundle CRC failure")
@@ -153,12 +155,13 @@ def _previous(target: Path) -> Path:
 def _installed(target: Path) -> tuple[Path, dict]:
     if not stat.S_ISDIR(target.lstat().st_mode):
         raise ValueError("install target must be a regular directory")
-    candidates = [path for path in target.iterdir() if path.name.endswith(".pyz")]
+    entries = list(target.iterdir())
+    candidates = [path for path in entries if path.name.endswith(".pyz")]
     if len(candidates) != 1:
         raise ValueError("install target has no unique monitor bundle; inspect it manually")
     bundle = candidates[0]
     expected = {bundle.name, manifest_path(bundle).name}
-    if {path.name for path in target.iterdir()} != expected:
+    if {path.name for path in entries} != expected:
         raise ValueError("install target has unexpected or missing files; inspect it manually")
     return bundle, verify(bundle)
 

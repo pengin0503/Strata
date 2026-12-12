@@ -270,7 +270,7 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
     """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
-            "unreadable": "it is not in a form that can be read"}[reason]
+            "unreadable": "it is not in a form that can be read"}.get(reason, "it could not be run")
     listed = ", ".join(declared[:40]) + (f" and {len(declared) - 40} more" if len(declared) > 40 else "")
     hint = f" Did you mean `{near}`?" if near else ""
     if form == "json":
@@ -379,8 +379,12 @@ def carry_leg(carry: dict, leg: dict) -> None:
     replaces the engine's figures: keep the slot leg's decode time, tokens and prompt figures to add to it."""
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), leg.get(key)
-        carry[key] = previous + value if previous is not None and value is not None else None
-    carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
+        if (_finite_nonneg(previous) is not None and _finite_nonneg(value) is not None):
+            carry[key] = previous + value
+        else:
+            carry[key] = None
+    pms = _finite_nonneg(leg.get("prompt_ms"))
+    carry.setdefault("prompt_ms", pms if pms is not None else 0.0)
     if leg.get("prompt_read") is not None:
         carry.setdefault("prompt_read", int(leg["prompt_read"]))
 
@@ -388,10 +392,15 @@ def carry_leg(carry: dict, leg: dict) -> None:
 def add_carry(carry: dict, last: dict) -> dict:
     """The request's totals: the earlier legs' decode time and tokens plus the final one's; the prompt figures of the leg
     that read the prompt (the solo continuation reads next to nothing)."""
-    out = {**last, "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
+    last_pms = _finite_nonneg(last.get("prompt_ms")) or 0.0
+    carry_pms = _finite_nonneg(carry.get("prompt_ms")) or 0.0
+    out = {**last, "prompt_ms": max(last_pms, carry_pms)}
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), last.get(key)
-        out[key] = previous + value if previous is not None and value is not None else None
+        if (_finite_nonneg(previous) is not None and _finite_nonneg(value) is not None):
+            out[key] = previous + value
+        else:
+            out[key] = None
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
     return out
@@ -891,12 +900,13 @@ def think_split_metrics(
     think_ms, answer_ms = last.get("think_ms"), last.get("answer_ms")
     has_split = any(v is not None for v in (think_tokens, answer_tokens, think_ms, answer_ms))
 
-    if produced is not None:
-        total_tokens = int(produced)
+    produced_f = _finite_nonneg(produced)
+    if produced_f is not None:
+        total_tokens = int(produced_f)
     elif think_tokens is not None or answer_tokens is not None:
-        total_tokens = max(0, int(think_tokens or 0)) + max(0, int(answer_tokens or 0))
+        total_tokens = max(0, int(_finite_nonneg(think_tokens) or 0)) + max(0, int(_finite_nonneg(answer_tokens) or 0))
     else:
-        total_tokens = int(generated or 0)
+        total_tokens = int(_finite_nonneg(generated) or 0)
 
     decode_ms_f = _finite_nonneg(decode_ms)
     think_ms_f = _finite_nonneg(think_ms)
@@ -913,10 +923,12 @@ def think_split_metrics(
             think_tokens = max(0, total_tokens - max(0, int(answer_tokens)))
         if answer_tokens is None and think_tokens is not None:
             answer_tokens = max(0, total_tokens - max(0, int(think_tokens)))
-        if think_ms is None and answer_ms is not None and total_decode_ms is not None:
-            think_ms = max(0.0, total_decode_ms - max(0.0, float(answer_ms)))
-        if answer_ms is None and think_ms is not None and total_decode_ms is not None:
-            answer_ms = max(0.0, total_decode_ms - max(0.0, float(think_ms)))
+        if think_ms_f is None and answer_ms_f is not None and total_decode_ms is not None:
+            think_ms = max(0.0, total_decode_ms - answer_ms_f)
+            think_ms_f = think_ms
+        if answer_ms_f is None and think_ms_f is not None and total_decode_ms is not None:
+            answer_ms = max(0.0, total_decode_ms - think_ms_f)
+            answer_ms_f = answer_ms
     else:
         think_tokens, think_ms = 0, 0.0
         answer_tokens, answer_ms = total_tokens, total_decode_ms
@@ -928,8 +940,9 @@ def think_split_metrics(
     min_answer = 1 if has_split else 2
     think_tok_s = _tok_s(think_tokens, think_ms, min_tokens=1)
     answer_tok_s = _tok_s(answer_tokens, answer_ms, min_tokens=min_answer)
-    if answer_tok_s is None and not has_split and total_decode_ms is None and answer_tokens and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
-        answer_tok_s = round(answer_tokens / wall_s, 1)
+    wall_s_f = _finite_pos(wall_s)
+    if answer_tok_s is None and not has_split and total_decode_ms is None and answer_tokens and wall_s_f is not None and wall_s_f >= RATE_MIN_SPAN_S:
+        answer_tok_s = round(answer_tokens / wall_s_f, 1)
 
     if answer_tokens is not None and answer_tokens >= 0 and total_decode_ms is not None and total_decode_ms > 0:
         if answer_tokens == 0:
@@ -938,8 +951,8 @@ def think_split_metrics(
             effective_answer_tok_s = None
         else:
             effective_answer_tok_s = round(answer_tokens / (total_decode_ms / 1000.0), 1)
-    elif answer_tokens is not None and answer_tokens > 0 and total_decode_ms is None and wall_s is not None and wall_s >= RATE_MIN_SPAN_S:
-        effective_answer_tok_s = round(answer_tokens / wall_s, 1)
+    elif answer_tokens is not None and answer_tokens > 0 and total_decode_ms is None and wall_s_f is not None and wall_s_f >= RATE_MIN_SPAN_S:
+        effective_answer_tok_s = round(answer_tokens / wall_s_f, 1)
     else:
         effective_answer_tok_s = None
 
@@ -990,13 +1003,13 @@ def request_timings(
     if prompt_ms_f is None:
         return None
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), prompt_ms_f, _finite_nonneg(last.get("decode_ms"))
-    decoded = last.get("generated")          # explicit zero and missing native work are not the API's output count
+    decoded = _finite_pos(last.get("generated"))  # explicit zero and missing native work are not the API's output count
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1) if decode_ms is not None else None,
-            "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded and decode_ms is not None else None,
-            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms and decode_ms > 0 else None,
+            "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded is not None and decode_ms is not None else None,
+            "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded is not None and decode_ms is not None and decode_ms > 0 else None,
             **think_split_metrics(last, generated, budget_v2=budget_v2),
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
@@ -1019,7 +1032,10 @@ def request_stats(segments: list[dict]) -> dict:
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None
         elif any(segment.get(key) is not None for segment in segments):
-            result[key] = sum(segment.get(key) or 0 for segment in segments)
+            result[key] = sum(
+                v for segment in segments
+                if isinstance((v := segment.get(key)), (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            )
     ttfas = [segment["ttfa_ms"] for segment in segments if segment.get("ttfa_ms") is not None]
     if ttfas:
         result["ttfa_ms"] = ttfas[0]

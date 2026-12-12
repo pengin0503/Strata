@@ -42,9 +42,9 @@ mix_scatter_add_weighted_kernel(
 }  // namespace
 
 void mix_gather_rows_f32(const float* d_src, const int32_t* d_idx, float* d_dst, int count, int dim, void* stream) {
-    if (count <= 0) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
     const int dim4 = dim >> 2;
+    if (count <= 0 || dim4 <= 0 || !d_src || !d_idx || !d_dst) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_gather_rows_kernel,
         dim3(static_cast<unsigned>((dim4 + 255) / 256), static_cast<unsigned>(count)),
@@ -61,7 +61,7 @@ void mix_scatter_add_weighted_f32(
     int count,
     int dim,
     void* stream) {
-    if (count <= 0) return;
+    if (count <= 0 || dim <= 0 || !d_src || !d_tok_idx || !d_weights || !d_dst) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_scatter_add_weighted_kernel,
@@ -761,6 +761,7 @@ void mix_mad1_dequant_to_f16_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
+    if (N <= 0 || K <= 0 || (N % 16) != 0 || (K % kBlockK) != 0 || !d_codes || !d_scale || !d_w_f16) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(N / 16), static_cast<unsigned>(K / kBlockK));
     if (group_bf16_scale) {
@@ -783,8 +784,9 @@ void mix_mad1_dequant_to_f16_f32(
 }
 
 void mix_f32_to_f16_f32(const float* d_in, uint16_t* d_out, int n, void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
     const int n4 = n >> 2;
+    if (n4 <= 0 || !d_in || !d_out) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
     const int n16 = (n4 + 3) >> 2;
     hipLaunchKernelGGL(
         mix_f32_to_f16_kernel,
@@ -802,7 +804,7 @@ void mix_f16_wmma_gemm_f32(
     int N,
     int K,
     void* stream) {
-    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M <= 0 || N <= 0 || K <= 0 || !d_x_f16 || !d_w_f16 || !d_y_f32) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (env_mix_wmma_64x32() && (N & 31) == 0 && (K & 31) == 0) {
         const int wg_128 = ((N + 127) / 128) * ((M + 127) / 128);
@@ -856,7 +858,7 @@ void mix_hc_norm_f32_f16(
     float* d_hn_f32,
     uint16_t* d_hn_f16,
     void* stream) {
-    if (N <= 0) return;
+    if (N <= 0 || hc <= 0 || D <= 0 || !d_h || !d_w || !d_hn_f32 || !d_hn_f16) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_hc_norm_f32_f16_kernel,
@@ -873,8 +875,10 @@ void mix_hc_down_act_f16(
     int rank,
     int hc,
     void* stream) {
-    const int total4 = (N * rank) >> 2;
-    if (total4 <= 0) return;
+    if (N <= 0 || rank <= 0 || hc <= 0 || !d_t || !d_t_f16) return;
+    const int64_t total4_64 = (static_cast<int64_t>(N) * static_cast<int64_t>(rank)) >> 2;
+    if (total4_64 <= 0 || total4_64 > INT32_MAX) return;
+    const int total4 = static_cast<int>(total4_64);
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_hc_down_act_f16_kernel,
@@ -897,9 +901,9 @@ void mix_pf_moe_combine_hc_inject_f32(
     int hc,
     int D,
     void* stream) {
-    if (n <= 0 || D <= 0) return;
-    hipStream_t s = static_cast<hipStream_t>(stream);
     const int D4 = D >> 2;
+    if (n <= 0 || D4 <= 0 || hc <= 0 || top_k < 0 || !d_h || !d_dn_out || !d_tok_slots || !d_rw || !d_shared || !d_sg || !d_raw) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_pf_moe_combine_hc_inject_kernel,
         dim3(static_cast<unsigned>((D4 + 255) / 256), static_cast<unsigned>(n)),
@@ -909,8 +913,9 @@ void mix_pf_moe_combine_hc_inject_f32(
 }
 
 void mix_bf16_to_f16_f32(const uint16_t* d_in, uint16_t* d_out, int n, void* stream) {
-    hipStream_t s = static_cast<hipStream_t>(stream);
     const int n4 = n >> 2;
+    if (n4 <= 0 || !d_in || !d_out) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_bf16_to_f16_kernel,
         dim3(static_cast<unsigned>((n4 + 255) / 256)),

@@ -11,11 +11,37 @@ bool FileExpertSource::open_gguf(std::string& err) {
     const size_t cut = gguf_.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : gguf_.substr(0, cut + 1);
     std::map<std::string, size_t> index;
+    auto cleanup_maps = [&]() {
+        for (Map& m : maps_) {
+#if defined(_WIN32)
+            if (m.base != nullptr) UnmapViewOfFile(m.base);
+            if (m.mapping != nullptr) CloseHandle(m.mapping);
+            if (m.file != nullptr && m.file != INVALID_HANDLE_VALUE) CloseHandle(m.file);
+#else
+            if (m.base != nullptr && m.bytes > 0) munmap((void*) m.base, (size_t) m.bytes);
+            if (m.fd >= 0) ::close(m.fd);
+#endif
+        }
+        maps_.clear();
+        paths_.clear();
+        role_ptr_.clear();
+        role_bytes_.clear();
+        role_file_.clear();
+    };
+    if (n_layers_ <= 0 || n_expert_ <= 0 || lay.fmt.size() < (size_t) n_layers_ || lay.bytes.size() < (size_t) n_layers_) {
+        err = "FileExpertSource: invalid GGUF expert layout geometry";
+        return false;
+    }
     role_ptr_.assign((size_t) (3 * n_layers_), nullptr);
     role_bytes_.assign((size_t) (3 * n_layers_), 0);
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
         const auto& fm = lay.fmt[(size_t) l];
+        if (lay.bytes[(size_t) l] < fm.down_off) {
+            cleanup_maps();
+            err = "FileExpertSource: invalid GGUF down_off exceeds layer blob bytes";
+            return false;
+        }
         const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * l + r);
@@ -31,8 +57,9 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 HANDLE f = CreateFileW(wpath.data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                        FILE_ATTRIBUTE_NORMAL, nullptr);
                 LARGE_INTEGER sz{};
-                if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &sz)) {
+                if (f == INVALID_HANDLE_VALUE || !GetFileSizeEx(f, &sz) || sz.QuadPart <= 0) {
                     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+                    cleanup_maps();
                     err = "FileExpertSource: cannot open " + path;
                     return false;
                 }
@@ -41,6 +68,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 if (view == nullptr) {
                     if (mh != nullptr) CloseHandle(mh);
                     CloseHandle(f);
+                    cleanup_maps();
                     err = "FileExpertSource: cannot map " + path;
                     return false;
                 }
@@ -53,11 +81,12 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 struct stat st{};
                 if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
                     if (fd >= 0) ::close(fd);
+                    cleanup_maps();
                     err = "FileExpertSource: cannot open " + path;
                     return false;
                 }
                 void* view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-                if (view == MAP_FAILED) { ::close(fd); err = "FileExpertSource: cannot map " + path; return false; }
+                if (view == MAP_FAILED) { ::close(fd); cleanup_maps(); err = "FileExpertSource: cannot map " + path; return false; }
                 advise_mapped_experts(view, (size_t) st.st_size, path, fd);
                 m.fd = fd;
                 m.bytes = (uint64_t) st.st_size;
@@ -69,8 +98,15 @@ bool FileExpertSource::open_gguf(std::string& err) {
             }
             const Map& m = maps_[it->second];
             role_file_[i] = (int) it->second;
+            if (i >= lay.gguf_off.size() ||
+                (per[r] > 0 && (uint64_t) n_expert_ > (std::numeric_limits<uint64_t>::max)() / per[r])) {
+                cleanup_maps();
+                err = "FileExpertSource: GGUF expert span metadata overflow in " + path;
+                return false;
+            }
             const uint64_t at = lay.gguf_off[i], bytes = per[r] * (uint64_t) n_expert_;
             if (at > m.bytes || bytes > m.bytes - at) {   // check_experts_gguf proved it; the mapping must agree
+                cleanup_maps();
                 err = "FileExpertSource: an expert span runs past the end of " + path;
                 return false;
             }
@@ -78,6 +114,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
             role_bytes_[i] = per[r];
         }
     }
+    if (maps_.empty()) { err = "FileExpertSource: no GGUF shards mapped"; return false; }
     base_ = maps_.front().base;       // "opened"; mapped_blob answers nullptr in this mode
     warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers_ * n_expert_)]());
     for (uint64_t b : layer_blob_bytes_) stage_blob_ = std::max(stage_blob_, b);
@@ -129,6 +166,12 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
         uint64_t at = 0;
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * layer + r);
+            if (role_ptr_[i] == nullptr) return false;
+#if defined(__GNUC__) || defined(__clang__)
+            if (r + 1 < 3 && role_ptr_[i + 1] != nullptr) {
+                __builtin_prefetch(role_ptr_[i + 1] + (size_t) ((uint64_t) expert * role_bytes_[i + 1]), 0, 0);
+            }
+#endif
             const uint64_t per = role_bytes_[i];
             std::memcpy(dst + at, role_ptr_[i] + (size_t) ((uint64_t) expert * per), (size_t) per);
             at += per;
@@ -290,16 +333,17 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
                         return;
                     }
                     HANDLE sec = CreateFileMappingW(mf, nullptr, PAGE_READONLY, 0, 0, nullptr);
-                    uint8_t* vraw = sec != nullptr
-                                        ? (uint8_t*) MapViewOfFile(sec, FILE_MAP_READ, (DWORD) ((off >> 32) & 0xFFFFFFFFu),
-                                                                   (DWORD) (off & 0xFFFFFFFFu), (SIZE_T) per)
-                                        : nullptr;
-                    if (vraw == nullptr && sec != nullptr && (off & 0xFFFF) != 0) {
+                    void* vbase = sec != nullptr
+                                      ? MapViewOfFile(sec, FILE_MAP_READ, (DWORD) ((off >> 32) & 0xFFFFFFFFu),
+                                                      (DWORD) (off & 0xFFFFFFFFu), (SIZE_T) per)
+                                      : nullptr;
+                    uint8_t* vraw = static_cast<uint8_t*>(vbase);
+                    if (vbase == nullptr && sec != nullptr && (off & 0xFFFF) != 0) {
                         // MapViewOfFile wants a 64 KiB-aligned file offset: fall back to a rounded window
                         const uint64_t mb = off & ~(uint64_t) 0xFFFF;
-                        vraw = (uint8_t*) MapViewOfFile(sec, FILE_MAP_READ, (DWORD) ((mb >> 32) & 0xFFFFFFFFu),
-                                                        (DWORD) (mb & 0xFFFFFFFFu), (SIZE_T) (per + (off - mb)));
-                        if (vraw != nullptr) vraw += (off - mb);
+                        vbase = MapViewOfFile(sec, FILE_MAP_READ, (DWORD) ((mb >> 32) & 0xFFFFFFFFu),
+                                              (DWORD) (mb & 0xFFFFFFFFu), (SIZE_T) (per + (off - mb)));
+                        if (vbase != nullptr) vraw = static_cast<uint8_t*>(vbase) + (off - mb);
                     }
                     if (vraw != nullptr) {
                         const uint8_t* mv = vraw;
@@ -322,7 +366,7 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
                                      (unsigned long long) per, (unsigned long long) d_diff,
                                      (unsigned long long) b_diff, verdict,
                                      (unsigned long long) xd, (unsigned long long) std::min<uint64_t>(per, xd + 32), hxm);
-                        UnmapViewOfFile((void*) (vraw - (off & 0xFFFF)));
+                        UnmapViewOfFile(vbase);
                     } else {
                         std::fprintf(stderr, "strata nan879-verify: ARBITRATION map failed (error %lu)\n",
                                      GetLastError());
@@ -393,7 +437,8 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         // STRATA_STAGE_PIN: 0 keeps them pageable (as before 0.1.41), 1 always tries to pin, unset (the default) pins while
         // the host has kStagePinFloor of RAM to spare beside this buffer (the pool grows to ~257 buffers, 0.4-0.6 GiB):
         // a low-RAM box keeps pageable ones instead of paying for the pinning (recommend, never force).
-        static const int pin_mode = [] { const char* v = std::getenv("STRATA_STAGE_PIN"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
+        const char* pin_env = std::getenv("STRATA_STAGE_PIN");
+        const int pin_mode = (pin_env == nullptr) ? -1 : (std::atoi(pin_env) != 0 ? 1 : 0);
         bool want_pin = pin_mode != 0;
         if (pin_mode < 0) {
             uint64_t avail = 0;
@@ -412,6 +457,7 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
             constexpr size_t kHuge = 2u << 20;
             const size_t need = (size_t) stage_blob_;
             const size_t align = need >= kHuge ? kHuge : 4096u;
+            if (need > (std::numeric_limits<size_t>::max)() - (align - 1)) return false;
             const size_t alloc_sz = (need + align - 1) & ~(align - 1);
             void* ap = nullptr;
             if (posix_memalign(&ap, align, alloc_sz) != 0) {
@@ -555,10 +601,19 @@ uint64_t gate_cache_room() {
     const int mfd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
     if (mfd < 0) return 0;
     char mbuf[8192];
-    const ssize_t mgot = ::read(mfd, mbuf, sizeof(mbuf) - 1);
+    size_t mgot = 0;
+    while (mgot < sizeof(mbuf) - 1) {
+        const ssize_t r = ::read(mfd, mbuf + mgot, (sizeof(mbuf) - 1) - mgot);
+        if (r > 0) {
+            mgot += (size_t) r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
     ::close(mfd);
-    if (mgot <= 0) return 0;
-    mbuf[(size_t) mgot] = '\0';
+    if (mgot == 0) return 0;
+    mbuf[mgot] = '\0';
     if (const char* pos = std::strstr(mbuf, "MemAvailable:")) {
         char* end = nullptr;
         const uint64_t kb = std::strtoull(pos + 13, &end, 10);
@@ -666,6 +721,7 @@ void FileExpertSource::stage_free_events() {
 }
 
 const uint8_t* FileExpertSource::staged_blob(int64_t layer, int64_t expert) {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const int64_t key = layer * n_expert_ + expert;
     size_t v = 0;
     bool fill = false;

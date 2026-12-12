@@ -85,6 +85,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include "strata/platform/cpu_relax.hpp"
 
 namespace strata::core {
@@ -113,12 +114,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     split_logits_materialized_ = false;
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
+    if (tokens == nullptr || out == nullptr || g_ == nullptr || ss_ == nullptr) { err = "verify: null input or uninitialized state"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
     if (T > kVerifyMaxT && (next_ != nullptr || lb_ > 0)) { err = "verify: windows past 8 tokens need one stage"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
+    if (pos0 < 0 || pos0 > max_cells - T) { err = "verify: the window runs past the context"; return false; }
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
@@ -140,6 +143,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
+    if (do_ple && T > kVerifyLongT) { err = "verify: PLE window exceeds kVerifyLongT"; return false; }
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -182,15 +186,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
-        static const bool threaded_launch = [] {
-            const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
-            return value != nullptr && value[0] == '1';
-        }();
+        const char* async_launch_env = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
+        const bool threaded_launch = (async_launch_env != nullptr && async_launch_env[0] == '1');
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
         // before the call returns, and what a call that has not returned looks like after 50 ms ... 10 s (STRIX-TDR).
         std::atomic<bool> probe_done{false};
         std::thread probe_th;
+        struct ProbeJoin {
+            std::atomic<bool>& done;
+            std::thread& th;
+            ~ProbeJoin() {
+                done.store(true, std::memory_order_release);
+                if (th.joinable()) th.join();
+            }
+        } probe_join{probe_done, probe_th};
         if (probe_this) {
             probe_t0 = Clock::now();
             size_t fm = 0, tm = 0;
@@ -281,7 +291,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             *flag = 1;
         }
     } else {
-    static const auto verify_timeout = [] {
+    const auto verify_timeout = [] {
         constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
         const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
         const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
@@ -368,19 +378,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
         VDBG("layer %lld served\n", (long long) l);
-        if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
+        if (g_trace) trace_ev((h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ == want) ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         if (h_bal_ != nullptr) {   // set_pcie_balance: the step's plan, its CPU and its PCIe experts
             const size_t bi = (size_t) ((k / G) * 2 + grp);
-            bal_ok_[bi] = *(volatile uint32_t*) h_flagA_ == want;
-            bal_nc_[bi] = bal_ok_[bi] ? sink_.cpu_jobs : 0;
-            bal_np_[bi] = bal_ok_[bi] ? sink_.counts[2] : 0;
+            if (bi < bal_ok_.size() && bi < bal_nc_.size() && bi < bal_np_.size()) {
+                bal_ok_[bi] = (h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ == want);
+                bal_nc_[bi] = bal_ok_[bi] ? sink_.cpu_jobs : 0;
+                bal_np_[bi] = bal_ok_[bi] ? sink_.counts[2] : 0;
+            }
             sink_.cpu_jobs = 0;
         }
-        if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (!sink_.device_hits_only && h_flagA_ != nullptr && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -402,7 +414,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ms_host += ms_since(tp);
         }
         if (!(test_stall && k + 1 == steps)) *flag = want;
-        if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
+        if (h_bal_ != nullptr) {
+            const size_t bi = (size_t) ((k / G) * 2 + grp);
+            if (bi < bal_p_.size()) bal_p_[bi] = ms_since(b);
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
@@ -543,7 +558,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (static const char* const logits_path = std::getenv("STRATA_LOGITS_DUMP"); logits_path != nullptr && logits_path[0] != '\0') {
         static std::FILE* lf = std::fopen(logits_path, "wb");
         static int32_t lrec = 0;
-        if (lf != nullptr) {
+        if (lf != nullptr && head_logits_ != nullptr && n_vocab_ > 0) {
             ensure_full_logits(T, false);
             thread_local std::vector<float> h;
             h.resize((size_t) T * (size_t) n_vocab_);
@@ -568,7 +583,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
         static bool reported = false;
-        if (!reported) {
+        if (!reported && head_logits_ != nullptr && n_vocab_ > 0) {
             ensure_full_logits(T, false);
             thread_local std::vector<float> h;
             h.resize((size_t) T * (size_t) n_vocab_);

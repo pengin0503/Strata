@@ -21,6 +21,11 @@ const clip = (value, max) => {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
+const safeNonNeg = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
 /** The steps one helper's row keeps for "View log" (#5254): the newest ones, short, so the parent's saved chat stays small. */
 export const MAX_STEPS = 20;
 /** Structured replies kept for the helper work view (#6516). */
@@ -49,7 +54,7 @@ export class ChildProjector {
   /**
    * @param {{id:string, name?:string, task?:string, now?:()=>number}} options
    */
-  constructor({ id, name = 'Helper', task = '', now = () => Date.now() }) {
+  constructor({ id, name = 'Helper', task = '', now = () => Date.now() } = {}) {
     this.id = id;
     this.name = clip(name, 60) || 'Helper';
     this.task = clip(task, 140);
@@ -76,16 +81,18 @@ export class ChildProjector {
   /** The row as the UI merges it. */
   agent() {
     const at = this.now();
-    const done = this.status === 'completed' || this.status === 'failed' || this.status === 'cancelled';
+    const done = this.finished;
     let description = this.task;
     if (this.status === 'queued') description = this.task ? `Waiting for its turn. ${this.task}` : 'Waiting for its turn.';
     if (this.status === 'working' && this.activity) description = this.activity;
     if (this.status === 'completed') description = this.closing ? clip(this.closing, 140) : 'Finished.';
     if (this.status === 'failed') description = this.failure ?? 'Stopped because something went wrong.';
     if (this.status === 'cancelled') description = this.progressStop ?? (this.limitReached ? 'Stopped: it reached the helper time limit.' : 'Stopped.');
+    const endAt = done && Number.isFinite(this.endedAt) ? this.endedAt : at;
+    const rawDuration = endAt - this.startedAt;
     return {
       id: this.id, name: this.name, description, status: this.status,
-      durationMs: Math.max(0, (done && Number.isFinite(this.endedAt) ? this.endedAt : at) - this.startedAt), tokens: this.tokens, updatedAt: at,
+      durationMs: Number.isFinite(rawDuration) ? Math.max(0, rawDuration) : 0, tokens: this.tokens, updatedAt: at,
       ...(this.steps.length ? { steps: this.steps.slice(-MAX_STEPS) } : {}),
       ...(this.replies.length ? { replies: this.replies.slice(-MAX_REPLIES) } : {}),
     };
@@ -124,7 +131,7 @@ export class ChildProjector {
       const f = item.frame;
       if (f?.type === 'chunk' && f.chunk?.type === 'usage' && f.chunk.usage) {
         this.sawUsage = true;
-        this.tokens += (Number(f.chunk.usage.inputTokens) || 0) + (Number(f.chunk.usage.outputTokens) || 0);
+        this.tokens += safeNonNeg(f.chunk.usage.inputTokens) + safeNonNeg(f.chunk.usage.outputTokens);
         row = true;
       } else if (f?.type === 'chunk' && (f.chunk?.type === 'text-delta' || f.chunk?.type === 'reasoning-delta')) {
         if (this.status === 'queued') set('working');
@@ -133,9 +140,9 @@ export class ChildProjector {
       }
       return { frames, row };
     }
-    if (item.type !== 'event' || !item.event) return { frames, row };
+    if (item.type !== 'event' || !item.event || typeof item.event !== 'object') return { frames, row };
     const e = item.event;
-    const d = e.data ?? {};
+    const d = e.data && typeof e.data === 'object' ? e.data : {};
     switch (e.type) {
       case 'step/start':
       case 'turn/start':
@@ -149,8 +156,9 @@ export class ChildProjector {
         if (text) {
           this.closing = text;
           this.#step({ said: clip(text, 400) });
-          const atMs = Number.isFinite(e.time) && e.time > 0 ? e.time : this.now();
-          this.replies.push({ id: `${this.id}:r${++this.replySeq}`, text: text.slice(0, 4000), at: new Date(atMs).toISOString() });
+          const rawAtMs = Number.isFinite(e.time) && e.time > 0 ? e.time : this.now();
+          const safeAtMs = Number.isFinite(rawAtMs) && Math.abs(rawAtMs) <= 8.64e15 ? rawAtMs : Date.now();
+          this.replies.push({ id: `${this.id}:r${++this.replySeq}`, text: text.slice(0, 4000), at: new Date(safeAtMs).toISOString() });
           if (this.replies.length > MAX_REPLIES) this.replies.splice(0, this.replies.length - MAX_REPLIES);
           row = true;
         }
@@ -200,10 +208,12 @@ export class ChildProjector {
         if (!entry) break;
         if (entry.asked) {
           const wasDenied = entry.card.state === 'denied';
+          const endTime = Number.isFinite(e.time) ? e.time : 0;
+          const startTime = Number.isFinite(entry.calledAt) ? entry.calledAt : endTime;
           const frame = this.#card(callId, {
             state: wasDenied ? 'denied' : d.message?.isError === true ? 'error' : 'done',
             result: wasDenied ? entry.card.result : resultText(d.message),
-            durationMs: Math.max(0, (e.time ?? 0) - (entry.calledAt ?? e.time ?? 0)),
+            durationMs: Math.max(0, endTime - startTime),
           });
           if (frame) frames.push(frame);
         }
@@ -212,7 +222,7 @@ export class ChildProjector {
         break;
       }
       case 'turn/end': {
-        const reason = d.reason ?? { kind: 'completed' };
+        const reason = d.reason && typeof d.reason === 'object' ? d.reason : { kind: 'completed' };
         this.endedAt = this.now();
         if (this.progressStop && reason.kind !== 'error') { this.#step({ said: this.progressStop }); set('cancelled'); }
         else if (reason.kind === 'aborted') set('cancelled');
@@ -226,6 +236,7 @@ export class ChildProjector {
             if (frame) frames.push(frame);
           }
         }
+        this.asked.clear();
         row = true;
         break;
       }

@@ -110,6 +110,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
         // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a
         // hit, and using one for the other is how a hit's row would get two experts summed into it.
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(b, 0, 3);
+        __builtin_prefetch(b + 64, 0, 3);
+#endif
         ExpertJob& j = d.jobs[(size_t) njobs++];
         j.blob = b;
         j.act = &d.act;             // SHARED across the batch: one conversion serves all ten experts
@@ -207,9 +211,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
+    alignas(64) int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
-        int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+        alignas(64) int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
@@ -562,6 +566,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int16_t q = (e >= 0 && e < d.n_expert) ? miss_idx[(size_t) e] : (int16_t) -1;
         return q >= 0 ? mstate[(size_t) q] == want : (want == 0);
     };
+    bool prefetch_active = (npend > 0 && d.cold_mode != 2);
+    struct DispatchMultiGuard {
+        ExpertDispatch& d;
+        const int32_t* ids;
+        int64_t n;
+        bool& prefetch_active;
+        ~DispatchMultiGuard() {
+            if (prefetch_active && d.src != nullptr) {
+                d.src->prefetch_end();
+                prefetch_active = false;
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+            }
+        }
+    } dispatch_guard{d, ids, n_tok * k, prefetch_active};
     int njobs = 0, njobs_all = 0;
     bool first_pass = true;
     uint8_t want = 0;
@@ -617,11 +638,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     return;
                 }
                 jo = (int16_t) njobs++;
+#if defined(__GNUC__) || defined(__clang__)
+                __builtin_prefetch(b, 0, 3);
+                __builtin_prefetch(b + 64, 0, 3);
+#endif
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
                 nj.fmt = nullptr;
                 if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
+#if defined(__GNUC__) || defined(__clang__)
+                    __builtin_prefetch(zp[1], 0, 3);
+                    __builtin_prefetch(zp[2], 0, 3);
+#endif
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
                     f = lay.fmt[(size_t) d.layers];
@@ -685,6 +714,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (npend > 0) {
         d.src->prefetch_end();
+        prefetch_active = false;
         static thread_local const ExpertSource* last_src = nullptr;
         static thread_local const FileExpertSource* last_fs = nullptr;
         if (d.src != last_src) {

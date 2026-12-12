@@ -232,7 +232,7 @@ static bool gr_up_pf_dispatch(int pf, int n_tok, const GrMulti& m, const float* 
 // memory, the by-value launch argument), whatever the window is.
 static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                       unsigned long long* stamp_buf, int stamp_i0) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+    if (a == nullptr || n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         std::fprintf(stderr, "fused_gr_read_multi: invalid arguments\n");
         std::exit(1);
     }
@@ -476,7 +476,10 @@ __global__ void __launch_bounds__(256, 4) gr_quantize_q8_0_kernel(const uint16_t
         o[0] = (uint8_t) (h & 255u);
         o[1] = (uint8_t) (h >> 8);
     }
-    o[2 + lane] = (uint8_t) (int8_t) lrintf(roundf(v * id));
+    long qv = lrintf(roundf(v * id));
+    if (qv > 127) qv = 127;
+    else if (qv < -127) qv = -127;
+    o[2 + lane] = (uint8_t) (int8_t) qv;
 }
 
 __global__ void __launch_bounds__(256, 4) gr_dequant_q8_0_kernel(const uint8_t* __restrict__ q8, uint16_t* __restrict__ out, int64_t nb) {
@@ -489,10 +492,12 @@ __global__ void __launch_bounds__(256, 4) gr_dequant_q8_0_kernel(const uint8_t* 
 }
 
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0 || !q8 || !bf16) return;
     gr_dequant_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
 }
 
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream) {
+    if (n_blocks <= 0 || !bf16 || !out) return;
     gr_quantize_q8_0_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(bf16, out, n_blocks);
 }
 
@@ -803,6 +808,7 @@ __global__ void __launch_bounds__(256, 4) hc_q8_bf16_kernel(const int8_t* __rest
 }  // namespace
 
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream) {
+    if (n <= 0 || !codes || !scales || !out) return;
     hc_q8_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const int8_t*) codes, scales, out, n);
 }
 

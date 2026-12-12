@@ -138,8 +138,10 @@ export function CommandPalette({ open }: {
     useEffect(() => {
         if (open && selectedCmdId) {
             const el = document.getElementById(`command-${selectedCmdId}`);
-            if (el && listRef.current?.contains(el))
-                el.scrollIntoView({ block: 'nearest' });
+            if (el && listRef.current?.contains(el)) {
+                try { el.scrollIntoView({ block: 'nearest' }); }
+                catch { /* ignore WebKitGTK scrollIntoView edge cases */ }
+            }
         }
     }, [open, selectedCmdId, safeCursor]);
     const onKeyDown = (e: React.KeyboardEvent) => {
@@ -149,7 +151,12 @@ export function CommandPalette({ open }: {
                 e.stopPropagation();
             return;
         }
-        if (e.key === 'ArrowDown') {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            setPalette(false);
+        }
+        else if (e.key === 'ArrowDown') {
             e.preventDefault();
             setCursor((c) => (flat.length ? Math.min(flat.length - 1, c + 1) : 0));
         }
@@ -160,6 +167,8 @@ export function CommandPalette({ open }: {
         else if (e.key === 'Enter') {
             e.preventDefault();
             const target = flat[safeCursor];
+            if (!target)
+                return;
             setPalette(false);
             invokeCommand(target);
         }

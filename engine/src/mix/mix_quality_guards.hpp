@@ -160,6 +160,9 @@ public:
 private:
     void push_ring(int32_t token_id) noexcept {
         const size_t cap = ring_.size();
+        if (cap == 0) {
+            return;
+        }
         ring_[ring_head_] = token_id;
         ++ring_head_;
         if (ring_head_ == cap) {
@@ -173,6 +176,9 @@ private:
     // offset == 0 is the most recently pushed token; offset == ring_count_ - 1 is oldest.
     int32_t ring_from_back(size_t offset) const noexcept {
         const size_t cap = ring_.size();
+        if (cap == 0) {
+            return 0;
+        }
         const size_t off = (offset < cap) ? offset : (offset % cap);
         const size_t idx = (ring_head_ > off) ? (ring_head_ - 1u - off)
                                               : (ring_head_ + cap - 1u - off);
@@ -346,6 +352,9 @@ public:
 private:
     static uint32_t decode_utf8_next(std::string_view s, size_t& i) noexcept {
         const size_t n = s.size();
+        if (i >= n) {
+            return 0xFFFDu;
+        }
         const uint8_t b0 = static_cast<uint8_t>(s[i]);
         if (b0 < 0x80u) {
             ++i;
@@ -504,7 +513,7 @@ public:
         if (candidates == nullptr || logits == nullptr || count == 0) {
             return 0;
         }
-        const float mask_val = std::isnan(neg_inf)
+        const float mask_val = (std::isnan(neg_inf) || (std::isinf(neg_inf) && neg_inf > 0.0f))
                                    ? -std::numeric_limits<float>::infinity()
                                    : neg_inf;
         const size_t limit = std::min(count, kMaxTopK);
@@ -513,8 +522,9 @@ public:
             if (is_token_allowed(candidates[i])) {
                 if (std::isnan(logits[i])) {
                     logits[i] = mask_val;
+                } else {
+                    ++allowed;
                 }
-                ++allowed;
             } else {
                 logits[i] = mask_val;
             }
@@ -528,8 +538,15 @@ public:
     size_t mask_top_k(const std::vector<std::string_view>& candidates,
                       std::vector<float>& logits,
                       float neg_inf = -std::numeric_limits<float>::infinity()) const noexcept {
+        const float mask_val = (std::isnan(neg_inf) || (std::isinf(neg_inf) && neg_inf > 0.0f))
+                                   ? -std::numeric_limits<float>::infinity()
+                                   : neg_inf;
         const size_t n = std::min(candidates.size(), logits.size());
-        return mask_top_k(candidates.data(), logits.data(), n, neg_inf);
+        const size_t allowed = mask_top_k(candidates.data(), logits.data(), n, mask_val);
+        for (size_t i = n; i < logits.size(); ++i) {
+            logits[i] = mask_val;
+        }
+        return allowed;
     }
 
     bool is_complete() const noexcept {
@@ -573,9 +590,15 @@ private:
         uint8_t u_hex_remaining = 0;
 
         ContainerKind top_kind() const noexcept {
+            if (depth == 0 || depth > kMaxNestingDepth) {
+                return ContainerKind::Object;
+            }
             return ((stack_bits >> (depth - 1u)) & 1ULL) ? ContainerKind::Array : ContainerKind::Object;
         }
         void push_kind(ContainerKind k) noexcept {
+            if (depth >= kMaxNestingDepth) {
+                return;
+            }
             const uint64_t mask = 1ULL << depth;
             if (k == ContainerKind::Array) stack_bits |= mask;
             else stack_bits &= ~mask;
@@ -930,6 +953,9 @@ private:
             case JsonExpect::InLiteral: {
                 static constexpr const char* kLiterals[3] = {"true", "false", "null"};
                 static constexpr uint8_t kLengths[3] = {4, 5, 4};
+                if (st.lit_kind >= 3u) {
+                    return false;
+                }
                 const char* target = kLiterals[st.lit_kind];
                 const uint8_t len = kLengths[st.lit_kind];
                 if (st.lit_pos < len && c == target[st.lit_pos]) {

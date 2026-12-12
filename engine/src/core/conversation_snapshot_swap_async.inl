@@ -12,7 +12,7 @@ bool swap_range(const void* p, size_t n) {
 bool swap_overlap(const void* a, size_t an, const void* b, size_t bn) {
     if (!an || !bn) return false;
     const uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x < y + bn && y < x + an;
+    return (x < y) ? (an > y - x) : (bn > x - y);
 }
 
 // Check full allocated segment capacities, not merely the currently used bytes.
@@ -209,6 +209,10 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
+        if (bytes > 0 && (device == nullptr || expected == nullptr)) {
+            error = "conversation snapshot: missing verification buffer";
+            return false;
+        }
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
             if (!transfer(buffer.data(), static_cast<const uint8_t*>(device) + offset, n, error)) return false;
@@ -225,21 +229,29 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
+                const void* dev_ptr = authoritative[i] ? static_cast<const uint8_t*>(authoritative[i]) + at : nullptr;
+                return compare(dev_ptr, p, n, true);
             })) return false;
     if (st.kv_mode == 2 && image.cells > 0) {
+        if (image.page_size <= 0 || st.n_slots <= 0) {
+            error = "conversation snapshot: invalid paged K/V geometry";
+            return false;
+        }
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
-        const int64_t begin = std::max<int64_t>(0, end - st.n_slots);
-        for (size_t i = 0; i < 4; ++i) {
-            if (saved[i]->empty()) continue;
-            const size_t page_bytes = saved[i]->size() / size_t(end);
-            for (int64_t page = begin; page < end; ++page)
-                if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
-                        [&](const uint8_t* p, size_t n, size_t at) {
-                            const size_t offset = size_t(page % st.n_slots) * page_bytes + at - size_t(page) * page_bytes;
-                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
-                        })) return false;
+        if (end > 0) {
+            const int64_t begin = std::max<int64_t>(0, end - st.n_slots);
+            for (size_t i = 0; i < 4; ++i) {
+                if (saved[i]->empty()) continue;
+                const size_t page_bytes = saved[i]->size() / size_t(end);
+                for (int64_t page = begin; page < end; ++page)
+                    if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
+                            [&](const uint8_t* p, size_t n, size_t at) {
+                                const size_t offset = size_t(page % st.n_slots) * page_bytes + at - size_t(page) * page_bytes;
+                                const void* res_ptr = resident[i] ? static_cast<const uint8_t*>(resident[i]) + offset : nullptr;
+                                return compare(res_ptr, p, n, false);
+                            })) return false;
+            }
         }
     }
     fingerprint = hash;
@@ -315,9 +327,12 @@ bool conversation_park_async_begin(size_t need) {
     if (a.stage == nullptr) {
         // rounded up to 64 MiB: the next parks of a growing conversation reuse it instead of re-allocating (a cudaFree
         // synchronizes the device, and the checkpoint DMA is in flight at this point)
-        const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
+        constexpr size_t kStageAlign = (size_t) 64 << 20;
+        constexpr size_t kFreeHeadroom = (size_t) 3 << 29;
+        if (need > (std::numeric_limits<size_t>::max)() - (kStageAlign - 1)) return false;
+        const size_t want = (need + (kStageAlign - 1)) & ~(kStageAlign - 1);
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29) ||
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < kFreeHeadroom || fr - kFreeHeadroom < want ||
             cudaMalloc((void**) &a.stage, want) != cudaSuccess) {
             a.stage = nullptr;
             (void) cudaGetLastError();
@@ -357,6 +372,11 @@ bool conversation_park_async_launch(std::string& error) {
     const uint8_t* stage = a.slot != nullptr ? static_cast<const uint8_t*>(a.slot->p) : a.stage;
     a.slot = nullptr;
     if (a.items.empty()) return true;
+    if (stage == nullptr) {
+        a.items.clear();
+        error = "conversation snapshot stage: missing stage buffer";
+        return false;
+    }
     std::vector<ParkAsync::Item> items;
     items.swap(a.items);
     void* host[2] = {a.host[0], a.host[1]};
@@ -366,9 +386,9 @@ bool conversation_park_async_launch(std::string& error) {
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
     a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
         conversation_detail::background_thread_placement();
-        (void) cudaSetDevice(dev);
         cudaEvent_t done[2] = {nullptr, nullptr};
-        cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
+        cudaError_t e = cudaSetDevice(dev);
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
         if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
         struct Piece { uint8_t* dst; size_t n; };
         Piece held[2] = {{nullptr, 0}, {nullptr, 0}};

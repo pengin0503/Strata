@@ -257,6 +257,7 @@ const UNSAFE_SYNTAX = /[;&<>`${}()]|\r|\n|--%|\bout-file\b|\bset-content\b|\badd
  * @returns {string|null}
  */
 export function maskQuotes(text, quoted) {
+  if (typeof text !== 'string') return null;
   let out = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -425,8 +426,8 @@ export function blockedFolderIn(exec, blocked = []) {
   if (!Array.isArray(blocked) || !blocked.length) return null;
   const texts = strings(exec?.arguments).map(pathForm);
   for (const folder of blocked) {
-    for (const form of folder?.forms ?? []) {
-      if (!form) continue;
+    for (const form of Array.isArray(folder?.forms) ? folder.forms : []) {
+      if (typeof form !== 'string' || !form) continue;
       for (const t of texts) {
         let at = t.indexOf(form);
         while (at >= 0) {
@@ -460,23 +461,31 @@ export function apply(ctx, config = {}) {
     if (!session || typeof session !== 'object') return '';
     const parentId = session.header?.parentSession;
     if (session.header?.origin === 'subagent' && parentId && depth < 6) {
-      const parent = ctx.sessions.get(parentId);
+      const parent = ctx.sessions?.get?.(parentId);
       if (parent) return chatOf(parent, depth + 1);
     }
-    return session.id;
+    return typeof session.id === 'string' ? session.id : '';
   };
   async function askWeb(exec, gate, agent) {
     const chat = chatOf(agent.session);
-    let question = webAsking.get(chat);
+    let question = chat ? webAsking.get(chat) : null;
     if (!question) {
       question = ctx.approval.request({ agent, toolName: exec.name, callId: exec.callId, reason: gate.reason, displayReason: { en: gate.reason }, signal: exec.signal });
-      webAsking.set(chat, question);
-      if (webAsking.size > 256) webAsking.delete(webAsking.keys().next().value);
-      const forget = () => { if (webAsking.get(chat) === question) webAsking.delete(chat); };
-      question.then(forget, forget);
+      if (chat) {
+        webAsking.set(chat, question);
+        if (webAsking.size > 256) webAsking.delete(webAsking.keys().next().value);
+        const forget = () => { if (webAsking.get(chat) === question) webAsking.delete(chat); };
+        question.then(forget, forget);
+      }
     }
     const outcome = await question;
-    if (outcome === 'allowed-once') { webAllowed.add(chat); if (webAllowed.size > 512) webAllowed.delete(webAllowed.values().next().value); return null; }
+    if (outcome === 'allowed-once') {
+      if (chat) {
+        webAllowed.add(chat);
+        if (webAllowed.size > 512) webAllowed.delete(webAllowed.values().next().value);
+      }
+      return null;
+    }
     if (outcome === 'cancelled') return { kind: 'cancel' };
     return { kind: 'deny', reason: WEB_REFUSAL };
   }
@@ -486,14 +495,14 @@ export function apply(ctx, config = {}) {
     if (!session || typeof session !== 'object') return MANUAL_PRESET;
     const parentId = session.header?.parentSession;
     if (session.header?.origin === 'subagent' && parentId && depth < 6) {
-      const parent = ctx.sessions.get(parentId);
+      const parent = ctx.sessions?.get?.(parentId);
       if (parent) return effectivePreset(parent, depth + 1);
     }
     return ctx.permissionPresets.current(session);
   };
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    const agent = exec.agent;
+    const agent = exec?.agent;
     // Blocked folders hold in every mode, for every tool (run_code included) and for helpers, before anything else decides.
     const blocked = blockedDecision(exec, cfg.blocked);
     if (blocked) return blocked;
@@ -507,8 +516,8 @@ export function apply(ctx, config = {}) {
     }
     // A helper that was set to ask while the chat was in Manual must stop asking the moment the chat leaves Manual,
     // so a mode change applies to the very next tool call of a running goal and its helpers.
-    if (preset !== MANUAL_PRESET && agent.session.header?.origin === 'subagent' && ctx.approval.overrideOf(agent.session) === 'ask') {
-      agent.session.append('approval/policy', { policy: 'never' });
+    if (preset !== MANUAL_PRESET && agent.session?.header?.origin === 'subagent' && ctx.approval?.overrideOf?.(agent.session) === 'ask') {
+      agent.session.append?.('approval/policy', { policy: 'never' });
     }
     if (preset === PLAN_PRESET) return planDecision(exec) ?? next();
     if (preset !== MANUAL_PRESET) return next();
@@ -516,19 +525,20 @@ export function apply(ctx, config = {}) {
     if (!gate) return next();
     if (gate.web) {
       // The person's switch, or a yes already given in this chat: no question.
-      if (web.skipAsk === true || webAllowed.has(chatOf(agent.session))) return next();
+      const chatKey = chatOf(agent.session);
+      if (web.skipAsk === true || (chatKey && webAllowed.has(chatKey))) return next();
       // A helper's own approval policy is `never`; it must be `ask` for the question to reach the person.
-      if (agent.session.header?.origin === 'subagent' && ctx.approval.overrideOf(agent.session) !== 'ask') {
-        agent.session.append('approval/policy', { policy: 'ask' });
+      if (agent.session?.header?.origin === 'subagent' && ctx.approval?.overrideOf?.(agent.session) !== 'ask') {
+        agent.session.append?.('approval/policy', { policy: 'ask' });
       }
       return (await askWeb(exec, gate, agent)) ?? next();
     }
     // A child's approval policy is pinned to `never` by the Harness; asking is how its request reaches the person.
-    if (agent.session.header?.origin === 'subagent' && ctx.approval.overrideOf(agent.session) !== 'ask') {
-      agent.session.append('approval/policy', { policy: 'ask' });
+    if (agent.session?.header?.origin === 'subagent' && ctx.approval?.overrideOf?.(agent.session) !== 'ask') {
+      agent.session.append?.('approval/policy', { policy: 'ask' });
     }
     const downstream = await next();
-    if (downstream.kind !== 'allow') return downstream;
+    if (!downstream || downstream.kind !== 'allow') return downstream;
     return { kind: 'ask', reason: gate.reason, displayReason: { en: gate.reason } };
   }, { prepend: true });
 

@@ -55,6 +55,7 @@ from strata_control.childenv import quiet_crash_env
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -226,6 +227,12 @@ def engine_env(engine: Path | str) -> dict[str, str] | None:
             cand = str(Path(rocm_root) / sub)
             if Path(cand).is_dir() and cand not in dirs:
                 dirs.append(cand)
+        for cuda_root in (env.get("CUDA_HOME"), env.get("CUDA_PATH"), "/usr/local/cuda"):
+            if not cuda_root:
+                continue
+            cand = str(Path(cuda_root) / "lib64")
+            if Path(cand).is_dir() and cand not in dirs:
+                dirs.append(cand)
     existing = [p for p in env.get(var, "").split(os.pathsep) if p]
     env[var] = os.pathsep.join(dirs + [p for p in existing if p not in dirs])
     return env
@@ -246,7 +253,7 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
     probe costs one short process per flag, so only the wanted ones are probed.
     """
     try:
-        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=20,
+        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=20,
                               env=engine_env(engine))
     except (OSError, subprocess.SubprocessError):
         return None
@@ -274,7 +281,7 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     """
     try:
         proc = subprocess.run([*engine_command(engine), flag], capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                              timeout=timeout, env=engine_env(engine))
+                              encoding="utf-8", errors="replace", timeout=timeout, env=engine_env(engine))
     except (OSError, subprocess.SubprocessError):
         return False
     answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -416,9 +423,25 @@ class Tuner:
         }
 
     def save(self) -> None:
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        atomic.replace(tmp, self.state_file)
+        payload = json.dumps(self.to_dict(), indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=".job-", suffix=".tmp", dir=self.state_file.parent)
+        tmp = Path(tmp_name)
+        try:
+            try:
+                stream = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            atomic.replace(tmp, self.state_file)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _report_or_none(self) -> dict[str, Any] | None:
         if self.state not in ("completed", "cancelled", "failed"):
@@ -471,9 +494,20 @@ class Tuner:
                 "another tuning job holds the exclusive device lease "
                 f"({other.get('id', 'unknown')}, pid {other.get('pid', '?')}); "
                 "finish or cancel it, or remove the lease if that job is gone") from None
-        with os.fdopen(fd, "w") as fh:
-            json.dump({"id": self.id, "pid": os.getpid(), "at": self.clock(),
-                       "devices": self.plan.devices}, fh)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            lease.unlink(missing_ok=True)
+            raise
+        try:
+            with fh:
+                json.dump({"id": self.id, "pid": os.getpid(), "at": self.clock(),
+                           "devices": self.plan.devices}, fh)
+                fh.flush()
+        except BaseException:
+            lease.unlink(missing_ok=True)
+            raise
         self._lease = lease
 
     def _release_lease(self) -> None:
@@ -698,7 +732,7 @@ class Tuner:
         drift = None
         if baselines and rechecks:
             first, last = baselines[0].median(metric), rechecks[-1].median(metric)
-            if first is not None and last is not None and first:
+            if first is not None and last is not None and math.isfinite(first) and math.isfinite(last) and first != 0:
                 drift = {"metric": metric, "first": first, "last": last,
                          "relative": (last - first) / first,
                          "note": ("the baseline was measured again after the sweep; a large "
@@ -741,11 +775,15 @@ class Tuner:
         """How many combinations the offered dimensions describe, before any bound."""
         offered = {x.get("id") for x in self.plan.dimensions}
         total = 1
+        matched = False
         for dim in DIMENSIONS:
             if dim.id in offered:
                 spec = next(x for x in self.plan.dimensions if x.get("id") == dim.id)
-                total *= len(spec.get("values") or dim.values)
-        return total if offered else 0
+                vals = spec.get("values") or dim.values
+                if vals:
+                    total *= len(vals)
+                    matched = True
+        return total if matched else 0
 
     def _record_history(self) -> None:
         """Store this sweep and report what it is comparable to.

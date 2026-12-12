@@ -5,10 +5,12 @@ import { checkWholeNumber, numberProblem } from '../lib/number-field';
 import { useEffect, useRef, useState } from 'react';
 import { Btn, Dialog } from '../components/ui';
 import { saveEngine, useStore } from '../lib/store';
+
 function finiteNumber(raw: unknown, fallback = 0): number {
     const n = Number(raw);
     return Number.isFinite(n) ? n : fallback;
 }
+
 export function SamplingDrawer({ open, onClose }: {
     open: boolean;
     onClose: () => void;
@@ -36,7 +38,7 @@ export function SamplingDrawer({ open, onClose }: {
     const value = (id: string) => local[id] ?? expert.find(p => p.id === id)?.value ?? 0;
     const dirty = Object.entries(local).some(([id, v]) => v !== expert.find(p => p.id === id)?.value);
     const numberFields = [{ id: 'sample.seed', label: 'Seed', min: -1, max: 2147483647 }, { id: 'sample.maxTokens', label: 'Max output tokens', min: 0, max: 1048576 }];
-    const formatNumber = (n: number) => n.toLocaleString(localeTag());
+    const formatNumber = (n: number) => Number.isFinite(n) ? n.toLocaleString(localeTag()) : '0';
     const problemOf = (field: { id: string; min: number; max: number }) => typed[field.id] === undefined ? null : numberProblem(checkWholeNumber(typed[field.id], field.min, field.max), field.min, field.max, formatNumber);
     const invalid = numberFields.some(field => problemOf(field));
     async function save() {
@@ -63,31 +65,31 @@ export function SamplingDrawer({ open, onClose }: {
     function slider(id: string, label: string, min: number, max: number, step: number, hint: string) {
         const numericValue = finiteNumber(value(id), min);
         return <div className="sampling-field" key={id}>
-      <div className="row row--between"><label htmlFor={`response-${id}`} className="strong">{tr(label)}</label><output htmlFor={`response-${id}`}>{tr(numericValue.toFixed(step < 1 ? 2 : 0))}</output></div>
+      <div className="row row--between"><label htmlFor={`response-${id}`} className="strong">{tr(label)}</label><output htmlFor={`response-${id}`}>{numericValue.toFixed(step < 1 ? 2 : 0)}</output></div>
       <input id={`response-${id}`} type="range" className="st-slider" min={min} max={max} step={step} value={numericValue} disabled={pending || !engine} aria-describedby={`response-hint-${id}`} onChange={e => { const n = Number(e.target.value); if (Number.isFinite(n)) setLocal(prev => ({ ...prev, [id]: n })); }}/>
       <p className="small muted" id={`response-hint-${id}`}>{tr(hint)}</p>
     </div>;
     }
     return <Dialog open={open} title={tr("Response settings")} onClose={() => !pending && onClose()} actions={<><Btn disabled={pending || !engine} onClick={reset}>{tr("Reset defaults")}</Btn><Btn disabled={pending} onClick={onClose}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || !dirty || invalid} onClick={() => void save()}>{tr(pending ? 'Saving…' : 'Save changes')}</Btn></>}>
     <div className="editor-tabs" role="tablist" aria-label={tr("Response settings sections")}>
-      {tr((['sampling', 'advanced'] as const).map(t => <button key={t} id={`response-tab-${t}`} role="tab" aria-selected={tab === t} aria-controls={`response-panel-${t}`} tabIndex={tab === t ? 0 : -1} onClick={() => setTab(t)} onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229) return; if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      {(['sampling', 'advanced'] as const).map(t => <button key={t} id={`response-tab-${t}`} role="tab" aria-selected={tab === t} aria-controls={`response-panel-${t}`} tabIndex={tab === t ? 0 : -1} onClick={() => setTab(t)} onKeyDown={e => { if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') return; if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
         e.preventDefault();
         const next = tab === 'sampling' ? 'advanced' : 'sampling';
         setTab(next);
         document.getElementById(`response-tab-${next}`)?.focus();
-    } }}>{tr(t === 'sampling' ? 'Sampling' : 'Advanced')}</button>))}
+    } }}>{tr(t === 'sampling' ? 'Sampling' : 'Advanced')}</button>)}
     </div>
     <div className="settings-tab-panel" role="tabpanel" id={`response-panel-${tab}`} aria-labelledby={`response-tab-${tab}`}>
-      {tr(tab === 'sampling' ? <div className="stack">
-        {tr(slider('sample.temp', 'Temperature', 0, 2, .05, 'Lower is focused; higher is more varied.'))}
-        {tr(slider('sample.topP', 'Top-p', 0, 1, .01, 'Limits sampling to the most likely vocabulary.'))}
-        {tr(slider('sample.topK', 'Top-k', 0, 200, 1, 'Candidate tokens. Zero removes this limit.'))}
+      {tab === 'sampling' ? <div className="stack">
+        {slider('sample.temp', 'Temperature', 0, 2, .05, 'Lower is focused; higher is more varied.')}
+        {slider('sample.topP', 'Top-p', 0, 1, .01, 'Limits sampling to the most likely vocabulary.')}
+        {slider('sample.topK', 'Top-k', 0, 200, 1, 'Candidate tokens. Zero removes this limit.')}
       </div> : <div className="stack">
-        {tr(slider('sample.repeat', 'Repetition penalty', .5, 3, .01, 'Above 1 discourages repeated text.'))}
-        <div className="sampling-number-grid">{tr(numberFields.map(field => { const problem = problemOf(field); const note = problem ? tr(problem.text, problem.args) : null; return <label className="input-field" key={field.id}><span>{tr(field.label)}</span><input className="st-input" type="number" inputMode="numeric" min={field.min} max={field.max} step={1} disabled={pending || !engine} value={typed[field.id] ?? String(finiteNumber(value(field.id), 0))} aria-invalid={problem ? true : undefined} aria-describedby={`response-note-${field.id}`} {...ime.events} onKeyDown={e => { if (ime.owns(e)) { if (e.key === 'Escape') e.preventDefault(); return; } if (e.key === 'Enter' && !invalid && dirty && !pending) { e.preventDefault(); void save(); } }} onChange={e => { const text = e.target.value; setTyped(prev => ({ ...prev, [field.id]: text })); const check = checkWholeNumber(text, field.min, field.max); if (check.ok) setLocal(prev => ({ ...prev, [field.id]: check.value })); }}/><small id={`response-note-${field.id}`} className={problem ? 'field-problem' : 'muted'} role={problem ? 'alert' : undefined}>{note ?? tr(field.id === 'sample.seed' ? '−1 chooses a random seed.' : '0 uses the engine default.')}</small></label>; }))}</div>
+        {slider('sample.repeat', 'Repetition penalty', .5, 3, .01, 'Above 1 discourages repeated text.')}
+        <div className="sampling-number-grid">{numberFields.map(field => { const problem = problemOf(field); const note = problem ? tr(problem.text, problem.args) : null; return <label className="input-field" key={field.id}><span>{tr(field.label)}</span><input className="st-input" type="number" inputMode="numeric" min={field.min} max={field.max} step={1} disabled={pending || !engine} value={typed[field.id] ?? String(finiteNumber(value(field.id), 0))} aria-invalid={problem ? true : undefined} aria-describedby={`response-note-${field.id}`} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } if (e.key === 'Enter') e.preventDefault(); return; } if (e.key === 'Enter' && !invalid && dirty && !pending) { e.preventDefault(); void save(); } }} onChange={e => { const text = e.target.value; setTyped(prev => ({ ...prev, [field.id]: text })); const check = checkWholeNumber(text, field.min, field.max); if (check.ok) setLocal(prev => ({ ...prev, [field.id]: check.value })); }}/><small id={`response-note-${field.id}`} className={problem ? 'field-problem' : 'muted'} role={problem ? 'alert' : undefined}>{note ?? tr(field.id === 'sample.seed' ? '−1 chooses a random seed.' : '0 uses the engine default.')}</small></label>; })}</div>
         <div className="response-projection"><div><strong>{tr("Speed projection")}</strong><p className="small muted">{tr("Experimental control vector. Requires a compatible engine with the vector loaded.")}</p></div><button className="st-toggle" role="switch" aria-label={tr("Speed projection")} aria-checked={Boolean(value('sample.speedProjection'))} disabled={pending || !engine} onClick={() => setLocal(prev => ({ ...prev, 'sample.speedProjection': !Boolean(value('sample.speedProjection')) }))}/></div>
-      </div>)}
+      </div>}
     </div>
-    {tr(error ? <p className="inline-error" role="alert">{tr(error)}</p> : null)}
+    {error ? <p className="inline-error" role="alert">{tr(error)}</p> : null}
   </Dialog>;
 }

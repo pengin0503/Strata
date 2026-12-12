@@ -84,7 +84,12 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
             label: 'Copy unsaved chats',
             run: () => {
               const text = unsavedSessionsJson();
-              if (text) void copyText(text, '', { toast: (tone, title, body) => { deps.pushToast(tone, title, body || undefined); } });
+              if (text) {
+                try {
+                  void Promise.resolve(copyText(text, '', { toast: (tone, title, body) => { deps.pushToast(tone, title, body || undefined); } }))
+                    .catch(() => { deps.pushToast('error', 'Could not copy unsaved chats'); });
+                } catch { deps.pushToast('error', 'Could not copy unsaved chats'); }
+              }
             },
           },
         );
@@ -439,7 +444,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
         timeSkips: s.timeSkips?.map(r => (r.id === run.id ? { ...r, completedAt: run.startedAt + TIME_SKIP_DURATION } : r)),
         messages: s.messages.map(m => (m.timeSkipId === run.id && m.role === 'assistant' ? { ...m, content: 'The updated result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.' } : m)),
       }));
-    }, Math.max(0, run.startedAt + TIME_SKIP_DURATION - Date.now())));
+    }, Number.isFinite(run.startedAt) ? Math.max(0, run.startedAt + TIME_SKIP_DURATION - Date.now()) : 0));
   }
 
   function replayTimeSkip(sessionId: string, runId: string) {
@@ -522,11 +527,17 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
       const started = await api.post<{ run: TimeSkipJob }>('/api/timeskip/start', {
         prompt, sessionId, workspaceId: latest.activeWorkspace, attempts: 1, ...(latest.remoteModel ? { remoteModel: latest.remoteModel } : {}),
       });
+      if (turn.abort.signal.aborted || core.liveTurns.get(sessionId) !== turn) {
+        core.markTurn(sessionId, null, turn);
+        return;
+      }
       patchRun(sessionId, run.id, r => ({ ...r, job: started.run }));
       void followTimeSkip(sessionId, run.id, turn);
     } catch (e) {
-      const message = plainTimeSkipError(e instanceof Error ? e.message : String(e));
-      patchRun(sessionId, run.id, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, phase: 'failed', error: message } }), tr('Time-skip could not start. {0}', [message]));
+      if (!turn.abort.signal.aborted && core.liveTurns.get(sessionId) === turn) {
+        const message = plainTimeSkipError(e instanceof Error ? e.message : String(e));
+        patchRun(sessionId, run.id, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, phase: 'failed', error: message } }), tr('Time-skip could not start. {0}', [message]));
+      }
       core.markTurn(sessionId, null, turn);
     }
   }
@@ -649,13 +660,14 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
     };
     void api.post<{ stopped: boolean; ended?: string }>('/api/chat/stop', { sessionId }).then(
       result => {
+        if (turn.abort.signal.aborted || core.liveTurns.get(sessionId) !== turn) return;
         if (!result.stopped && result.ended !== 'unconfirmed') abort();
         else {
           const fallback = setTimeout(() => { if (core.liveTurns.get(sessionId) === turn) abort(); }, 30000);
           turn.abort.signal.addEventListener('abort', () => clearTimeout(fallback), { once: true });
         }
       },
-      abort,
+      () => { if (!turn.abort.signal.aborted && core.liveTurns.get(sessionId) === turn) abort(); },
     );
   }
 
@@ -873,6 +885,7 @@ export function createSessionsController(core: StoreCore, deps: SessionsDeps) {
       } catch {
         continue;
       }
+      if (core.liveTurns.has(session.id)) continue;
       patchSession(session.id, sess => ({
         ...sess,
         messages: sess.messages.map(m =>

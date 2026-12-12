@@ -21,9 +21,11 @@ import math
 import os
 import re
 import socket
+import stat
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -542,6 +544,9 @@ class Collector:
                 self.abort = f"the server stopped answering after {spec['id']} ({record['error']['kind']})"
 
     def concurrent_round(self, specs: list[dict]) -> dict:
+        if not specs:
+            return {"round": None, "request_ids": [], "wall_s": 0.0,
+                    "output_tokens": None, "aggregate_tps": None, "failed": 0}
         gate = threading.Event()
         raws: dict[str, dict] = {}
 
@@ -549,8 +554,10 @@ class Collector:
             raws[spec["id"]] = stream_chat(self.target, spec, self.model, timeout_s=self.timeout_s, gate=gate)
         with ThreadPoolExecutor(max_workers=len(specs)) as pool:
             futures = [pool.submit(work, spec) for spec in specs]
-            time.sleep(0.05)
-            gate.set()
+            try:
+                time.sleep(0.05)
+            finally:
+                gate.set()
             for future in futures:
                 future.result()
         records = [self.finish(spec, raws[spec["id"]]) for spec in specs]
@@ -629,8 +636,17 @@ def scan_nulls(value, path: str = ""):
 
 def default_reason(doc: dict, pointer: str) -> str:
     parts = [p.replace("~1", "/").replace("~0", "~") for p in pointer.split("/")[1:]]
+    if not parts:
+        return "not available"
     if parts[0] == "requests" and len(parts) >= 3:
-        record = doc["requests"][int(parts[1])]
+        reqs = doc.get("requests") or []
+        try:
+            req_idx = int(parts[1])
+        except ValueError:
+            return "not available"
+        if not 0 <= req_idx < len(reqs):
+            return "not available"
+        record = reqs[req_idx]
         field = ".".join(parts[2:])
         if record["status"] == "skipped":
             return "not measured: the request was skipped (" + record["error"]["message"] + ")"
@@ -657,13 +673,20 @@ def default_reason(doc: dict, pointer: str) -> str:
             return f"the request failed ({record['error']['kind']}) before this value was reported"
         return "the server's response did not include this value (usage or timings)"
     if parts[0] == "summaries" and len(parts) >= 3:
-        row = doc["summaries"][int(parts[1])]
+        sums = doc.get("summaries") or []
+        try:
+            sum_idx = int(parts[1])
+        except ValueError:
+            return "not available"
+        if not 0 <= sum_idx < len(sums):
+            return "not available"
+        row = sums[sum_idx]
         return f"no valid samples of {row['metric']} for {row['case_id']} ({len(row['excluded'])} excluded)"
     if parts[0] == "concurrency_rounds":
         return "an included request has no output token count, or the round wall time is zero"
-    if parts[0] == "run" and parts[1] == "optional_duration_s":
+    if parts[0] == "run" and len(parts) >= 2 and parts[1] == "optional_duration_s":
         return "the optional concurrency stage was not selected or did not run"
-    if parts[0] == "protocol" and parts[1] == "model_card_revision":
+    if parts[0] == "protocol" and len(parts) >= 2 and parts[1] == "model_card_revision":
         return "the profile's model-card revision is not pinned yet (protocol draft)"
     return "not available"
 
@@ -728,6 +751,7 @@ def engine_log_since(console_log: Path, run_log: Path | None, offset: int) -> Pa
     the start). Falls back to the console capture when there is no such file or nothing new in it."""
     try:
         max_log_bytes = 4 << 20
+        data = b""
         if run_log is not None and run_log.is_file():
             file_size = run_log.stat().st_size
             if file_size > offset:
@@ -737,7 +761,23 @@ def engine_log_since(console_log: Path, run_log: Path | None, offset: int) -> Pa
                     data = stream.read(max_log_bytes)
             if data.strip():
                 merged = console_log.with_name("engine-run.log")
-                merged.write_bytes(data)
+                fd, tmp_name = tempfile.mkstemp(prefix=".engine-run-", suffix=".tmp", dir=merged.parent)
+                try:
+                    try:
+                        out = os.fdopen(fd, "wb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    with out:
+                        out.write(data)
+                        out.flush()
+                    os.replace(tmp_name, merged)
+                finally:
+                    try:
+                        if os.path.exists(tmp_name):
+                            os.unlink(tmp_name)
+                    except OSError:
+                        pass
                 return merged
     except OSError:
         pass
@@ -797,7 +837,7 @@ def stop_engine(proc) -> str | None:
                         pass
                 if proc.poll() is None:
                     try:
-                        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+                        done = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
                         if done.returncode != 0 and proc.poll() is None:
                             said = (done.stderr or done.stdout or b"").decode("utf-8", errors="replace").strip()
                             problem = f"taskkill for process {proc.pid} failed (exit {done.returncode}){': ' + said[:200] if said else ''}"
@@ -844,7 +884,11 @@ def stop_engine(proc) -> str | None:
     finally:
         handle = getattr(proc, "_strata_log", None)
         if handle is not None:
-            handle.close()
+            try:
+                handle.close()
+            except OSError:
+                pass
+            proc._strata_log = None
     return problem
 
 
@@ -1239,8 +1283,8 @@ def format_plain(doc: dict) -> str:
     lines += ["", f"Sanity checks: {quality['passed']} of 12 passed "
               f"(instruction {quality['categories']['instruction']['passed']}/4, retrieval "
               f"{quality['categories']['retrieval']['passed']}/4, tool calls {quality['categories']['tool_call']['passed']}/4)."]
-    failed = [r["evaluation"] and f"{r['case_id']}: {r['evaluation']['reason']}" for r in doc["requests"]
-              if r["phase"] == "sanity" and not r["evaluation"]["passed"]]
+    failed = [f"{r['case_id']}: {r['evaluation'].get('reason', 'failed')}" for r in doc["requests"]
+              if r["phase"] == "sanity" and isinstance(r.get("evaluation"), dict) and not r["evaluation"].get("passed")]
     lines += ["  Not passed: " + "; ".join(failed)] if failed else []
     if doc["run"]["optional_concurrency"]:
         rounds = [r["aggregate_tps"] for r in doc["concurrency_rounds"] if r["aggregate_tps"] is not None]
@@ -1250,7 +1294,8 @@ def format_plain(doc: dict) -> str:
     reasons = doc["extensions"]["status_reasons"]
     if run_block["status"] != "complete" and reasons:
         lines += ["", "Why this is not a complete standard result:"] + [f"  - {r}" for r in reasons]
-    failures = [f"{r['id']}: {r['error']['kind']}" for r in doc["requests"] if r["status"] == "failed"]
+    failures = [f"{r['id']}: {r['error'].get('kind', 'error') if isinstance(r.get('error'), dict) else 'error'}"
+                for r in doc["requests"] if r["status"] == "failed"]
     if failures:
         lines += ["", "Failed requests: " + "; ".join(failures)]
     return "\n".join(lines)
@@ -1356,6 +1401,9 @@ def load_if_standard(path: Path) -> dict | None:
     """The validated result at `path` when it is a standard benchmark result; None when it is another kind of report."""
     target = path / "results.json" if path.is_dir() else path
     try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 64 << 20:
+            return None
         head = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return None

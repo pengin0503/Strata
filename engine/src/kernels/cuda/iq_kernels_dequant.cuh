@@ -441,9 +441,16 @@ __device__ __forceinline__ void iq_lds_barrier() {
 #endif
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+// RX 7800 XT (gfx1101) Wave32: (32, 16) caps VGPRs at ~32/thread across the 27-type dq_dispatch switch;
+// (32, 4) keeps high occupancy while preventing VGPR scratch spills.
+#define STRATA_IQ_DQ_LAUNCH_BOUNDS __launch_bounds__(32, 4)
+#else
+#define STRATA_IQ_DQ_LAUNCH_BOUNDS __launch_bounds__(32, 16)
+#endif
 // flat: superblock i -> y + 256 i
 template<typename dst_t>
-__global__ void __launch_bounds__(32, 16) dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y,
+__global__ void STRATA_IQ_DQ_LAUNCH_BOUNDS dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y,
                                     const float* __restrict__ scale) {
     const int64_t i = blockIdx.x;
     dq_dispatch<dst_t>(ty, vx, i, y + i * QK_K, threadIdx.x);
@@ -457,7 +464,7 @@ __global__ void __launch_bounds__(32, 16) dequant_flat_kernel(int ty, const void
     }
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
-__global__ void __launch_bounds__(32, 16) dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
+__global__ void STRATA_IQ_DQ_LAUNCH_BOUNDS dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
                                   __half* __restrict__ y, const float* __restrict__ tail) {
     const int64_t i = blockIdx.x;
     const int parity = blockIdx.y;
@@ -993,7 +1000,8 @@ template<bool LT, bool LX, int RG, int RD, bool SL = false, bool FQ = false, boo
 void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
                   const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
-    const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
+    if (cap_groups <= 0 || nh <= 0 || L.n_ff <= 0 || L.n_embd <= 0) return;
+    const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS * RG - 1) / (GU_ROWS * RG)), (unsigned) cap_groups);
     s26_gu_l_kernel<LT, LX, RG, SL, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     if (FQ) {
         s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
@@ -1001,7 +1009,7 @@ void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t 
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     }
-    const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
+    const dim3 gd((unsigned) ((L.n_embd + 8 * RD - 1) / (8 * RD)), (unsigned) cap_groups);
     s26_down_l_kernel<LX, RD, SL, TS, BD><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 }  // namespace

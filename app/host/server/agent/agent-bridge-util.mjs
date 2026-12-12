@@ -68,17 +68,19 @@ export function agentUnreachable(e) {
 /**
  * Create a Harness session, waiting for its plugins to finish starting.
  */
-export async function createSessionWhenReady(create, { readyMs = 60_000, retryMs = 1_500, onWait = () => {}, cancelled = () => false, now = Date.now } = {}) {
+export async function createSessionWhenReady(create, opts = {}) {
+  const { readyMs = 60_000, retryMs = 1_500, onWait = () => {}, cancelled = () => false, now = Date.now } = opts ?? {};
   const ready = Number.isFinite(readyMs) && readyMs >= 0 ? readyMs : 60_000;
   const retry = Number.isFinite(retryMs) && retryMs > 0 ? retryMs : 1_500;
   const until = now() + ready;
   for (;;) {
+    if (cancelled()) return null;
     try { return await create(); } catch (e) {
       const text = String(e?.message ?? e ?? '');
       if (!STARTING_UP.test(text)) throw e;
       if (now() >= until) throw new AgentUnavailable('The assistant could not start. Try again in a moment.', 'AGENT_NOT_READY', text);
       onWait();
-      await new Promise(r => setTimeout(r, retry));
+      await new Promise(r => { const t = setTimeout(r, retry); t.unref?.(); });
       if (cancelled()) return null;
     }
   }
@@ -88,7 +90,7 @@ export async function createSessionWhenReady(create, { readyMs = 60_000, retryMs
 export function imageParts(images) {
   return (Array.isArray(images) ? images : []).map(i => {
     const m = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(String(i?.url ?? ''));
-    return m ? { type: 'image', mediaType: m[1], data: m[2], name: String(i.name ?? 'Picture').slice(0, 120) } : null;
+    return m ? { type: 'image', mediaType: m[1], data: m[2], name: String(i?.name ?? 'Picture').slice(0, 120) } : null;
   }).filter(Boolean);
 }
 
@@ -168,8 +170,9 @@ function isPidAlive(pid) {
 /**
  * Stop a Harness runtime cleanly and prevent Linux subprocess zombies via bounded SIGTERM -> SIGKILL escalation.
  */
-export async function stopRuntimeCleanly(runtime, { graceMs = 3000, log = () => {} } = {}) {
+export async function stopRuntimeCleanly(runtime, opts = {}) {
   if (!runtime) return;
+  const { graceMs = 3000, log = () => {} } = opts ?? {};
   const grace = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : 3000;
   try { runtime.events?.close?.(); } catch { /* best effort */ }
   try { runtime.gw?.close?.(); } catch { /* best effort */ }
@@ -178,12 +181,13 @@ export async function stopRuntimeCleanly(runtime, { graceMs = 3000, log = () => 
   if (hp && typeof hp.stop === 'function') {
     let waitTimer = null;
     try {
+      const stopPromise = Promise.resolve()
+        .then(() => hp.stop({ graceMs: grace }))
+        .catch(e => { log(`agent · runtime stop error: ${e?.message ?? e}`); });
       await Promise.race([
-        Promise.resolve(hp.stop({ graceMs: grace })),
+        stopPromise,
         new Promise(r => { waitTimer = after(grace + 2500, r); }),
       ]);
-    } catch (e) {
-      log(`agent · runtime stop error: ${e?.message ?? e}`);
     } finally {
       clearTimeout(waitTimer);
     }
@@ -232,8 +236,11 @@ export function withEarlierConversation(history, message) {
   const rows = history.filter(m => m && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length))).slice(-12);
   if (!rows.length) return message;
   const text = rows.map(m => {
-    const toolsNote = m.role === 'assistant' && Array.isArray(m.agentTools) && m.agentTools.length
-      ? ` [tools: ${m.agentTools.slice(0, 8).map(t => `${t.name}${t.preview ? ` ${String(t.preview).slice(0, 80)}` : ''} (${t.state ?? 'done'})`).join(', ')}]`
+    const validTools = m.role === 'assistant' && Array.isArray(m.agentTools)
+      ? m.agentTools.filter(t => t && typeof t === 'object' && t.name).slice(0, 8)
+      : [];
+    const toolsNote = validTools.length
+      ? ` [tools: ${validTools.map(t => `${t.name}${t.preview ? ` ${String(t.preview).slice(0, 80)}` : ''} (${t.state ?? 'done'})`).join(', ')}]`
       : '';
     const body = m.content.length > 1500 ? `${m.content.slice(0, 1499)}…` : m.content;
     return `${m.role}:${toolsNote} ${body}`.replace(':  ', ': ');

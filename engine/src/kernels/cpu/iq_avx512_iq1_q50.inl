@@ -45,6 +45,7 @@ void rows_1s(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, flo
         int r = rt;
         if constexpr (NT <= 3) {
             for (; r + 1 < rt1; r += 2) {
+            if (zen5_l2_tile && r + 2 < rt1) iq_prefetch_2lines(w + (size_t) (r + 2) * rb);
             const uint8_t* row0 = w + (size_t) r * rb;
             const uint8_t* row1 = row0 + rb;
             __m256 accf0[NT], accf1[NT];
@@ -111,6 +112,7 @@ void rows_1s(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, flo
         }
     }
         for (; r < rt1; ++r) {
+        if (zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * rb);
         const uint8_t* row = w + (size_t) r * rb;
         __m256 accf[NT];
         float acc1[NT];
@@ -161,6 +163,7 @@ void rows_1s(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, flo
 }
 
 void rows_1s_nt(int nt, const uint8_t* w, size_t rb, int n, const void* const* act, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1 || n <= 0 || !w || !act || !out) return;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int k = nt - t0 < 6 ? nt - t0 : 6;
         const block_q8_K* y[6];
@@ -196,6 +199,10 @@ void gu_fused_1s(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
+            if (zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row);
+                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
+            }
             const uint8_t* gr = blob + (size_t) r * gu_row;
         const uint8_t* ur = blob + up_off + (size_t) r * gu_row;
         __m256 accfg[NT], accfu[NT];
@@ -265,6 +272,7 @@ void gu_fused_1s(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
 
 void gu_fused_1s_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                     float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1 || n <= 0 || !blob || !act || !ff) return;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int k = nt - t0 < 6 ? nt - t0 : 6;
         const block_q8_K* y[6];
@@ -332,6 +340,7 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, floa
         int r = rt;
         if constexpr (NT <= 3) {
             for (; r + 1 < rt1; r += 2) {
+            if (zen5_l2_tile && r + 2 < rt1) iq_prefetch_2lines(w + (size_t) (r + 2) * rb);
             const uint8_t* row0 = w + (size_t) r * rb;
             const uint8_t* row1 = row0 + rb;
             __m256 a0f[NT], a0d[NT], a1f[NT], a1d[NT];
@@ -378,6 +387,7 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, floa
         }
     }
         for (; r < rt1; ++r) {
+        if (zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * rb);
         const uint8_t* row = w + (size_t) r * rb;
         __m256 a1[NT], a2[NT];
         for (int t = 0; t < NT; ++t) a1[t] = a2[t] = _mm256_setzero_ps();
@@ -412,6 +422,7 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, floa
 }
 
 void rows_m_nt(int nt, const uint8_t* w, size_t rb, int n, const void* const* act, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1 || n <= 0 || !w || !act || !out) return;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int k = nt - t0 < 6 ? nt - t0 : 6;
         const block_q8_K* y[6];
@@ -445,6 +456,10 @@ void gu_fused_1m(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
         for (int r = rt; r < rt1; ++r) {
+            if (zen5_l2_tile && r + 1 < rt1) {
+                iq_prefetch_2lines(blob + (size_t) (r + 1) * gu_row);
+                iq_prefetch_2lines(blob + up_off + (size_t) (r + 1) * gu_row);
+            }
             const uint8_t* gr = blob + (size_t) r * gu_row;
         const uint8_t* ur = blob + up_off + (size_t) r * gu_row;
         __m256 agf[NT], agd[NT], auf[NT], aud[NT];
@@ -494,6 +509,7 @@ void gu_fused_1m(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
 
 void gu_fused_1m_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                     float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1 || n <= 0 || !blob || !act || !ff) return;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int k = nt - t0 < 6 ? nt - t0 : 6;
         const block_q8_K* y[6];
@@ -551,7 +567,72 @@ void qd_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const*
     const int tile = iq_tile_rows(row_bytes, r1 - r0, NT, (size_t) nb * sizeof(block_q8_0));
     for (int rt = r0; rt < r1; rt += tile) {
         const int rt1 = rt + tile < r1 ? rt + tile : r1;
-        for (int r = rt; r < rt1; ++r) {
+        int r = rt;
+        if constexpr (NT <= 3) {
+            for (; r + 1 < rt1; r += 2) {
+                if (zen5_l2_tile && r + 2 < rt1) iq_prefetch_2lines(w + (size_t) (r + 2) * row_bytes);
+                const uint8_t* row0 = w + (size_t) r * row_bytes;
+                const uint8_t* row1 = row0 + row_bytes;
+                __m256 acc0[NT], acc1[NT];
+                for (int t = 0; t < NT; ++t) acc0[t] = acc1[t] = _mm256_setzero_ps();
+                int ib = 0;
+                for (; ib + 1 < nb; ib += 2) {
+                    const uint8_t* b00 = row0 + (size_t) ib * kBlk;
+                    const uint8_t* b10 = row1 + (size_t) ib * kBlk;
+                    if (pf > 0) {
+                        iq_prefetch_2lines(b00 + (size_t) pf);
+                        iq_prefetch_2lines(b10 + (size_t) pf);
+                    }
+                    const auto* x00 = (const block_q5_0*) b00;
+                    const auto* x01 = (const block_q5_0*) (b00 + kBlk);
+                    const auto* x10 = (const block_q5_0*) b10;
+                    const auto* x11 = (const block_q5_0*) (b10 + kBlk);
+                    const __m512i wq0 = q50_weights_pair(x00, x01);
+                    const __m512i wq1 = q50_weights_pair(x10, x11);
+                    const float d00 = h2f(x00->d), d01 = h2f(x01->d);
+                    const float d10 = h2f(x10->d), d11 = h2f(x11->d);
+                    const __m512i aw0 = _mm512_abs_epi8(wq0);
+                    const __mmask64 neg0 = _mm512_movepi8_mask(wq0);
+                    const __m512i aw1 = _mm512_abs_epi8(wq1);
+                    const __mmask64 neg1 = _mm512_movepi8_mask(wq1);
+                    for (int t = 0; t < NT; ++t) {
+                        const __m512i yv = pair_q8_0(&y[t][ib], &y[t][ib + 1]);
+                        const float yd0 = h2f(y[t][ib].d), yd1 = h2f(y[t][ib + 1].d);
+                        const __m512i p0 = _mm512_dpbusd_epi32(zero, aw0, _mm512_mask_sub_epi8(yv, neg0, zero, yv));
+                        const __m512 pf0 = _mm512_cvtepi32_ps(p0);
+                        acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d00 * yd0), _mm512_castps512_ps256(pf0), acc0[t]);
+                        acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d01 * yd1), _mm512_extractf32x8_ps(pf0, 1), acc0[t]);
+                        const __m512i p1 = _mm512_dpbusd_epi32(zero, aw1, _mm512_mask_sub_epi8(yv, neg1, zero, yv));
+                        const __m512 pf1 = _mm512_cvtepi32_ps(p1);
+                        acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d10 * yd0), _mm512_castps512_ps256(pf1), acc1[t]);
+                        acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d11 * yd1), _mm512_extractf32x8_ps(pf1, 1), acc1[t]);
+                    }
+                }
+                if (ib < nb) {
+                    const uint8_t* b00 = row0 + (size_t) ib * kBlk;
+                    const uint8_t* b10 = row1 + (size_t) ib * kBlk;
+                    const __m256i wq0 = q50_weights((const block_q5_0*) b00);
+                    const __m256i wq1 = q50_weights((const block_q5_0*) b10);
+                    const float d00 = h2f(((const block_q5_0*) b00)->d);
+                    const float d10 = h2f(((const block_q5_0*) b10)->d);
+                    const __m256i aw0 = _mm256_abs_epi8(wq0);
+                    const __m256i aw1 = _mm256_abs_epi8(wq1);
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i yv = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                        const float yd0 = h2f(y[t][ib].d);
+                        const __m256i p0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw0, _mm256_sign_epi8(yv, wq0));
+                        const __m256i p1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), aw1, _mm256_sign_epi8(yv, wq1));
+                        acc0[t] = _mm256_fmadd_ps(_mm256_set1_ps(d00 * yd0), _mm256_cvtepi32_ps(p0), acc0[t]);
+                        acc1[t] = _mm256_fmadd_ps(_mm256_set1_ps(d10 * yd0), _mm256_cvtepi32_ps(p1), acc1[t]);
+                    }
+                }
+                for (int t = 0; t < NT; ++t) {
+                    out[t][r] = hsum8_ggml(acc0[t]);
+                    out[t][r + 1] = hsum8_ggml(acc1[t]);
+                }
+            }
+        }
+        for (; r < rt1; ++r) {
             if (zen5_l2_tile && r + 1 < rt1) iq_prefetch_2lines(w + (size_t) (r + 1) * row_bytes);
             const uint8_t* row = w + (size_t) r * row_bytes;
             __m256 acc[NT];
@@ -590,7 +671,7 @@ void qd_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const*
 }
 
 void qd_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, float* const* out, int r0, int r1) {
-    if (nt <= 0) return;
+    if (nt <= 0 || r0 >= r1 || n <= 0 || !w || !hq || !out) return;
     if (nt > 4) {
         for (int t0 = 0; t0 < nt; t0 += 4) {
             const int k = nt - t0 < 4 ? nt - t0 : 4;

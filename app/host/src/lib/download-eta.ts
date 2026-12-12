@@ -4,22 +4,26 @@ import { tr } from './i18n';
 /** Minutes left from recent samples of "GB done": the rate over the last minute and a half, so a stall or a burst does not
  *  swing the estimate. Null until there is enough to say (about 10 s of samples) or when nothing is moving. */
 export function etaMinutes(samples: { at: number; done: number }[], remainingGb: number | undefined): number | null {
+  if (!Array.isArray(samples)) return null;
   if (!Number.isFinite(remainingGb) || remainingGb! <= 0 || samples.length < 2) return null;
   const first = samples[0], last = samples[samples.length - 1];
-  if (!Number.isFinite(first.at) || !Number.isFinite(last.at) || !Number.isFinite(first.done) || !Number.isFinite(last.done)) return null;
+  if (!first || !last || !Number.isFinite(first.at) || !Number.isFinite(last.at) || !Number.isFinite(first.done) || !Number.isFinite(last.done)) return null;
   const seconds = (last.at - first.at) / 1000, gained = last.done - first.done;
   if (!Number.isFinite(seconds) || !Number.isFinite(gained) || seconds < 10 || gained <= 0) return null;
-  const mins = Math.ceil((remainingGb! / (gained / seconds)) / 60);
+  const rate = gained / seconds;
+  if (!Number.isFinite(rate) || rate <= 0) return null;
+  const mins = Math.ceil((remainingGb! / rate) / 60);
   return Number.isFinite(mins) ? Math.max(1, mins) : null;
 }
 
 export function etaLabel(minutes: number | null): string {
   if (minutes === null || !Number.isFinite(minutes) || minutes <= 0) return '';
-  if (minutes >= 90) {
-    const h = Math.floor(minutes / 60), m = minutes % 60;
+  const total = Math.max(1, Math.round(minutes));
+  if (total >= 90) {
+    const h = Math.floor(total / 60), m = total % 60;
     return m ? tr('About {0} h {1} min left', [h, m]) : tr('About {0} h left', [h]);
   }
-  return tr('About {0} min left', [minutes]);
+  return tr('About {0} min left', [total]);
 }
 
 /** The approximate time left of a running download, for the progress bar. `key` restarts the estimate for another job. */
@@ -33,6 +37,7 @@ export function useDownloadEta(download: { done_gb?: number; remaining_gb?: numb
     if (!Number.isFinite(done)) { setLabel(''); return; }
     const now = Date.now();
     const list = samples.current;
+    if (list.length && done! < list[list.length - 1].done) list.length = 0;
     if (!list.length || list[list.length - 1].done !== done) list.push({ at: now, done: done! });
     while (list.length > 2 && now - list[0].at > 90_000) list.shift();
     setLabel(etaLabel(etaMinutes(list, remaining)));
@@ -53,9 +58,10 @@ export function installProgress(install: InstallParts | undefined): { done_gb: n
     const pct = Number.isFinite(check.percent) ? check.percent! : Math.floor(100 * doneGb / check.total_gb!);
     return { done_gb: doneGb, total_gb: check.total_gb!, remaining_gb: Math.max(0, check.total_gb! - doneGb), percent: Math.min(100, Math.max(0, pct)), file: check.file };
   }
-  const parts =(install?.parts ?? []).filter(p => Number.isFinite(p.total_gb) && (p.total_gb ?? 0) > 0 && p.state !== 'skipped' && p.state !== 'current');
+  const parts = (Array.isArray(install?.parts) ? install!.parts : []).filter(p => p && Number.isFinite(p.total_gb) && (p.total_gb ?? 0) > 0 && p.state !== 'skipped' && p.state !== 'current');
   if (parts.length) {
     const total = parts.reduce((n, p) => n + (p.total_gb ?? 0), 0);
+    if (!Number.isFinite(total) || total <= 0) return undefined;
     const done = Math.min(total, parts.reduce((n, p) => n + (Number.isFinite(p.done_gb) ? Math.max(0, Math.min(p.done_gb!, p.total_gb ?? 0)) : 0), 0));
     // 100 once every part is whole (the engine's too); 99 at most while one is still coming
     const whole = parts.every(p => p.state === 'done');
@@ -74,8 +80,8 @@ export function installProgress(install: InstallParts | undefined): { done_gb: n
 /** Which part of a multi-part install is being fetched now: the model's parts (with "part 2 of 4"), the picture reader or the engine. */
 export interface InstallStage { kind: 'model' | 'vision' | 'engine' | 'draft' | 'other'; index?: number; count?: number }
 export function installStage(install: { parts?: { kind?: string; state?: string; files_done?: number; files_total?: number }[]; running?: boolean } | undefined): InstallStage | undefined {
-  const parts = install?.parts ?? [];
-  const now = parts.find(p => p.state === 'downloading') ?? parts.find(p => !['done', 'current', 'skipped', 'failed'].includes(p.state ?? ''));
+  const parts = Array.isArray(install?.parts) ? install!.parts : [];
+  const now = parts.find(p => p?.state === 'downloading') ?? parts.find(p => p && !['done', 'current', 'skipped', 'failed'].includes(p.state ?? ''));
   if (!now) return undefined;
   const kind = now.kind === 'model' || now.kind === 'vision' || now.kind === 'engine' || now.kind === 'draft' ? now.kind : 'other';
   const rawTotal = Number(now.files_total);

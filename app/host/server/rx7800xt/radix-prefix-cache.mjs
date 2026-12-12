@@ -68,8 +68,12 @@ export class RadixNode {
   constructor({ id, parent = null, units = [], meta = null, lastAccessTick = 0 } = {}) {
     this.id = id;
     this.parent = parent;
-    this.units = units; // Array<{ key: number|string, tokenCount: number }>
-    this.tokenCount = units.reduce((acc, u) => acc + u.tokenCount, 0);
+    const safeUnits = Array.isArray(units) ? units : [];
+    this.units = safeUnits; // Array<{ key: number|string, tokenCount: number }>
+    this.tokenCount = safeUnits.reduce(
+      (acc, u) => acc + (Number.isFinite(u?.tokenCount) && u.tokenCount > 0 ? u.tokenCount : 0),
+      0
+    );
     this.children = new Map(); // first unit key -> RadixNode
     this.partialTails = []; // Array<Array<number|string>> for sub-chunk tails (< chunkSize)
     this.partialTailTokens = 0; // max cached tail token accounting on this node
@@ -419,8 +423,8 @@ export class RadixTree {
     if (!targetNode) {
       targetNode = current;
       if (meta !== null) targetNode.meta = meta;
-      if (pin) this.pin(targetNode);
     }
+    if (pin && targetNode !== this.root) this.pin(targetNode);
 
     const tailAdded = this._recordPartialTail(targetNode, tailTokens);
     const totalInserted = insertedFullTokens + tailAdded;
@@ -520,7 +524,7 @@ export class RadixTree {
     }
     if (victim === null) return null;
     const parent = victim.parent;
-    if (parent) {
+    if (parent && victim.units.length > 0) {
       parent.children.delete(victim.units[0].key);
     }
     victim.parent = null;
@@ -630,13 +634,14 @@ export class StrataSnapPromotionFilter {
     return sha256Hex(`${fp}::${String(prefixHash ?? '')}`);
   }
 
-  recordPrefix({
-    envFingerprint,
-    prefixHash,
-    tokenCount,
-    estimatedSnapBytes = 0,
-    sessionId = null,
-  }) {
+  recordPrefix(options = {}) {
+    const {
+      envFingerprint,
+      prefixHash,
+      tokenCount,
+      estimatedSnapBytes = 0,
+      sessionId = null,
+    } = options && typeof options === 'object' ? options : {};
     const fp = resolveEnvFingerprintString(envFingerprint);
     const tokens = parseNonNegativeInt(tokenCount, 0);
     if (tokens < this.minTokens) {
@@ -842,18 +847,34 @@ export class StrataSnapPromotionFilter {
         this._tick = copy.lastAccessTick;
       }
     }
+    if (this._diskUsedBytes > this.maxDiskBytes) {
+      this.enforceDiskQuota(0);
+    }
   }
 
   saveIndexToFile(filePath) {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(filePath, `${canonicalJsonStringify(this.exportIndex())}\n`, 'utf8');
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${canonicalJsonStringify(this.exportIndex())}\n`, 'utf8');
+      fs.renameSync(tmpPath, filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup errors */ }
+      throw err;
+    }
   }
 
   loadIndexFromFile(filePath) {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    this.importIndex(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      this.importIndex(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+      return true;
+    } catch {
+      this.importIndex({});
+      return false;
+    }
   }
 
   stats() {
@@ -987,7 +1008,7 @@ export function normalizePromptRequest(request = {}, options = {}) {
     toolsHash: toolsResult.hash,
     guard: guardResult,
     requestPayload: {
-      ...request,
+      ...safeRequest,
       systemPrompt: sysResult.stableSystemPrompt,
       tools: toolsResult.tools,
       messages: normalizedMessages,
@@ -1068,13 +1089,14 @@ export class RadixPrefixCache {
    * Normalizes a request, runs LCP lookup on the CPU RadixTree, inserts new tail tokens,
    * evaluates the 2-hit `.strata-snap` filter, and records hit-rate & cache-bust metrics.
    */
-  prepareRequest(sessionId, request = {}, {
-    prefixTokens = null,
-    lock = false,
-    pin = false,
-    estimatedSnapBytes = 0,
-    recordSnap = true,
-  } = {}) {
+  prepareRequest(sessionId, request = {}, opts = {}) {
+    const {
+      prefixTokens = null,
+      lock = false,
+      pin = false,
+      estimatedSnapBytes = 0,
+      recordSnap = true,
+    } = opts && typeof opts === 'object' ? opts : {};
     const sid = String(sessionId ?? 'default').trim() || 'default';
     const normalized = normalizePromptRequest(request, {
       sessionId: sid,

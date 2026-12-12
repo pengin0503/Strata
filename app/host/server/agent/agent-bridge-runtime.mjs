@@ -23,6 +23,17 @@ const BUSY_WORDS = {
   models: 'Another chat is still working and the list of models changed. Try again when it finishes.',
 };
 
+const parseNonNegMs = (value, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+};
+
+const throwIfAborted = signal => {
+  if (!signal?.aborted) return;
+  signal.throwIfAborted?.();
+  throw (signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+};
+
 export function createRuntimeManager(ctx) {
   const {
     dataDir, root, home, pauseMarker, componentsDir, bundledDir, gate,
@@ -34,10 +45,16 @@ export function createRuntimeManager(ctx) {
     getUpdatePaused, getPreparation, allowWork,
   } = ctx;
 
+  const resolvedControlRpcMs = Number.isFinite(controlRpcMs) && controlRpcMs > 0 ? Math.floor(controlRpcMs) : 15_000;
+
   const boundedRpc = (runtime, method, args, signal = null) => {
-    const deadline = AbortSignal.timeout(controlRpcMs);
-    const { signal: bounded, cleanup } = combineSignals(signal ? [signal, deadline] : [deadline]);
-    return beforeAbort(() => runtime.gw.rpc(method, args, { signal: bounded }), bounded).finally(cleanup);
+    const ac = new AbortController();
+    const timer = after(resolvedControlRpcMs, () => ac.abort(Object.assign(new Error('RPC timed out'), { name: 'TimeoutError' })));
+    const { signal: bounded, cleanup } = combineSignals(signal ? [signal, ac.signal] : [ac.signal]);
+    return beforeAbort(() => runtime.gw.rpc(method, args, { signal: bounded }), bounded).finally(() => {
+      clearTimeout(timer);
+      cleanup();
+    });
   };
 
   function trackerFolders() {
@@ -56,6 +73,7 @@ export function createRuntimeManager(ctx) {
   const persist = () => {
     const temp = `${sessionsFile}.${randomUUID()}.tmp`;
     try {
+      mkdirSync(root, { recursive: true });
       writeFileSync(temp, JSON.stringify(sessionMap, null, 2));
       renameSync(temp, sessionsFile);
     } catch (error) {
@@ -72,9 +90,9 @@ export function createRuntimeManager(ctx) {
   const chatOfSession = sessionId => Object.keys(sessionMap).find(id => sessionMap[id]?.sessionId === sessionId) ?? null;
 
   const resolvedIdleMs = idleMs !== undefined
-    ? Math.max(0, Number(idleMs) || 0)
+    ? parseNonNegMs(idleMs, 0)
     : env.STRATA_AGENT_IDLE_MS !== undefined && env.STRATA_AGENT_IDLE_MS !== ''
-      ? Math.max(0, Number(env.STRATA_AGENT_IDLE_MS) || 0)
+      ? parseNonNegMs(env.STRATA_AGENT_IDLE_MS, 0)
       : 15 * 60_000;
   let idleReapTimer = null;
   const clearIdleReap = () => { if (idleReapTimer) { clearTimeout(idleReapTimer); idleReapTimer = null; } };
@@ -120,7 +138,7 @@ export function createRuntimeManager(ctx) {
 
   const notifyIdle = () => {
     if (busyChats() === 0) {
-      for (const w of idleWaiters) w();
+      for (const w of [...idleWaiters]) w();
       idleWaiters.clear();
       scheduleIdleReap();
     }
@@ -128,18 +146,19 @@ export function createRuntimeManager(ctx) {
 
   const waitIdle = (signal, ms, why = 'models') => new Promise((resolveIdle, rejectIdle) => {
     if (busyChats() === 0) return resolveIdle();
-    if (signal?.aborted) return rejectIdle(signal.reason ?? new Error('aborted'));
+    if (signal?.aborted) return rejectIdle(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    const waitMs = parseNonNegMs(ms, 30_000);
     const onAbort = () => {
       clearTimeout(timer);
       idleWaiters.delete(done);
-      rejectIdle(signal.reason ?? new Error('aborted'));
+      rejectIdle(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
     };
     const done = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
       resolveIdle();
     };
-    const timer = after(ms, () => {
+    const timer = after(waitMs, () => {
       idleWaiters.delete(done);
       signal?.removeEventListener('abort', onAbort);
       rejectIdle(new AgentUnavailable(BUSY_WORDS[why] ?? BUSY_WORDS.models, 'agent-busy'));
@@ -173,11 +192,11 @@ export function createRuntimeManager(ctx) {
     if (!h.ok) return { state: 'unavailable', reason: 'The coding assistant isn’t installed on this computer yet. Chat works without it.', detail: h.reason, code: 'component-missing', paused: getUpdatePaused() };
     const profile = buildProfileNow();
     return {
-      state: rt?.hp.running ? 'ready' : starting ? 'starting' : lastError ? 'error' : 'idle',
+      state: rt?.hp?.running ? 'ready' : starting ? 'starting' : lastError ? 'error' : 'idle',
       reason: lastError ? plainAgentFailure(lastError) === lastError ? 'The coding assistant could not start. Try again.' : plainAgentFailure(lastError) : null,
       detail: lastError ?? null,
       harness: { version: h.version },
-      runtime: rt?.hp.running ? { pid: rt.hp.pid, generation: rt.generation } : null,
+      runtime: rt?.hp?.running ? { pid: rt.hp.pid, generation: rt.generation } : null,
       routes: profile.routes.map(({ route, kind, modelId, name, contextWindow }) => ({ route, kind, modelId, name, contextWindow })),
       skippedServers: profile.mcpSkipped ?? [],
       activeTurns: activeTurns(),
@@ -220,6 +239,7 @@ export function createRuntimeManager(ctx) {
   async function startRuntime(profile) {
     const h = harnessInfo();
     if (!h.ok) throw new AgentUnavailable('The coding assistant isn’t installed on this computer yet. Chat works without it.', 'component-missing', h.reason);
+    mkdirSync(root, { recursive: true });
     mkdirSync(home, { recursive: true });
     const stale = stopStaleAgent(join(root, 'harness.pid'));
     if (stale) log(`agent · stopped a leftover Harness process (pid ${stale}) from an earlier run`);
@@ -241,13 +261,21 @@ export function createRuntimeManager(ctx) {
     });
     const info = await hp.start({ timeoutMs: startTimeoutMs });
     const gw = new GatewayClient({ baseUrl: info.baseUrl, token: info.token });
-    try { await gw.connect({ signal: AbortSignal.timeout(controlRpcMs) }); }
-    catch (e) { await stopRuntimeCleanly({ hp, gw, events: null }, { log }); throw e; }
     const next = { hp, gw, profile, clientId: null, generation: ++generation, events: null };
-    next.events = gw.openStream('$events', {}, {
-      onItem: value => onHostEvent(next, value),
-      onError: e => log(`agent · event stream: ${redact(e.message, Object.values(profile.env))}`),
-    });
+    const connectAc = new AbortController();
+    const connectTimer = after(resolvedControlRpcMs, () => connectAc.abort(Object.assign(new Error('Gateway connect timed out'), { name: 'TimeoutError' })));
+    try {
+      await gw.connect({ signal: connectAc.signal });
+      next.events = gw.openStream('$events', {}, {
+        onItem: value => onHostEvent(next, value),
+        onError: e => log(`agent · event stream: ${redact(e.message, Object.values(profile.env))}`),
+      });
+    } catch (e) {
+      await stopRuntimeCleanly(next, { log });
+      throw e;
+    } finally {
+      clearTimeout(connectTimer);
+    }
     rt = next;
     lastError = null;
     scheduleIdleReap();
@@ -264,7 +292,7 @@ export function createRuntimeManager(ctx) {
   async function ensureRuntime(choice, signal) {
     for (;;) {
       allowWork();
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       if (starting) { await starting.catch(() => {}); continue; }
       const profile = buildProfileNow();
       const route = routeFor(profile, choice);
@@ -273,10 +301,11 @@ export function createRuntimeManager(ctx) {
           ? 'This API model is no longer available. Choose another model in the chat picker.'
           : 'No local model is ready for the agent. Load a model in Models, or choose an API model.', 'model-unavailable');
       }
-      const known = rt?.hp.running && rt.profile.toolsSignature === profile.toolsSignature && rt.profile.routes.some(r => r.route === route.route && r.modelId === route.modelId && r.fp === route.fp);
+      const known = rt?.hp?.running && rt.profile?.toolsSignature === profile.toolsSignature && Array.isArray(rt.profile?.routes)
+        && rt.profile.routes.some(r => r.route === route.route && r.modelId === route.modelId && r.fp === route.fp);
       if (known) return { rt, route };
       starting = (async () => {
-        if (rt?.hp.running) {
+        if (rt?.hp?.running) {
           const why = rt.profile.optimizerKey !== profile.optimizerKey ? 'optimizer' : rt.profile.toolsKey !== profile.toolsKey ? 'tools' : 'models';
           await waitIdle(signal, restartWaitMs, why);
           const old = rt; rt = null;
@@ -299,14 +328,14 @@ export function createRuntimeManager(ctx) {
 
   async function sessionFor(c, cwd, runtime, { vision, onWait = () => {}, signal } = {}) {
     let known = sessionMap[c.id];
-    if (known && cwd && known.cwd && resolve(known.cwd) !== resolve(cwd)) { delete sessionMap[c.id]; persist(); known = null; }
+    if (known && typeof cwd === 'string' && cwd && typeof known.cwd === 'string' && known.cwd && resolve(known.cwd) !== resolve(cwd)) { delete sessionMap[c.id]; persist(); known = null; }
     if (known && known.vision === false && vision === true) { delete sessionMap[c.id]; persist(); known = null; }
     if (known) {
       if (typeof vision === 'boolean' && known.vision !== vision) { sessionMap[c.id] = { ...known, vision }; persist(); }
       return { sessionId: known.sessionId, fresh: false };
     }
     const created = await createSessionWhenReady(() => boundedRpc(runtime, 'session/create', { request: { cwd } }, signal), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => signal?.aborted });
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     if (!created) return null;
     sessionMap[c.id] = { sessionId: created.sessionId, cwd, ...(typeof vision === 'boolean' ? { vision } : {}), createdAt: new Date().toISOString() };
     persist();
@@ -315,7 +344,7 @@ export function createRuntimeManager(ctx) {
 
   async function closeRuntime() {
     clearIdleReap();
-    for (const w of idleWaiters) w();
+    for (const w of [...idleWaiters]) w();
     idleWaiters.clear();
     pending.clear();
     questions.clear();

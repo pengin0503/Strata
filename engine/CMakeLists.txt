@@ -69,7 +69,8 @@ if(STRATA_HOST_ZEN5)
       "$<$<COMPILE_LANGUAGE:C,CXX>:/arch:AVX512>"
       "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-march=znver5>"
       "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mtune=znver5>"
-      "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mprefer-vector-width=512>")
+      "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mprefer-vector-width=512>"
+      "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:-Xcompiler=/arch:AVX512>")
     message(STATUS "Strata: Zen 5 host codegen enabled (MSVC /arch:AVX512)")
   else()
     include(CheckCXXCompilerFlag)
@@ -91,7 +92,9 @@ if(STRATA_HOST_ZEN5)
       string(APPEND _strata_zen5_desc " -mprefer-vector-width=512")
     endif()
     foreach(_zflag IN LISTS _strata_zen5_cc_flags)
-      add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${_zflag}>")
+      add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX>:${_zflag}>"
+        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:-Xcompiler=${_zflag}>")
     endforeach()
     # Use SHELL: so CMake never deduplicates -Xarch_host and leaks host flags into AMDGPU device codegen.
     add_compile_options(
@@ -122,13 +125,14 @@ if(STRATA_ENABLE_THINLTO)
   message(STATUS "Strata: host LTO/ThinLTO enabled")
 endif()
 
-option(STRATA_ENABLE_SCCACHE "Opt-in: use sccache/ccache as compiler launcher for C/CXX/HIP" OFF)
+option(STRATA_ENABLE_SCCACHE "Opt-in: use sccache/ccache as compiler launcher for C/CXX/HIP/CUDA" OFF)
 if(STRATA_ENABLE_SCCACHE)
   find_program(_strata_cache NAMES sccache ccache)
   if(_strata_cache)
     set(CMAKE_C_COMPILER_LAUNCHER "${_strata_cache}")
     set(CMAKE_CXX_COMPILER_LAUNCHER "${_strata_cache}")
     set(CMAKE_HIP_COMPILER_LAUNCHER "${_strata_cache}")
+    set(CMAKE_CUDA_COMPILER_LAUNCHER "${_strata_cache}")
     message(STATUS "Strata: compiler launcher -> ${_strata_cache}")
   endif()
 endif()

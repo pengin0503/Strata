@@ -3,20 +3,25 @@
 
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
+    if (n_layers <= 0 || n_expert <= 0) {
+        err = "read_expert_profile: invalid model geometry";
+        return false;
+    }
+    struct FileCloser {
+        std::FILE* f = nullptr;
+        ~FileCloser() { if (f != nullptr) std::fclose(f); }
+    } fc{std::fopen(path.c_str(), "rb")};
+    if (fc.f == nullptr) {
         err = "read_expert_profile: cannot open " + path;
         return false;
     }
     char magic[4] = {0, 0, 0, 0};
     uint32_t hdr[5] = {0, 0, 0, 0, 0};
-    if (std::fread(magic, 1, 4, f) != 4 || std::fread(hdr, 4, 5, f) != 5) {
-        std::fclose(f);
+    if (std::fread(magic, 1, 4, fc.f) != 4 || std::fread(hdr, 4, 5, fc.f) != 5) {
         err = "read_expert_profile: " + path + " is too short to hold a header";
         return false;
     }
     if (std::memcmp(magic, "STRP", 4) != 0) {
-        std::fclose(f);
         err = "read_expert_profile: " + path + " does not start with STRP";
         return false;
     }
@@ -24,7 +29,6 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
     // the version comes first: the fields after it are only known to be these in a version 1 file, so a later
     // format is refused by its number rather than read as if it were this one
     if (version != 1) {
-        std::fclose(f);
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "read_expert_profile: %s is a version %u profile but this engine reads version 1 - it was "
@@ -34,7 +38,6 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         return false;
     }
     if ((int64_t) nl != n_layers || (int64_t) ne != n_expert) {
-        std::fclose(f);
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "read_expert_profile: %s is %ux%u but this model is %lldx%lld - it is a profile for a "
@@ -43,18 +46,23 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         return false;
     }
     if (n_ranked > want) {
-        std::fclose(f);
         err = "read_expert_profile: the header claims more ranked pairs than slots";
+        return false;
+    }
+    if ((uint64_t) n_layers > (std::numeric_limits<uint64_t>::max)() / (uint64_t) n_expert ||
+        (uint64_t) n_ranked > (uint64_t) n_layers * (uint64_t) n_expert ||
+        (size_t) n_ranked > (std::numeric_limits<size_t>::max)() / 2) {
+        err = "read_expert_profile: ranked pair count exceeds model expert count";
         return false;
     }
     ranked.assign(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    if (n_ranked > 0 && std::fread(raw.data(), 2, (size_t) n_ranked * 2, f) != (size_t) n_ranked * 2) {
-        std::fclose(f);
+    if (n_ranked > 0 && std::fread(raw.data(), 2, (size_t) n_ranked * 2, fc.f) != (size_t) n_ranked * 2) {
         err = "read_expert_profile: the ranked list is truncated";
         return false;
     }
-    std::fclose(f);
+    std::fclose(fc.f);
+    fc.f = nullptr;
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
@@ -107,7 +115,8 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
-    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
+    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535 ||
+        ranked.size() > (size_t) (std::numeric_limits<int32_t>::max)()) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
     }
@@ -140,7 +149,8 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
     if (!ok || ec) {
-        std::filesystem::remove(tmp, ec);
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
         err = "write_expert_profile: cannot write " + path;
         return false;
     }
@@ -263,8 +273,20 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         return false;
     }
     const uint64_t g = (uint64_t) gran;
+    if (want == 0 || seg_req_ <= 0 ||
+        want > (std::numeric_limits<uint64_t>::max)() - (g - 1) ||
+        (uint64_t) seg_req_ > (std::numeric_limits<uint64_t>::max)() - (g - 1)) {
+        err = "ExpertCache: invalid segmented cache size or segment size";
+        return false;
+    }
     const uint64_t total = (want + g - 1) / g * g;
-    seg_ = (int64_t) (((uint64_t) seg_req_ + g - 1) / g * g);
+    const uint64_t seg_u = ((uint64_t) seg_req_ + g - 1) / g * g;
+    if (total == 0 || seg_u == 0 || total > (std::numeric_limits<size_t>::max)() ||
+        seg_u > (uint64_t) (std::numeric_limits<int64_t>::max)()) {
+        err = "ExpertCache: segmented cache size overflow";
+        return false;
+    }
+    seg_ = (int64_t) seg_u;
     CUdeviceptr va = 0;
     if (v.reserve(&va, (size_t) total, 0, 0, 0) != CUDA_SUCCESS) {
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
@@ -316,7 +338,8 @@ void ExpertCache::release_segmented() {
 int64_t ExpertCache::mapped_bytes() const {
     if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
     int64_t b = 0;
-    for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
+    const size_t limit = std::min<size_t>((size_t) std::max<int64_t>(0, mapped_segs_), seg_size_.size());
+    for (size_t i = 0; i < limit; ++i) b += seg_size_[i];
     return b;
 }
 
@@ -381,10 +404,15 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 #else
     const Vmm& v = vmm();
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "the device could not be queried before growing the expert cache";
+        return false;
+    }
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     int64_t at = mapped_bytes();
-    while (mapped_segs_ < (int64_t) segs_.size() && at + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
+    while (mapped_segs_ < (int64_t) segs_.size() && want_bytes >= at &&
+           seg_size_[(size_t) mapped_segs_] <= want_bytes - at) {
         const size_t i = (size_t) mapped_segs_;
         if (segs_[i] != 0) {   // a shrink unmapped this segment and the driver kept its handle then: it goes back first
             if (v.release((CUmemGenericAllocationHandle) segs_[i]) != CUDA_SUCCESS) {

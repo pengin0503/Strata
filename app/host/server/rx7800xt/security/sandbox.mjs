@@ -3,7 +3,7 @@
  *
  * Layer 1: Cross-platform (Windows/POSIX) path normalization & structural rejection
  * Layer 2: Immutable denylist enforcement (evaluated even inside workspaceRoot)
- * Layer 3: Strict workspaceRoot boundary confinement
+ * Layer 3: Strict workspaceRoot boundary confinement (lexical + realpath symlink guard)
  * Layer 4: Command risk classification (GREEN / AMBER / RED) & JSONL audit trail
  */
 import fs from 'node:fs';
@@ -79,20 +79,47 @@ function formatCanonicalPath(kind, drive, segments) {
   return kind === 'win' ? `${drive}:/${segments.join('/')}` : `/${segments.join('/')}`;
 }
 
+function testRegexSafe(re, text) {
+  if (re.global || re.sticky) re.lastIndex = 0;
+  return re.test(text);
+}
+
 function matchDenyEntry(canonicalPath, entry) {
   if (!entry) return null;
-  if (entry instanceof RegExp) return entry.test(canonicalPath) ? entry.toString() : null;
+  if (entry instanceof RegExp) return testRegexSafe(entry, canonicalPath) ? entry.toString() : null;
   if (typeof entry === 'string') {
     const normEntry = entry.replace(/\\/g, '/').toLowerCase();
     if (!normEntry) return null;
     if (normEntry.includes('*')) {
-      const escaped = normEntry.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*');
-      return new RegExp(`(?:^|/)${escaped}(?:/|$)`, 'i').test(canonicalPath) ? entry : null;
+      try {
+        const escaped = normEntry.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*');
+        return new RegExp(`(?:^|/)${escaped}(?:/|$)`, 'i').test(canonicalPath) ? entry : null;
+      } catch {
+        return null;
+      }
     }
     return canonicalPath.toLowerCase().includes(normEntry) ? entry : null;
   }
   if (typeof entry === 'object' && entry.match instanceof RegExp) {
-    return entry.match.test(canonicalPath) ? (entry.id || entry.match.toString()) : null;
+    return testRegexSafe(entry.match, canonicalPath) ? (entry.id || entry.match.toString()) : null;
+  }
+  return null;
+}
+
+function checkDenylists(canonicalPath, extraDeny) {
+  for (const pattern of IMMUTABLE_DENY_PATTERNS) {
+    const matched = matchDenyEntry(canonicalPath, pattern);
+    if (matched) {
+      return { allowed: false, reason: 'immutable_denylist', risk: 'RED', normalizedPath: canonicalPath, matchedPattern: matched };
+    }
+  }
+  if (Array.isArray(extraDeny)) {
+    for (const pattern of extraDeny) {
+      const matched = matchDenyEntry(canonicalPath, pattern);
+      if (matched) {
+        return { allowed: false, reason: 'extra_denylist', risk: 'RED', normalizedPath: canonicalPath, matchedPattern: matched };
+      }
+    }
   }
   return null;
 }
@@ -110,8 +137,58 @@ function isWithinWorkspace(targetObj, rootObj) {
   return true;
 }
 
+/**
+ * Resolve symlinks on disk for the deepest existing ancestor of `candidatePath`
+ * (including dangling symlinks) so a symlink inside workspaceRoot cannot escape
+ * the workspace boundary or reach an immutable denylisted file.
+ */
+function resolveRealPathOnDisk(candidatePath, hop = 0) {
+  if (hop > 16) return { path: null, symlinkError: true };
+  try {
+    return { path: fs.realpathSync(candidatePath), symlinkError: false };
+  } catch (err) {
+    if (err?.code === 'ELOOP') return { path: null, symlinkError: true };
+    // Walk up until we find an existing ancestor or a dangling symlink
+    const trailing = [];
+    let current = candidatePath;
+    for (let depth = 0; depth < 64; depth += 1) {
+      let lst = null;
+      try {
+        lst = fs.lstatSync(current);
+      } catch { /* does not exist */ }
+      if (lst) {
+        if (lst.isSymbolicLink()) {
+          try {
+            const linkTarget = fs.readlinkSync(current);
+            const parentReal = fs.realpathSync(path.dirname(current));
+            const resolvedLink = path.resolve(parentReal, linkTarget);
+            const nextCandidate = trailing.length > 0 ? path.join(resolvedLink, ...trailing.reverse()) : resolvedLink;
+            return resolveRealPathOnDisk(nextCandidate, hop + 1);
+          } catch {
+            return { path: null, symlinkError: true };
+          }
+        }
+        try {
+          const realAncestor = fs.realpathSync(current);
+          return {
+            path: trailing.length > 0 ? path.join(realAncestor, ...trailing.reverse()) : realAncestor,
+            symlinkError: false,
+          };
+        } catch {
+          return { path: null, symlinkError: true };
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+    return { path: null, symlinkError: false };
+  }
+}
+
 export function evaluatePathAccess(targetPath, options = {}) {
-  const { workspaceRoot, extraDeny = [] } = options && typeof options === 'object' ? options : {};
+  const { workspaceRoot, extraDeny = [], followSymlinks = true } = options && typeof options === 'object' ? options : {};
   if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
     return { allowed: false, reason: 'invalid_path', risk: 'RED', normalizedPath: null, matchedPattern: null };
   }
@@ -151,23 +228,51 @@ export function evaluatePathAccess(targetPath, options = {}) {
     return { allowed: false, reason: 'reserved_device_name', risk: 'RED', normalizedPath, matchedPattern: normReserved };
   }
 
-  for (const pattern of IMMUTABLE_DENY_PATTERNS) {
-    const matched = matchDenyEntry(normalizedPath, pattern);
-    if (matched) {
-      return { allowed: false, reason: 'immutable_denylist', risk: 'RED', normalizedPath, matchedPattern: matched };
-    }
-  }
-  if (Array.isArray(extraDeny)) {
-    for (const pattern of extraDeny) {
-      const matched = matchDenyEntry(normalizedPath, pattern);
-      if (matched) {
-        return { allowed: false, reason: 'extra_denylist', risk: 'RED', normalizedPath, matchedPattern: matched };
-      }
-    }
-  }
+  const denyDecision = checkDenylists(normalizedPath, extraDeny);
+  if (denyDecision) return denyDecision;
+
   if (!isWithinWorkspace(targetObj, rootObj)) {
     return { allowed: false, reason: 'outside_workspace', risk: 'RED', normalizedPath, matchedPattern: null };
   }
+
+  // Layer 3b: If workspaceRoot exists on the local filesystem, verify symlinks cannot escape it.
+  if (followSymlinks !== false) {
+    let realRootFs = null;
+    try {
+      realRootFs = fs.realpathSync(trimmedRoot);
+    } catch { /* virtual / non-existent root (e.g., cross-platform test path) */ }
+
+    if (realRootFs) {
+      const candidateFs = parsedTarget.kind === 'rel'
+        ? path.resolve(trimmedRoot, trimmedTarget)
+        : path.resolve(trimmedTarget);
+      const { path: realTargetFs, symlinkError } = resolveRealPathOnDisk(candidateFs);
+      if (symlinkError) {
+        return { allowed: false, reason: 'symlink_escape', risk: 'RED', normalizedPath, matchedPattern: null };
+      }
+      if (realTargetFs) {
+        const parsedRealRoot = parseRawPath(realRootFs);
+        const parsedRealTarget = parseRawPath(realTargetFs);
+        const realRootObj = {
+          kind: parsedRealRoot.kind,
+          drive: parsedRealRoot.drive,
+          segments: resolveSegments([], parsedRealRoot.segments).segments,
+        };
+        const realTargetObj = {
+          kind: parsedRealTarget.kind,
+          drive: parsedRealTarget.drive,
+          segments: resolveSegments([], parsedRealTarget.segments).segments,
+        };
+        const realCanonical = formatCanonicalPath(realTargetObj.kind, realTargetObj.drive, realTargetObj.segments);
+        const realDeny = checkDenylists(realCanonical, extraDeny);
+        if (realDeny) return realDeny;
+        if (!isWithinWorkspace(realTargetObj, realRootObj)) {
+          return { allowed: false, reason: 'symlink_escape', risk: 'RED', normalizedPath: realCanonical, matchedPattern: null };
+        }
+      }
+    }
+  }
+
   return { allowed: true, reason: 'workspace_allowed', risk: 'GREEN', normalizedPath, matchedPattern: null };
 }
 
@@ -223,6 +328,11 @@ function splitCommandSegments(command) {
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     const next = command[i + 1];
+    if (ch === '\\' && !inSingle && next !== undefined) {
+      current += ch + next;
+      i += 1;
+      continue;
+    }
     if (ch === "'" && !inDouble) { inSingle = !inSingle; current += ch; continue; }
     if (ch === '"' && !inSingle) { inDouble = !inDouble; current += ch; continue; }
     if (!inSingle && !inDouble) {
@@ -233,6 +343,11 @@ function splitCommandSegments(command) {
         continue;
       }
       if (ch === ';' || ch === '|') {
+        if (current.trim()) segments.push(current.trim());
+        current = '';
+        continue;
+      }
+      if (ch === '&' && command[i - 1] !== '>' && next !== '>') {
         if (current.trim()) segments.push(current.trim());
         current = '';
         continue;
@@ -292,6 +407,22 @@ export function classifyCommandRisk(command) {
 
 export const DEFAULT_MAX_AUDIT_EVENTS = 1000;
 
+function safeSerializeAuditEntry(entry) {
+  try {
+    return JSON.stringify(entry);
+  } catch {
+    return JSON.stringify({
+      timestamp: entry.timestamp,
+      kind: entry.kind,
+      target: String(entry.target ?? ''),
+      allowed: Boolean(entry.allowed),
+      risk: entry.risk,
+      reason: entry.reason,
+      serializationFallback: true,
+    });
+  }
+}
+
 export function createSecurityGate(options = {}) {
   const {
     workspaceRoot,
@@ -315,8 +446,10 @@ export function createSecurityGate(options = {}) {
     }
     auditEvents.push(entry);
     if (typeof auditLogPath === 'string' && auditLogPath.trim().length > 0) {
-      fs.mkdirSync(path.dirname(auditLogPath), { recursive: true });
-      fs.appendFileSync(auditLogPath, `${JSON.stringify(entry)}\n`, 'utf8');
+      try {
+        fs.mkdirSync(path.dirname(auditLogPath), { recursive: true });
+        fs.appendFileSync(auditLogPath, `${safeSerializeAuditEntry(entry)}\n`, 'utf8');
+      } catch { /* fail-safe: audit log I/O failure must not break security decision return */ }
     }
     return entry;
   }

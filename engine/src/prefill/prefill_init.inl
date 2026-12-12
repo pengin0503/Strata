@@ -7,6 +7,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     Impl& m = *impl_;
     int64_t tr_last = pf_alloc_trace() ? pf_free_mib() : 0;
     pf_mark("init: start (chunk, then the sign tables)", tr_last);
+#if defined(STRATA_GPU_METAL)
+    (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
+    (void) borrow_bytes;
+    m.T = chunk > 0 ? chunk : 1;
+    return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
+#endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (hipStream_t) stream; m.stats = &stats_;
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
@@ -60,6 +66,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_host.resize((size_t) chunk);
         m.tok_up.init((size_t) chunk);
     }
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     {
         // PR #8471: opt-in STRATA_PF_STREAM_PAD=0..8 (default 0, Delta-KLD=0) avoids HIP copy-stream queue aliasing.
         static const int pad = [] { const char* v = std::getenv("STRATA_PF_STREAM_PAD"); return v ? std::max(0, std::min(8, std::atoi(v))) : 0; }();
@@ -75,6 +82,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             std::fprintf(stderr, "strata prefill: %zu stream(s) made before the copy stream (STRATA_PF_STREAM_PAD)\n", pads.size());
         }
     }
+#endif
     if (hipStreamCreateWithFlags(&m.copy, hipStreamNonBlocking) != hipSuccess) { err = "prefill: copy stream"; return false; }
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
@@ -180,7 +188,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.owned.push_back(m.ident_table);
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
-#if defined(__linux__)
+#if defined(STRATA_USE_HIP) && defined(__linux__)
     if (strata::core::kfd_quiet::load_moves().first_prompt_buffers && T > 0) {
         if (m.fr_xq == nullptr && hipMalloc(&m.fr_xq, T * (size_t) (N / 32) * 36) == hipSuccess) m.fr_xq_rows = (int64_t) T;
         else if (m.fr_xq == nullptr) { m.fr_xq = nullptr; (void) hipGetLastError(); }
@@ -196,8 +204,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
     }
 #endif
+#if !defined(STRATA_GPU_METAL)
     // Pre-pin CPU prompt share buffers + async D2H stream at init time when CPU sharing is armed so Layer 0
-    // never pays a hipHostMalloc stall mid-prompt.
+    // never pays a host-pin stall mid-prompt.
     if (T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
         const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
@@ -229,12 +238,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
+#endif
     pf_mark("init: host buffers, PLE rows, identity table", tr_last);
 
+    Alloc o;
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
     // Coalesced scratch arena for owned buffers (borrow == nullptr): allocate one contiguous device arena
     // via a single hipMalloc instead of ~30 separate hipMallocs, eliminating KFD 2 MiB page-rounding waste
     // and improving TLB locality on RX 7800 XT (16 GiB VRAM). Spills cleanly if any extra take overflows.
-    Alloc o;
     if (borrow != nullptr) {
         o.base = (uint8_t*) borrow;
         o.cap = borrow_bytes;
@@ -254,6 +265,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             o.spill = true;
         }
     }
+#else
+    o.base = (uint8_t*) borrow;
+    o.cap = borrow_bytes;
+    o.spill = m.borrow_spill;
+#endif
     o.owned = &m.owned;
     {
         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
@@ -497,6 +513,11 @@ bool Prefill::idle(std::string& err) {
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;
+#if defined(STRATA_GPU_METAL)
+    (void) m; (void) mtp; (void) R_rows; (void) next_tokens; (void) n; (void) cell0; (void) err;
+    if (why) *why = "the Metal window feeds the draft layer itself";
+    return false;
+#endif
     const core::OnDevice on_device(m.device);
     auto decline = [&](const char* reason) { if (why != nullptr) *why = reason; return false; };
     static const bool off = [] { const char* v = std::getenv("STRATA_MTP_BATCH"); return v != nullptr && v[0] == '0'; }();

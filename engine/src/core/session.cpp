@@ -119,6 +119,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
     s.qsa_ord0 = layer_lo / I;
+    if (g.n_qsa_layers() > 0 && s.qsa_ord0 >= g.n_qsa_layers()) s.qsa_ord0 = g.n_qsa_layers() - 1;
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
@@ -239,6 +240,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     if (gr.captured) return true;
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    if (layer_lo > layer_hi) layer_lo = layer_hi;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
     gr.posts = new cudaGraphExec_t[(size_t) g.n_layers]();
     if (split) {
@@ -248,6 +250,17 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     }
     gr.split_captured = split;
     gr.n = 0;
+    auto cleanup_capture = [&]() {
+        destroy_graph_array(gr.execs, g.n_layers);
+        destroy_graph_array(gr.posts, g.n_layers);
+        destroy_graph_array(gr.preA, g.n_layers);
+        destroy_graph_array(gr.preB, g.n_layers);
+        for (int k = 0; k < 5; ++k) destroy_graph_array(gr.preP[k], g.n_layers);
+        gr.split_captured = false;
+        gr.parts_dev = nullptr;
+        gr.n = 0;
+        gr.captured = false;
+    };
 
     int64_t qsa_index = s.qsa_ord0;
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
@@ -301,16 +314,18 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             }
             return true;
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        if (!capture(/*post=*/false, &gr.execs[l], "pre")) { cleanup_capture(); return false; }
+        if (!capture(/*post=*/true, &gr.posts[l], "post")) { cleanup_capture(); return false; }
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
+            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) { cleanup_capture(); return false; }
+            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) { cleanup_capture(); return false; }
             // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
             // differ only in the one stage between them and not in how many nodes their graphs carry.
             for (int k = 1; k <= 5; ++k)
-                if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
+                if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k)) {
+                    cleanup_capture();
                     return false;
+                }
         }
         ++gr.n;
         if (qsa) ++qsa_index;
@@ -384,8 +399,8 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
         return false;
     }
     std::memset(y_miss, 0, parts_bytes);
-    if (cudaEventCreate(&probe) != cudaSuccess) {
-        err = "SessionLoopScratch: cudaEventCreate failed";
+    if (cudaEventCreateWithFlags(&probe, cudaEventDisableTiming) != cudaSuccess) {
+        err = "SessionLoopScratch: cudaEventCreateWithFlags failed";
         free();
         return false;
     }

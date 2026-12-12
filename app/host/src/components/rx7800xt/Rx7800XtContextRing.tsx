@@ -104,9 +104,9 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   }, [currentModelPath, currentModelName]);
 
   useEffect(() => {
-    if (!popoverOpen && !mixBarOpen) return;
+    if ((!popoverOpen && !mixBarOpen) || typeof document === "undefined") return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229 || event.key === "Process") return;
       if (event.key === "Escape") {
         setPopoverOpen(false);
         if (!alwaysShowMixBar) {
@@ -148,7 +148,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
         nCtx: config.budget.nCtx,
         osProfile: config.budget.osProfile,
       });
-      if (typeof window !== "undefined") {
+      if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
         window.dispatchEvent(
           new CustomEvent("strata:rx7800xt-mix-config", { detail: config })
         );
@@ -163,7 +163,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
         onReloadRememberedModel(model);
         return;
       }
-      if (typeof window !== "undefined") {
+      if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
         window.dispatchEvent(
           new CustomEvent("strata:rx7800xt-reload-model", { detail: model })
         );
@@ -218,9 +218,13 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
   const safeDraftN = Number.isFinite(effectiveTune.draftN) ? Math.min(6, Math.max(0, Math.round(effectiveTune.draftN))) : 0;
 
   const strokeColor = TONE_COLORS[ring.tone] ?? TONE_COLORS.calm;
+  const safeMaxCtx = Number.isFinite(effectiveTune.maxCtx) && effectiveTune.maxCtx > 0 ? effectiveTune.maxCtx : DEFAULT_INITIAL_CTX;
+  const safeNCtx = Number.isFinite(effectiveTune.nCtx) && effectiveTune.nCtx > 0 ? effectiveTune.nCtx : DEFAULT_INITIAL_CTX;
+  const safeNBatch = Number.isFinite(effectiveTune.nBatch) && effectiveTune.nBatch >= 0 ? effectiveTune.nBatch : 0;
+  const safeNUbatch = Number.isFinite(effectiveTune.nUbatch) && effectiveTune.nUbatch >= 0 ? effectiveTune.nUbatch : 0;
   const allowedTiers = useMemo(
-    () => CONTEXT_TIERS.filter((tier) => tier <= effectiveTune.maxCtx),
-    [effectiveTune.maxCtx]
+    () => CONTEXT_TIERS.filter((tier) => tier <= safeMaxCtx),
+    [safeMaxCtx]
   );
 
   const showMixBar = mixBarOpen || alwaysShowMixBar;
@@ -396,7 +400,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
           <label style={{ display: "block", marginBottom: 8 }}>
             <div>Context Window (0-SSD)</div>
             <select
-              value={effectiveTune.nCtx}
+              value={safeNCtx}
               onChange={(e) => {
                 const v = Number(e.target.value);
                 if (!Number.isFinite(v) || v <= 0) return;
@@ -460,7 +464,7 @@ export const Rx7800XtContextRing: FC<Rx7800XtContextRingProps> = ({
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ opacity: 0.7 }}>
-              Batch {effectiveTune.nBatch}/{effectiveTune.nUbatch} · 0-SSD
+              Batch {safeNBatch}/{safeNUbatch} · 0-SSD
             </span>
             <button
               type="button"

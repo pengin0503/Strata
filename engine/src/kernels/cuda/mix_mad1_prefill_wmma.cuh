@@ -154,6 +154,7 @@ void mix_add_bcast_f32(
     int hc,
     int D,
     void* stream) {
+    if (T <= 0 || hc <= 0 || D <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int D4 = D >> 2;
     hipLaunchKernelGGL(
@@ -166,7 +167,7 @@ void mix_add_bcast_f32(
 
 namespace {
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_lm_head_lora_stage1_f16_kernel(
     const uint16_t* __restrict__ A_f16,
     const float* __restrict__ x,
@@ -188,7 +189,7 @@ mix_lm_head_lora_stage1_f16_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     if (lane == 0) s_wave[wid] = sum;
-    __syncthreads();
+    mix_lds_barrier();
     if (tid == 0) {
         float tot = 0.0f;
         for (int w = 0; w < 8; ++w) tot += s_wave[w];
@@ -197,7 +198,7 @@ mix_lm_head_lora_stage1_f16_kernel(
 }
 
 template <int T_CONST>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_lm_head_lora_stage2_f16_kernel(
     const uint16_t* __restrict__ B_f16,
     const float* __restrict__ z,
@@ -211,7 +212,7 @@ mix_lm_head_lora_stage2_f16_kernel(
     for (int i = tid; i < tr; i += 256) {
         s_z[i] = z[i];
     }
-    __syncthreads();
+    mix_lds_barrier();
 
     const int v = static_cast<int>(blockIdx.x) * 256 + tid;
     if (v >= V) return;
@@ -301,6 +302,7 @@ void mix_gather_f16_rows_f32(
     int n_rows,
     int cols,
     void* stream) {
+    if (n_rows <= 0 || cols <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const size_t total = static_cast<size_t>(n_rows) * cols;
     const dim3 grid(static_cast<unsigned>((total + 255) / 256));
@@ -310,7 +312,7 @@ void mix_gather_f16_rows_f32(
 namespace {
 
 // Fast N=4 specialization for hc.inject (N=4, K=8192): reads X row ONCE and reuses across all 4 W rows (4x less VRAM traffic!).
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_bf16_gemm_n4_kernel(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
@@ -361,7 +363,7 @@ mix_bf16_gemm_n4_kernel(
         sw[2][wid] = s2;
         sw[3][wid] = s3;
     }
-    __syncthreads();
+    mix_lds_barrier();
     if (tid < 4) {
         float tot = sw[tid][0] + sw[tid][1] + sw[tid][2] + sw[tid][3]
                   + sw[tid][4] + sw[tid][5] + sw[tid][6] + sw[tid][7];
@@ -369,7 +371,7 @@ mix_bf16_gemm_n4_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_bf16_gemm_small_n_kernel(
     const uint16_t* __restrict__ W,
     const float* __restrict__ X,
@@ -396,7 +398,7 @@ mix_bf16_gemm_small_n_kernel(
     const int wid = tid >> 5;
     const int lane = tid & 31;
     if (lane == 0) s_w[wid] = sum;
-    __syncthreads();
+    mix_lds_barrier();
     if (tid == 0) {
         float tot = 0.0f;
         for (int w = 0; w < 8; ++w) tot += s_w[w];
@@ -529,7 +531,7 @@ mix_mad1_moe_prefill_wmma_kernel(
             case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
             default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
         }
-        __syncthreads();
+        mix_lds_barrier();
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         if (m_len > 16) {
@@ -550,7 +552,7 @@ mix_mad1_moe_prefill_wmma_kernel(
             }
         }
 #endif
-        if (blk_k + 1 < nkb) __syncthreads();
+        if (blk_k + 1 < nkb) mix_lds_barrier();
     }
 
     const int col = wave_row_base + sub;
@@ -637,7 +639,7 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
             case 3: dequant_mad1_run16_to_lds<3>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
             default: dequant_mad1_run16_to_lds<4>(desc.codes, wave_row_base, blk_k, K, mad_a, mad_b, lane, sW[wave_id]); break;
         }
-        __syncthreads();
+        mix_lds_barrier();
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         if (m_len > 48) {
@@ -682,7 +684,7 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
             }
         }
 #endif
-        if (blk_k + 1 < nkb) __syncthreads();
+        if (blk_k + 1 < nkb) mix_lds_barrier();
     }
 
     const int col = wave_row_base + sub;
@@ -710,7 +712,7 @@ mix_mad1_moe_prefill_wmma_bm64_kernel(
 
 // Wave 9C: Prefill router post-pass (softmax + top-K + shared-expert gate sigmoid) after WMMA logits[N, E].
 // 1 Wave32 per token -> < 0.05 ms for N=2048 (replaces 442 ms scalar k_router GEMV).
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 mix_router_topk_sg_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ x,
@@ -754,7 +756,9 @@ mix_router_topk_sg_kernel(
         p[i] = v;
         if (v > vmax) vmax = v;
     }
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(vmax), __float_as_int(vmax), 0x76543210u, 0xfedcba98u, false, false)));
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x168, 0xF, 0xF, false)));
     vmax = fmaxf(vmax, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(vmax), 0x164, 0xF, 0xF, false)));
@@ -778,15 +782,16 @@ mix_router_topk_sg_kernel(
         }
     }
     esum = wave32_sum_dpp(esum);
-    const float inv_s = 1.0f / __shfl(esum, 0, 32);
+    const float inv_s = (esum > 0.0f) ? (1.0f / esum) : 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] *= inv_s;
 
     // 3. Exact Top-K selection (tie-break: smaller expert id wins)
+    const int eff_k = (top_k > 16) ? 16 : (top_k < 0 ? 0 : top_k);
     float chosen[16];
     int cidx[16];
     float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < eff_k; ++k) {
         float bv = -1.0f;
         int bi = 0x7fffffff;
 #pragma unroll
@@ -796,7 +801,9 @@ mix_router_topk_sg_kernel(
         }
         float mv = bv;
         int mi = bi;
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
         {
             const float ov = __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(mv), __float_as_int(mv), 0x76543210u, 0xfedcba98u, false, false));
             const int oi = __builtin_amdgcn_permlanex16(mi, mi, 0x76543210u, 0xfedcba98u, false, false);
@@ -820,16 +827,19 @@ mix_router_topk_sg_kernel(
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
         }
 #endif
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
+        chosen[k] = (mi >= 0 && mi < E) ? mv : 0.0f;
+        cidx[k] = (mi >= 0 && mi < E) ? mi : 0;
+        csum += chosen[k];
+        if (mi >= 0 && mi < E && (mi & 31) == lane) {
+            const int slot = mi >> 5;
+            if (slot < 8) p[slot] = -1.0f;
+        }
     }
     if (lane == 0) {
         int32_t* oidx = idx_out + static_cast<size_t>(tok) * top_k;
         float* ow = w_out + static_cast<size_t>(tok) * top_k;
-        const float inv_c = norm_topk ? (1.0f / csum) : 1.0f;
-        for (int k = 0; k < top_k; ++k) {
+        const float inv_c = (norm_topk && csum > 0.0f) ? (1.0f / csum) : 1.0f;
+        for (int k = 0; k < eff_k; ++k) {
             oidx[k] = cidx[k];
             ow[k] = chosen[k] * inv_c;
         }
@@ -924,7 +934,7 @@ mix_dense_lora_b_f16_kernel(
 }
 
 // Single-launch Fused MoE rank-2 FP16 LoRA down add directly into d_down_tmp[slot, 0..D-1]
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_moe_lora_down_r2_add_f16_kernel(
     const uint16_t* __restrict__ A_exps,  // [n_exp, 2, n_ff]
     const uint16_t* __restrict__ B_exps,  // [n_exp, D, 2]
@@ -979,7 +989,7 @@ mix_moe_lora_down_r2_add_f16_kernel(
             s_z[1] = acc1 * scale;
         }
     }
-    __syncthreads();
+    mix_lds_barrier();
 
     const float z0 = s_z[0];
     const float z1 = s_z[1];
@@ -1007,6 +1017,7 @@ void mix_bf16_gemm_small_n_f32(
     int N,
     int K,
     void* stream) {
+    if (M <= 0 || N <= 0 || K <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (N == 4) {
         hipLaunchKernelGGL(
@@ -1057,7 +1068,7 @@ void mix_mad1_moe_prefill_wmma_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (n_tasks <= 0) return;
+    if (n_tasks <= 0 || N_out <= 0 || K <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(n_tasks));
     hipLaunchKernelGGL(
@@ -1080,7 +1091,7 @@ void mix_mad1_moe_prefill_wmma_dev_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (max_tasks <= 0) return;
+    if (max_tasks <= 0 || N_out <= 0 || K <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(N_out / 64), static_cast<unsigned>(max_tasks));
     hipLaunchKernelGGL(
@@ -1102,7 +1113,7 @@ void mix_mad1_moe_prefill_wmma_bm64_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (n_tasks <= 0) return;
+    if (n_tasks <= 0 || N_out <= 0 || K <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (mix_bm64_template_split_enabled()) {
         launch_mix_mad1_moe_prefill_wmma_bm64_split(
@@ -1130,7 +1141,7 @@ void mix_mad1_moe_prefill_wmma_bm64_dev_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (max_tasks <= 0) return;
+    if (max_tasks <= 0 || N_out <= 0 || K <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (mix_bm64_template_split_enabled()) {
         launch_mix_mad1_moe_prefill_wmma_bm64_split(
@@ -1159,7 +1170,7 @@ void mix_router_topk_sg_f32(
     int top_k,
     bool norm_topk,
     void* stream) {
-    if (N <= 0) return;
+    if (N <= 0 || E <= 0 || D <= 0 || top_k <= 0) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_router_topk_sg_kernel,
@@ -1181,7 +1192,7 @@ void mix_dense_lora_add_f16_f32(
     int K_in,
     float scale,
     void* stream) {
-    if (T <= 0 || R <= 0 || scale == 0.0f) return;
+    if (T <= 0 || R <= 0 || N_out <= 0 || K_in <= 0 || scale == 0.0f) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const dim3 ga(static_cast<unsigned>((R + 3) / 4));
     const dim3 gb(static_cast<unsigned>((N_out + 3) / 4));
@@ -1231,8 +1242,8 @@ void mix_moe_lora_down_r2_add_f16_f32(
     int D,
     float scale,
     void* stream) {
+    if (T <= 0 || top_k <= 0 || n_ff <= 0 || D <= 0 || scale == 0.0f) return;
     const int n_slots = T * top_k;
-    if (n_slots <= 0 || scale == 0.0f) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_moe_lora_down_r2_add_f16_kernel,

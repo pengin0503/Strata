@@ -3,15 +3,17 @@
  * fonts, chats, SSE events, visual browser, cognitive memory, native engine/control,
  * health, setup, hardware, models, runtime, image models, engine, serving, and monitor.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, statfsSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { pipeline } from 'node:stream/promises';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { systemFonts } from './fonts.mjs';
 import { openArtifact } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
 import { migrateSetup } from './setup.mjs';
 import { storeFailure } from './chat-store.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
-import { CONTEXT_TOKENS, VARIANTS, localModels } from './catalog.mjs';
+import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { appVersionToShow } from './app-version.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
@@ -21,8 +23,10 @@ import { componentsDirectory } from './control-runtime.mjs';
 import { listEngines, changeEngine } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
 import { executeVisualBrowserTool } from './visual-browser-tools.mjs';
+import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
+import { fileResponseHeaders } from './chat-files.mjs';
 import { InvalidJsonError, error, json, readRaw, sameSecret } from './util.mjs';
-import { readJsonObject, safeDecodeURIComponent, safeParseJsonObject } from './index-static.mjs';
+import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject } from './index-static.mjs';
 
 export function createCoreApiRoutes(ctx) {
   const {
@@ -36,6 +40,7 @@ export function createCoreApiRoutes(ctx) {
     store,
     chatStore,
     trackChatSave,
+    helperRecords,
     modelProviders,
     withPictureAnswers,
     imageModels,
@@ -47,6 +52,7 @@ export function createCoreApiRoutes(ctx) {
     shellState,
     native,
     agent,
+    agentTools,
     visualBrowser,
     visualBrowserToken,
     activeVisualTurns,
@@ -69,6 +75,8 @@ export function createCoreApiRoutes(ctx) {
     cloudflare,
     connector,
     chatFolders,
+    nativeDrops,
+    shutdown,
     state,
   } = ctx;
 
@@ -81,7 +89,11 @@ export function createCoreApiRoutes(ctx) {
   if (chatsRoute) {
     if (!req.headers['x-strata-client']) return error(res, 403, 'Not allowed.');
     let id = null;
-    try { id = chatsRoute[1] ? decodeURIComponent(chatsRoute[1]) : null; } catch { return error(res, 400, 'That is not a chat id.', { code: 'bad-id' }); }
+    if (chatsRoute[1]) {
+      const decodedId = safeDecodeURIComponent(chatsRoute[1]);
+      if (!decodedId.ok) return error(res, 400, 'That is not a chat id.', { code: 'bad-id' });
+      id = decodedId.value;
+    }
     const from = typeof req.headers['x-strata-window'] === 'string' ? req.headers['x-strata-window'].slice(0, 64) : null;
     try {
       if (!id && method === 'GET') return json(res, 200, chatStore.list());
@@ -114,12 +126,12 @@ export function createCoreApiRoutes(ctx) {
       if (id && method === 'DELETE') {
         const removed = await trackChatSave(() => chatStore.remove(id));
         try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
-        try { void agent.forget(id); } catch { /* best-effort cleanup */ }
+        void Promise.resolve().then(() => agent.forget(id)).catch(() => { /* best-effort cleanup */ });
         hub.send('chats', { id, deleted: true, from });
         return json(res, 200, removed);
       }
     } catch (e) {
-      const failure = e instanceof SyntaxError ? { status: 400, message: 'The request must be JSON.', code: 'bad-json' } : storeFailure(e);
+      const failure = (e instanceof SyntaxError || e instanceof InvalidJsonError) ? { status: 400, message: e.message || 'The request must be JSON.', code: 'bad-json' } : storeFailure(e);
       return error(res, failure.status, failure.message, { code: failure.code });
     }
     return error(res, 405, 'Method not allowed.');
@@ -203,26 +215,29 @@ export function createCoreApiRoutes(ctx) {
   const resolveKnownWorkspace = (wsId, wsPath) => {
     if (wsId) return state.workspaces.find(w => w.id === wsId)?.path ?? WORKSPACE;
     if (typeof wsPath === 'string' && wsPath.trim()) {
+      if (wsPath.includes('\0')) return null;
       const target = resolve(wsPath.trim());
-      const allowed = [resolve(WORKSPACE), ...workspaces.map(w => resolve(w.path))];
-      if (allowed.some(base => target === base || target.startsWith(base + sep))) return target;
+      const allowed = [resolve(WORKSPACE), ...state.workspaces.map(w => resolve(w.path))];
+      if (allowed.some(base => isPathInsideRoot(target, base))) return target;
       return null;
     }
     return WORKSPACE;
   };
   if (path === '/api/memory' && method === 'GET') {
     const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
-    if (!wsPath) return error(res, 403, 'That folder is not in your state.workspaces.');
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     const query = url.searchParams.get('query') ?? '';
+    const rawLimit = Number(url.searchParams.get('limit'));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : (query.trim() ? 20 : 50);
     const items = query.trim()
-      ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
-      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+      ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit, touch: false })
+      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit });
     return json(res, 200, { memories: items });
   }
   if (path === '/api/memory' && method === 'POST') {
     const body = await readJsonObject(req);
     const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
-    if (!wsPath) return error(res, 403, 'That folder is not in your state.workspaces.');
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     try {
       const out = cognitiveMemoryStore.remember({
         title: body.title,
@@ -249,7 +264,7 @@ export function createCoreApiRoutes(ctx) {
   if (path === '/api/workspace-search' && method === 'POST') {
     const body = await readJsonObject(req);
     const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
-    if (!wsPath) return error(res, 403, 'That folder is not in your state.workspaces.');
+    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     try {
       const out = workspaceIndexManager.searchWorkspace({
         workspacePath: wsPath,
@@ -331,15 +346,21 @@ export function createCoreApiRoutes(ctx) {
   if(nativeSettingsFile&&method==='POST')return json(res,200,await native.openSettingsFile(nativeSettingsFile[1]));
 
   // Credentials are handled only on the host. Responses and events expose a key-set flag.
-  return error(res,404,'Unknown native control action.');}catch(e){return error(res,/Finish|Unload|running|current operation/.test(e.message)?409:400,e.message,{...(e.code&&typeof e.code==='string'?{code:e.code}:{}),...(e.details?{details:String(e.details)}:{})});}}
+  return error(res,404,'Unknown native control action.');}catch(e){const msg=String(e?.message??e??'Native control failed.');return error(res,/Finish|Unload|running|current operation/.test(msg)?409:400,msg,{...(e?.code&&typeof e.code==='string'?{code:e.code}:{}),...(e?.details?{details:String(e.details)}:{})});}}
 
   if (path === '/api/model-providers' && method === 'GET') return json(res, 200, withPictureAnswers(modelProviders.list()));
   if (path === '/api/model-providers/discover' && method === 'POST') {
     const body = await readJsonObject(req);
     const controller = new AbortController();
-    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    const onClose = () => { if (!res.writableEnded) controller.abort(); };
+    res.on('close', onClose);
     try { return json(res, 200, await modelProviders.discover(body, controller.signal)); }
-    catch (err) { return error(res, 400, err.name === 'TimeoutError' ? 'The model API timed out. Check the address and try again.' : err.message); }
+    catch (err) {
+      if (res.writableEnded || res.destroyed) return undefined;
+      return error(res, 400, err?.name === 'TimeoutError' ? 'The model API timed out. Check the address and try again.' : (err?.message ?? 'Discovery failed.'));
+    } finally {
+      res.off('close', onClose);
+    }
   }
   if (path === '/api/model-providers' && method === 'POST') {
     try { return json(res, 200, withPictureAnswers(modelProviders.save(await readJsonObject(req)))); }
@@ -434,7 +455,7 @@ export function createCoreApiRoutes(ctx) {
   if (path === '/api/engine/first-run' && method === 'GET') {
     if (!control?.updateCheck) return json(res, 200, { status: 'unavailable', gpus: [] });
     const info = await engineFirstRun({ control, gpus: hardware.cachedHardware()?.gpus ?? [] });
-    try { let at = componentsDirectory(); while (at && !existsSync(at) && dirname(at) !== at) at = dirname(at); const f = statfsSync(at); info.freeBytes = Number(f.bavail) * Number(f.bsize); } catch { /* unknown: no warning */ }
+    try { let at = componentsDirectory(); while (at && !existsSync(at) && dirname(at) !== at) at = dirname(at); const f = statfsSync(at); const freeBytes = Number(f.bavail) * Number(f.bsize); if (Number.isFinite(freeBytes) && freeBytes >= 0) info.freeBytes = freeBytes; } catch { /* unknown: no warning */ }
     return json(res, 200, info);
   }
   if (path === '/api/engines' && method === 'GET') {
@@ -453,7 +474,8 @@ export function createCoreApiRoutes(ctx) {
   }
   if (path === '/api/engine/from-file' && method === 'POST') {
     // The person chose an engine package in the page (the offline path). The bytes come here; Control checks and installs them.
-    const name = String(req.headers['x-file-name'] ?? 'engine.tar.gz').replace(/[^A-Za-z0-9._-]/g, '_').slice(-120);
+    const rawName = String(req.headers['x-file-name'] ?? 'engine.tar.gz').replace(/[^A-Za-z0-9._-]/g, '_').replace(/\.{2,}/g, '_').slice(-120);
+    const name = rawName.replace(/^\.+/, '') || 'engine.tar.gz';
     if (!/\.(tar\.gz|tgz|tar\.xz|zip)$/i.test(name)) return error(res, 400, 'This is not a Strata engine package. Choose the .tar.gz or .zip file from the release page.');
     const folder = join(store.DATA_DIR, 'incoming-engine');
     mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -638,8 +660,10 @@ export function createCoreApiRoutes(ctx) {
   }
   if (path === '/api/engine/status' && method === 'GET') return json(res, 200, supervisor.status());
   if (path === '/api/engine/logs' && method === 'GET') {
+    const rawLimit = Number(url.searchParams.get('limit') ?? 200);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(5000, Math.floor(rawLimit)) : 200;
     return json(res, 200, {
-      logs: supervisor.logs(Number(url.searchParams.get('limit') ?? 200)),
+      logs: supervisor.logs(limit),
       status: supervisor.status(),
     });
   }

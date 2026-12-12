@@ -92,20 +92,27 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
     return out
 
 
+_JOINED_ARG_RE = re.compile(r"^(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\s+|=)(\S.*)$")
+_FLAG_ONLY_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9-]*$")
+_INT_STR_RE = re.compile(r"\s*[+-]?\d+\s*")
+
+
 def split_joined_args(cfg: dict) -> None:
     """#2267: an engine option written as ONE element of the config's "args" - "--ple-io mmap" or "--ple-io=mmap" - reaches
     the engine as a single argument ("unknown argument: --ple-io mmap"; the usual form is two elements, "--ple-io",
     "mmap").  Recommend, never force: such an element is split into the flag and its value, and said at startup.  Only an
     element that starts with a flag name (--letters-digits-dashes) followed by a space or "=" is touched, and never one
     that sits in the value place of the flag before it."""
+    if not isinstance(cfg, dict):
+        return
     args = cfg.get("args")
     if not isinstance(args, list):
         return
     out, changed = [], []
     for a in args:
-        m = re.match(r"^(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\s+|=)(\S.*)$", a) if isinstance(a, str) else None
+        m = _JOINED_ARG_RE.match(a) if isinstance(a, str) else None
         prev = out[-1] if out else None
-        in_value_place = isinstance(prev, str) and re.match(r"^--[A-Za-z0-9][A-Za-z0-9-]*$", prev) is not None
+        in_value_place = isinstance(prev, str) and _FLAG_ONLY_RE.match(prev) is not None
         if m is None or in_value_place:
             out.append(a)
             continue
@@ -182,19 +189,20 @@ def apply_saved_tuning(cfg: dict, *, say=None) -> dict:
     try:
         from strata_control import presets as _presets
         out, applied = _presets.overlay(cfg)
+        preset_name = (applied.get("preset") or {}).get("name", "?")
         if applied.get("applied"):
             changes = {**(applied.get("args") or {}), **(applied.get("env") or {})}
             note = applied.get("notice") or ""
-            say(f"[strata] saved tuning '{applied['preset']['name']}' applied: "
+            say(f"[strata] saved tuning '{preset_name}' applied: "
                 f"{' '.join(f'{k} {v}' for k, v in changes.items()) or 'the standard settings (nothing to change)'}"
                 f"{'; ' + note if note and 'identical' not in note else ''}")
             for warning in applied.get("warnings") or []:   # #3844: outside the range the tuner tries, kept
                 say(f"[strata] warning: {warning}")
             if applied.get("state") == "soft":
-                say("[strata] this PC or engine changed since it was saved (" + "; ".join(applied["reasons"]) +
+                say("[strata] this PC or engine changed since it was saved (" + "; ".join(applied.get("reasons") or []) +
                     "): a short re-check is available (strata presets recheck)")
         elif applied.get("why_not"):
-            say(f"[strata] saved tuning '{applied['preset']['name']}' {applied['why_not']}; re-tune with strata tune auto")
+            say(f"[strata] saved tuning '{preset_name}' {applied['why_not']}; re-tune with strata tune auto")
         return out
     except Exception as e:  # noqa: BLE001
         say(f"[strata] saved tuning could not be read ({type(e).__name__}); starting with the configuration as it is")
@@ -284,30 +292,33 @@ def check_request_sampling(req) -> None:
     types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
     integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges behave as before (a temperature <= 0 is
     greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
-    if isinstance(req, dict):      # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
-        if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
-            req["repetition_penalty"] = req["repeat_penalty"]
-        rl = req.get("repeat_last_n")
-        if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
-            req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+    if not isinstance(req, dict):
+        return
+    # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
+    if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
+        req["repetition_penalty"] = req["repeat_penalty"]
+    rl = req.get("repeat_last_n")
+    if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
+        req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
-        value = (req or {}).get(key)
+        value = req.get(key)
         if value is None:
             continue
         if isinstance(value, str) and value.strip():      # some clients send numbers as strings: read and used
             try:
                 num = float(value)
-                num = int(num) if integer and num == int(num) else (num if not integer else None)
-                if integer and num is None:
+                if not math.isfinite(num):
                     raise ValueError
-                if not integer and re.fullmatch(r"\s*[+-]?\d+\s*", value):
+                if integer:
+                    if num != int(num):
+                        raise ValueError
+                    num = int(num)
+                elif _INT_STR_RE.fullmatch(value):
                     num = int(value)
             except (ValueError, OverflowError):
                 raise ValueError(f"{key}: {'an integer' if integer else 'a number'}") from None
-            if num != num or num in (float("inf"), float("-inf")):
-                raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
             req[key] = value = num
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
@@ -419,7 +430,8 @@ def _history_call_names(req) -> list:
         if message.get("role") != "assistant":
             continue
         for call in message.get("tool_calls") or []:
-            calls.append(((call.get("function") or {}).get("name") if isinstance(call, dict) else None,
+            fn = call.get("function") if isinstance(call, dict) else None
+            calls.append((fn.get("name") if isinstance(fn, dict) else None,
                           call.get("id") if isinstance(call, dict) else None))
         for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
@@ -437,8 +449,10 @@ def _history_call_names(req) -> list:
     for name, call_id in calls:
         refused = call_id is not None and call_id in results and _refusal(results[call_id])
         kept[name] = kept.get(name, False) or not refused
+    seen: set[str] = set()
     for name, _ in calls:
-        if kept.get(name) and name not in names:
+        if isinstance(name, str) and name and kept.get(name) and name not in seen:
+            seen.add(name)
             names.append(name)
     return names
 
@@ -448,7 +462,7 @@ def _result_text(content) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+        return " ".join(str(p.get("text") or "") if isinstance(p, dict) else str(p) for p in content)
     return ""
 
 
@@ -583,7 +597,7 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
     if raw_ctx is not None:
         if isinstance(raw_ctx, bool):
             raise ValueError("Invalid YaRN target context: boolean is not allowed.")
-        if isinstance(raw_ctx, float) and not math.isfinite(raw_ctx):
+        if isinstance(raw_ctx, float) and (not math.isfinite(raw_ctx) or raw_ctx != int(raw_ctx)):
             raise ValueError(
                 f"Invalid YaRN target context {raw_ctx!r}; expected 262144, 524288, or 1048576."
             )
@@ -604,7 +618,7 @@ def extract_mix_track1_4_request_options(req: dict) -> dict:
         if isinstance(raw_adapters, str):
             adapters = [a.strip() for a in raw_adapters.split(",") if a.strip()]
         elif isinstance(raw_adapters, (list, tuple)):
-            adapters = [str(a).strip() for a in raw_adapters if str(a).strip()]
+            adapters = [str(a).strip() for a in raw_adapters if a is not None and str(a).strip()]
         else:
             raise ValueError("lora_adapters must be a comma-separated string or list of names.")
         has_lpf = any("lpfchan" in a.lower() for a in adapters)

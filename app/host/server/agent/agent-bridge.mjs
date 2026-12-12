@@ -105,8 +105,22 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   const planBrief = env.STRATA_AGENT_PLAN_BRIEF === '1';
   const noteToolMarker = marker => toolMarkers.add(marker);
 
+  function createUnrefTimeoutSignal(ms) {
+    const ctrl = new AbortController();
+    const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 15_000;
+    const timer = setTimeout(() => {
+      const err = new Error(`Operation timed out after ${safeMs}ms`);
+      err.name = 'TimeoutError';
+      ctrl.abort(err);
+    }, safeMs);
+    timer.unref?.();
+    return { signal: ctrl.signal, cleanup() { clearTimeout(timer); } };
+  }
+
   async function applyMode(runtime, sessionId, mode, signal) {
-    const want = MODE_PRESETS[mode].key;
+    const preset = MODE_PRESETS[mode];
+    if (!preset) throw new AgentUnavailable(`Unknown agent mode: ${mode}`, 'mode-unavailable');
+    const want = preset.key;
     const read = async () => {
       const r = await boundedRpc(runtime, 'session/projections', { request: { sessionId, keys: ['permissions'] } }, signal);
       return r?.values?.permissions?.currentValue ?? null;
@@ -253,10 +267,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     emit({ type: 'queued', requestId });
     reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
-    const setupCombo = combineSignals([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
+    const setupTimeout = createUnrefTimeoutSignal((Number(startTimeoutMs) || 120_000) + (Number(sessionReadyMs) || 60_000) + (Number(controlRpcMs) || 15_000));
+    const setupCombo = combineSignals([c.startAbort.signal, setupTimeout.signal]);
     const readyCombo = combineSignals(signal ? [setupCombo.signal, signal] : [setupCombo.signal]);
     const setupSignal = setupCombo.signal;
     const readySignal = readyCombo.signal;
+    const cleanupSetup = () => { readyCombo.cleanup(); setupCombo.cleanup(); setupTimeout.cleanup(); };
     let runtime, route, made;
     try {
       ({ rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, readySignal), readySignal));
@@ -268,13 +284,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }),
       }), setupSignal);
     } catch (err) {
-      readyCombo.cleanup();
-      setupCombo.cleanup();
+      cleanupSetup();
       cleanupSubscribers();
       throw err;
     }
     const { sessionId, fresh } = made ?? {};
-    const cancelled = () => { reporter.clear(); emit({ type: 'done', finishReason: 'aborted', cancelled: true, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0, model: route.name, contextMax: route.contextWindow }); readyCombo.cleanup(); setupCombo.cleanup(); cleanupSubscribers(); return { cancelled: true }; };
+    const cancelled = () => { reporter.clear(); emit({ type: 'done', finishReason: 'aborted', cancelled: true, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0, model: route.name, contextMax: route.contextWindow }); cleanupSetup(); cleanupSubscribers(); return { cancelled: true }; };
     if (!made) return cancelled();
 
     let appliedMode;
@@ -325,8 +340,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       cleanupSubscribers();
       throw err;
     } finally {
-      readyCombo.cleanup();
-      setupCombo.cleanup();
+      cleanupSetup();
     }
 
     const projector = new TurnProjector({ policy: MODE_PRESETS[appliedMode].approval, window: route.contextWindow, catchUp: true });
@@ -400,6 +414,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
     };
 
+    const safeStallMs = Number.isFinite(stallMs) && stallMs > 0 ? stallMs : 4 * 60_000;
+    const safeStallToolMs = Number.isFinite(stallToolMs) && stallToolMs > 0 ? stallToolMs : 20 * 60_000;
+    const safeLiveMs = Number.isFinite(liveMs) && liveMs > 0 ? liveMs : 90_000;
     turn.watchdog = setInterval(() => {
       if (turn.finished || turn.stopping) return;
       const helperLimit = Number(helperLimitMs()) || 0;
@@ -407,23 +424,23 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         for (const h of turn.children.values()) {
           if (h.done || h.limitHit || h.cp.status !== 'working' || !h.cp.workStartedAt || Date.now() - h.cp.workStartedAt < helperLimit) continue;
           h.limitHit = true; h.cp.limitReached = true;
-          void turn.stopChild(h).catch(e => log(`agent · helper limit: ${e.message}`));
+          void Promise.resolve(turn.stopChild?.(h)).catch(e => log(`agent · helper limit: ${e?.message ?? e}`));
         }
       }
       const waitingForUser = [...questions.values()].some(q => q.chatId === chatId);
       if (waitingForUser) { turn.lastActivity = Date.now(); return; }
       const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
-      const limit = toolRunning ? stallToolMs : stallMs;
+      const limit = toolRunning ? safeStallToolMs : safeStallMs;
       const endStalled = sinceMs => {
-        turn.stalledFor = Math.round(sinceMs / 1000);
+        turn.stalledFor = Math.max(0, Math.round(sinceMs / 1000));
         turn.stopping = true;
         void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
         for (const h of turn.children.values()) if (!h.done) void interruptChild(runtime, sessionId, h.id).catch(() => {});
         retireSession(c, sessionId);
         const mins = Math.max(1, Math.round(turn.stalledFor / 60));
-        turn.finish(`The assistant stopped answering for ${mins > 1 ? mins + ' minutes' : 'a minute'}, so I ended this turn. Anything it already finished is kept. Send your message again to go on.`);
+        void turn.finish(`The assistant stopped answering for ${mins > 1 ? mins + ' minutes' : 'a minute'}, so I ended this turn. Anything it already finished is kept. Send your message again to go on.`);
       };
-      if (!turn.live && turn.promptedAt && Date.now() - turn.promptedAt >= liveMs) {
+      if (!turn.live && turn.promptedAt && Date.now() - turn.promptedAt >= safeLiveMs) {
         log(`agent · ${chatId}: this turn never became live ${Math.round((Date.now() - turn.promptedAt) / 1000)} s after the prompt was accepted (session ${sessionId}); ending it`);
         endStalled(Date.now() - turn.promptedAt);
         return;
@@ -435,7 +452,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (Date.now() - turn.lastActivity < limit) return;
       endStalled(Date.now() - turn.lastActivity);
-    }, Math.min(15_000, Math.max(200, Math.floor(stallMs / 4))));
+    }, Math.min(15_000, Math.max(200, Math.floor(safeStallMs / 4))));
     turn.watchdog.unref?.();
 
     async function finishTurn(failure) {
@@ -444,9 +461,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       turn.snapshot.resolve();
       for (const [k, v] of questions) if (v.chatId === chatId) { questions.delete(k); emit({ type: 'agent-question-end', callId: v.callId }); }
       for (const [k, v] of pending) if (v.sessionId === sessionId) pending.delete(k);
-      clearTimeout(turn.settleTimer);
-      clearTimeout(turn.stopDeadline);
-      clearInterval(turn.watchdog);
+      clearTimeout(turn.settleTimer); turn.settleTimer = null;
+      clearTimeout(turn.stopDeadline); turn.stopDeadline = null;
+      clearInterval(turn.watchdog); turn.watchdog = null;
       turn.follow?.close();
       for (const child of turn.children.values()) {
         child.follow?.close();
@@ -480,7 +497,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (noteReason && !extra.some(f => f.type === 'plan' && f.event === 'proposed')) { const note = guardNote(noteReason); if (note) extra.push(note); }
       for (const f of extra) emit(f);
-      const engine = !failure && route.kind === 'local' ? await engineSpeedOf(route, projector) : null;
+      const engine = !failure && route.kind === 'local' ? await engineSpeedOf(route, projector).catch(() => null) : null;
       const frames = failure ? [{ type: 'error', message: plainAgentFailure(failure), details: failure, code: 'AGENT_STOPPED' }] : projector.finish({ model: route.name, contextMax: route.contextWindow, engine });
       if (!failure && emptyCompletion && !turn.stopping) {
         const key = GUARD_NOTES[projector.tools.size > 0 ? 'work-only' : 'empty'];
@@ -502,7 +519,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       turn.ended.resolve({ reason: projector.ended, failure: failure ?? null });
       if (!failure && !turn.stopping && !goal && !planTask && !researchTopic && getRt() === runtime) armWake(c, runtime, sessionId, turn.lastSeq);
       notifyIdle();
-      if (noteReason === 'searches' || noteReason === 'searches-failed' || noteReason === 'rewrites') void compactSession(runtime, sessionId);
+      if (noteReason === 'searches' || noteReason === 'searches-failed' || noteReason === 'rewrites') void Promise.resolve(compactSession(runtime, sessionId)).catch(() => {});
     }
 
     emit({ type: 'start', model: route.name, contextMax: route.contextWindow, demo: false, remoteModel: route.kind === 'api', agent: true, mode: appliedMode, sessionId, requestId, skills: [], ...(planTask ? { planning: true } : {}) });
@@ -528,7 +545,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         handle(item);
       },
       onEnd: () => loseSessionStream('stream closed'),
-      onError: e => loseSessionStream(e.message),
+      onError: e => loseSessionStream(e?.message ?? String(e)),
     });
 
     function loseSessionStream(message) {
@@ -550,10 +567,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     const snapshotTimer = {};
     await Promise.race([turn.snapshot.promise, new Promise((_, rej) => { snapshotTimer.t = after(20_000, () => rej(new Error('the session stream did not open'))); })])
-      .catch(e => { finishTurn(e.message); })
+      .catch(e => finishTurn(e?.message ?? String(e)))
       .finally(() => clearTimeout(snapshotTimer.t));
     if (turn.finished) return { error: true };
-    if (turn.stopBeforePrompt) { projector.ended = { kind: 'aborted', reason: { kind: 'user' } }; finishTurn(null); return { cancelled: true }; }
+    if (turn.stopBeforePrompt) { projector.ended = { kind: 'aborted', reason: { kind: 'user' } }; await finishTurn(null); return { cancelled: true }; }
 
     if (updatePaused) { await finishTurn(null); return { cancelled: true }; }
     turn.prompted = true;
@@ -576,9 +593,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         } else {
           await startGoal(runtime, sessionId, goal);
         }
-      } catch (e) { finishTurn(e instanceof AgentUnavailable ? e.message : plainGoalError(e)); return { error: true }; }
+      } catch (e) { await finishTurn(e instanceof AgentUnavailable ? e.message : plainGoalError(e)); return { error: true }; }
       reporter.set({ phase: 'waiting', code: 'reading-prompt', text: 'Reading your message…' });
-      void announceGoal();
+      void Promise.resolve(announceGoal()).catch(() => {});
     } else if (adopt) {
       // Harness already started this turn; events are replayed from the opening event.
     } else {
@@ -645,11 +662,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
           void cancel();
           void turn.finish('The assistant did not confirm that it stopped. Your partial answer is kept. You can send another message.');
         });
-        const pauseSignal = AbortSignal.timeout(Math.min(waitMs, controlRpcMs, 3000));
+        const pauseTimeout = createUnrefTimeoutSignal(Math.min(Number(waitMs) || 20_000, Number(controlRpcMs) || 15_000, 3000));
         void (async () => {
-          await beforeAbort(() => pauseGoal(runtime, turn.sessionId, chatId, pauseSignal), pauseSignal).catch(() => {});
+          try {
+            await beforeAbort(() => pauseGoal(runtime, turn.sessionId, chatId, pauseTimeout.signal), pauseTimeout.signal).catch(() => {});
+          } finally {
+            pauseTimeout.cleanup();
+          }
           if (turn.finished) return;
-          await Promise.allSettled([...turn.children.values()].filter(h => !h.done).map(h => turn.stopChild(h)));
+          await Promise.allSettled([...turn.children.values()].filter(h => !h.done).map(h => turn.stopChild?.(h)));
           await Promise.allSettled(turn.steerAdmissions);
           if (turn.finished) return;
           await cancel();
@@ -659,7 +680,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
               if (!turn.finished && !turn.parentOpen && [...turn.children.values()].every(h => h.done)) void turn.finish(null);
             });
           }
-        })().catch(e => log(`agent · stop: ${e.message}`));
+        })().catch(e => log(`agent · stop: ${e?.message ?? e}`));
       }
     }
     const result = await turn.ended.promise;

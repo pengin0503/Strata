@@ -85,6 +85,7 @@ export interface Rx7800XtMixDesktopBarProps {
   onReloadRememberedModel?: (model: RememberedModelRecord) => void;
   onClearRememberedModel?: () => void;
   onApplyConfig?: (config: DesktopMixRuntimeConfig) => void;
+  vramPoolGb?: number;
 }
 
 const PRESET_ORDER: DesktopMixPresetId[] = ["chat", "code", "deep", "longctx"];
@@ -108,6 +109,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   onReloadRememberedModel,
   onClearRememberedModel,
   onApplyConfig,
+  vramPoolGb,
 }) => {
   const savedPrefs = useMemo(() => {
     try { return loadDesktopMixUiPrefs(); }
@@ -247,6 +249,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
         <div role="group" aria-label="デスクトップモード" style={{ display: "flex", gap: 4 }}>
           {PRESET_ORDER.map((id) => {
             const item = DESKTOP_MIX_PRESETS[id];
+            if (!item) return null;
             const active = id === presetId;
             return (
               <button
@@ -348,7 +351,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-extend-think-step"
             onClick={() => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "step"));
+              const next = extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "step");
+              setThinkBudget(Number.isFinite(next) ? clampThinkBudget(next) : safeThinkBudget);
             }}
             style={{
               padding: "3px 8px",
@@ -367,7 +371,8 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             data-testid="rx7800xt-extend-think-double"
             onClick={() => {
               hasUserInteractedRef.current = true;
-              setThinkBudget(extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "double"));
+              const next = extendThinkingBudget(thinkBudget === 0 ? 512 : safeThinkBudget, "double");
+              setThinkBudget(Number.isFinite(next) ? clampThinkBudget(next) : safeThinkBudget);
             }}
             style={{
               padding: "3px 8px",
@@ -438,12 +443,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
 
         <span
           data-testid="rx7800xt-mix-summary-badge"
-          title={`ピーク予測 ${safePeakMib} / ${safeCeilingMib} MiB (上限 ${safeCapMib} MiB, MTP: ${config.mtpMode})${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
+          title={`ピーク予測 ${safePeakMib} / ${safeCeilingMib} MiB (上限 ${safeCapMib} MiB, MTP: ${config.mtpMode})${typeof vramPoolGb === "number" && Number.isFinite(vramPoolGb) && vramPoolGb > 16 ? ` · マルチGPUプール ${vramPoolGb.toFixed(1)} GiB` : ""}${config.budget.fitsWithMargin ? "" : " ⚠ 安全マージン超過"}`}
           style={{ opacity: 0.85, marginLeft: "auto" }}
         >
-          {thinkBudget === 0
-            ? config.summaryBadgeJa.replace(/思考:\d+/, "思考:上限なし")
-            : config.summaryBadgeJa}
+          {typeof config.summaryBadgeJa === "string"
+            ? (thinkBudget === 0
+              ? config.summaryBadgeJa.replace(/思考:\d+/, "思考:上限なし")
+              : config.summaryBadgeJa)
+            : ""}
         </span>
       </div>
 
@@ -451,7 +458,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       <details data-testid="rx7800xt-track14-optin-panel" style={{ fontSize: 11, opacity: 0.92 }}>
         <summary style={{ cursor: "pointer", userSelect: "none" }}>
           Track 1–4 Opt-In（既定 OFF・Linear-Only）
-          {config.track14Argv.length > 0 ? ` [${config.track14Argv.length}有効]` : ""}
+          {Array.isArray(config.track14Argv) && config.track14Argv.length > 0 ? ` [${config.track14Argv.length}有効]` : ""}
         </summary>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingTop: 6 }}>
           {(

@@ -256,21 +256,27 @@ inline void sk_avx2_flag_bytes_8(const uint8_t* p8, int value, __m256i& f0, __m2
 inline int32_t dot_u8_i8_64_zmm(__m512i vw, const int8_t* x) noexcept {
     return _mm512_reduce_add_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), vw, _mm512_loadu_si512(x)));
 }
+inline int32_t dot_i8_i8_64_zmm_prebiased(__m512i vwu, const int8_t* x) noexcept {
+    const __m512i vx = _mm512_loadu_si512(x);
+    const __m512i acc = _mm512_dpbusd_epi32(_mm512_setzero_si512(), vwu, vx);
+    const __m512i sumx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(1), vx);
+    return _mm512_reduce_add_epi32(_mm512_sub_epi32(acc, _mm512_slli_epi32(sumx, 7)));
+}
 inline __m512i sk512_2bit_64(const uint8_t* p16) noexcept {
     const __m512i m3 = _mm512_set1_epi32(0x03);
     const __m512i w = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p16)));
     const __m512i q0 = _mm512_and_si512(w, m3);
-    const __m512i q1 = _mm512_and_si512(_mm512_srli_epi32(w, 2), m3);
-    const __m512i q2 = _mm512_and_si512(_mm512_srli_epi32(w, 4), m3);
-    const __m512i q3 = _mm512_srli_epi32(w, 6);
-    return _mm512_or_si512(
-        _mm512_or_si512(q0, _mm512_slli_epi32(q1, 8)),
-        _mm512_or_si512(_mm512_slli_epi32(q2, 16), _mm512_slli_epi32(q3, 24)));
+    const __m512i q1 = _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(w, 2), m3), 8);
+    const __m512i q2 = _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(w, 4), m3), 16);
+    const __m512i q3 = _mm512_slli_epi32(_mm512_srli_epi32(w, 6), 24);
+    const __m512i q012 = _mm512_ternarylogic_epi32(q0, q1, q2, 0xFE);
+    return _mm512_or_si512(q012, q3);
 }
 inline __m512i sk512_nib_64(const uint8_t* p32) noexcept {
     const __m512i w = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p32)));
-    return _mm512_or_si512(_mm512_and_si512(w, _mm512_set1_epi16(0x000F)),
-                           _mm512_slli_epi16(_mm512_srli_epi16(w, 4), 8));
+    const __m512i hi = _mm512_slli_epi16(_mm512_srli_epi16(w, 4), 8);
+    // (w & 0x000F) | hi via vpternlogd (truth table: (A & B) | C = 0xEA)
+    return _mm512_ternarylogic_epi32(w, _mm512_set1_epi16(0x000F), hi, 0xEA);
 }
 inline __m512i sk512_unpack_u64(SkCode code, const uint8_t* pl, int c) noexcept {
     if (code == SkCode::S2_K) return sk512_2bit_64(pl + c * 16);
@@ -503,13 +509,42 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
     const __m512 amask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
     const __m512i vmin = _mm512_set1_epi32(-127), vmax = _mm512_set1_epi32(127);
     for (size_t b = 0; b < nb; ++b) {
+        if (b + 2 < nb) {
+            const char* px = reinterpret_cast<const char*>(x + (b + 2) * SUB_G);
+            _mm_prefetch(px,       _MM_HINT_T0);
+            _mm_prefetch(px + 64,  _MM_HINT_T0);
+            _mm_prefetch(px + 128, _MM_HINT_T0);
+            _mm_prefetch(px + 192, _MM_HINT_T0);
+        }
         const float* xb = x + b * SUB_G;
         const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16),
                      x2 = _mm512_loadu_ps(xb + 32), x3 = _mm512_loadu_ps(xb + 48);
-        const __m512 m01 = _mm512_max_ps(_mm512_and_ps(x0, amask), _mm512_and_ps(x1, amask));
-        const __m512 m23 = _mm512_max_ps(_mm512_and_ps(x2, amask), _mm512_and_ps(x3, amask));
-        const float d = std::max(0.0f, _mm512_reduce_max_ps(_mm512_max_ps(m01, m23))) / 127.0f;
-        const __m512 vinv = _mm512_set1_ps((d > 0.0f) ? (1.0f / d) : 0.0f);
+        const __m512 ax0 = _mm512_and_ps(x0, amask), ax1 = _mm512_and_ps(x1, amask),
+                     ax2 = _mm512_and_ps(x2, amask), ax3 = _mm512_and_ps(x3, amask);
+        const __m512i exp_mask = _mm512_set1_epi32(0x7F800000);
+        const __mmask16 nf =
+            _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax0), exp_mask), exp_mask) |
+            _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax1), exp_mask), exp_mask) |
+            _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax2), exp_mask), exp_mask) |
+            _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(ax3), exp_mask), exp_mask);
+        if (nf != 0) {
+            std::memset(out[b].qs, 0, SUB_G);
+            out[b].d = 0.0f;
+            out[b].s = 0.0f;
+            continue;
+        }
+        const __m512 m01 = _mm512_max_ps(ax0, ax1);
+        const __m512 m23 = _mm512_max_ps(ax2, ax3);
+        const float raw_max = _mm512_reduce_max_ps(_mm512_max_ps(m01, m23));
+        const float d = std::isfinite(raw_max) ? (std::max(0.0f, raw_max) / 127.0f) : 0.0f;
+        const float inv_s = (d > 0.0f && std::isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
+        if (inv_s == 0.0f) {
+            std::memset(out[b].qs, 0, SUB_G);
+            out[b].d = 0.0f;
+            out[b].s = 0.0f;
+            continue;
+        }
+        const __m512 vinv = _mm512_set1_ps(inv_s);
         auto q16 = [&](__m512 v, int off) noexcept {
             const __m512i q = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v, vinv)), vmin), vmax);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out[b].qs + off), _mm512_cvtepi32_epi8(q));
@@ -524,9 +559,20 @@ void quantize_q8_1_g64(const float* x, BlockQ8_1_G64* out, size_t n) noexcept {
     for (size_t b = 0; b < nb; ++b) {
         const float* xb = x + b * SUB_G;
         float amax = 0.0f;
-        for (int i = 0; i < SUB_G; ++i) amax = std::max(amax, std::fabs(xb[i]));
-        const float d = amax / 127.0f;
-        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        bool non_finite = false;
+        for (int i = 0; i < SUB_G; ++i) {
+            const float a = std::fabs(xb[i]);
+            if (!std::isfinite(a)) { non_finite = true; break; }
+            amax = std::max(amax, a);
+        }
+        const float d = non_finite ? 0.0f : (amax / 127.0f);
+        const float inv = (d > 0.0f && std::isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
+        if (inv == 0.0f) {
+            std::memset(out[b].qs, 0, SUB_G);
+            out[b].d = 0.0f;
+            out[b].s = 0.0f;
+            continue;
+        }
         int32_t sum = 0;
         for (int i = 0; i < SUB_G; ++i) {
             int v = std::clamp(static_cast<int>(std::nearbyintf(xb[i] * inv)), -127, 127);
@@ -649,6 +695,14 @@ float dot_sk_q8_1_row(const uint8_t* raw, SkCode code, const BlockQ8_1_G64* x, s
     float total = 0.0f;
 
     for (size_t s = 0; s < n_sb; ++s) {
+#if defined(STRATA_SK_AVX512_VNNI) || defined(STRATA_SK_AVX2)
+        if (s + 2 < n_sb) {
+            const char* pr = reinterpret_cast<const char*>(raw + (s + 2) * sb_b);
+            _mm_prefetch(pr,      _MM_HINT_T0);
+            _mm_prefetch(pr + 64, _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(x + (s + 2) * NUM_SUB), _MM_HINT_T0);
+        }
+#endif
         const SkHeader hdr = load_sk_header(raw + s * sb_b);
         const BlockQ8_1_G64* xb = x + s * NUM_SUB;
 
@@ -713,6 +767,13 @@ void gemm_sk_q8_1(
             }
             float acc[16]{};
             for (size_t s = 0; s < n_sb; ++s) {
+#if defined(STRATA_SK_AVX512_VNNI) || defined(STRATA_SK_AVX2)
+                if (s + 2 < n_sb) {
+                    const char* pr = reinterpret_cast<const char*>(row + (s + 2) * sb_b);
+                    _mm_prefetch(pr,      _MM_HINT_T0);
+                    _mm_prefetch(pr + 64, _MM_HINT_T0);
+                }
+#endif
                 const SkHeader hdr = load_sk_header(row + s * sb_b);
 
                 if (is_signed_sk(code)) {
@@ -721,11 +782,21 @@ void gemm_sk_q8_1(
                     float fine[4] = {1.f, 1.f, 1.f, 1.f};
                     bool has_fine = false;
                     decode_signed_sk_sb(code, hdr.pl, qbuf, q, fine, has_fine);
+#if defined(STRATA_SK_AVX512_VNNI)
+                    const __m512i bias = _mm512_set1_epi8(static_cast<char>(0x80));
+#endif
                     for (int g = 0; g < NUM_SUB; ++g) {
                         const float eff = sk_sub_eff(hdr, g, fine, has_fine);
+#if defined(STRATA_SK_AVX512_VNNI)
+                        const __m512i vwu = _mm512_xor_si512(_mm512_loadu_si512(q + g * SUB_G), bias);
+#endif
                         for (size_t t = 0; t < m_tile; ++t) {
                             const auto& xb = xs[(t0 + t) * x_stride + s * NUM_SUB + g];
+#if defined(STRATA_SK_AVX512_VNNI)
+                            acc[t] += eff * xb.d * static_cast<float>(dot_i8_i8_64_zmm_prebiased(vwu, xb.qs));
+#else
                             acc[t] += eff * xb.d * static_cast<float>(dot_i8_i8_64(q + g * SUB_G, xb.qs));
+#endif
                         }
                     }
                 } else {
@@ -970,11 +1041,17 @@ void dequant_mx8_row(
         const uint8_t* w = weights_e4m3 + b * 32;
         float* dst = out + b * 32;
 #if defined(STRATA_SK_AVX512_VNNI)
+        // Avoid microcoded vgatherdps on Zen 5: 32 L1D LUT loads + 2x native 512-bit FMUL (bit-identical).
+        alignas(64) float tmp[32];
+        for (int j = 0; j < 32; j += 4) {
+            tmp[j + 0] = kE4M3Lut.v[w[j + 0]];
+            tmp[j + 1] = kE4M3Lut.v[w[j + 1]];
+            tmp[j + 2] = kE4M3Lut.v[w[j + 2]];
+            tmp[j + 3] = kE4M3Lut.v[w[j + 3]];
+        }
         const __m512 vsc = _mm512_set1_ps(sc);
-        const __m512i i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w)));
-        const __m512i i1 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 16)));
-        _mm512_storeu_ps(dst,      _mm512_mul_ps(_mm512_i32gather_ps(i0, kE4M3Lut.v, 4), vsc));
-        _mm512_storeu_ps(dst + 16, _mm512_mul_ps(_mm512_i32gather_ps(i1, kE4M3Lut.v, 4), vsc));
+        _mm512_storeu_ps(dst,      _mm512_mul_ps(_mm512_load_ps(tmp),      vsc));
+        _mm512_storeu_ps(dst + 16, _mm512_mul_ps(_mm512_load_ps(tmp + 16), vsc));
 #else
         for (int j = 0; j < 32; ++j) dst[j] = kE4M3Lut.v[w[j]] * sc;
 #endif
@@ -987,6 +1064,10 @@ float dot_f32(const float* a, const float* b, size_t n) noexcept {
 #if defined(STRATA_SK_AVX512_VNNI)
     __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps(), s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
     for (; i + 64 <= n; i += 64) {
+        if (i + 128 < n) {
+            _mm_prefetch(reinterpret_cast<const char*>(a + i + 128), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(b + i + 128), _MM_HINT_T0);
+        }
         s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i),      s0);
         s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), s1);
         s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32), s2);
@@ -1103,14 +1184,24 @@ inline bool dot_paired2_sb_tile(
         float fine[4] = {1.f, 1.f, 1.f, 1.f};
         bool has_fine = false;
         decode_signed_sk_sb(code, hdr.pl, qbuf, q, fine, has_fine);
+#if defined(STRATA_SK_AVX512_VNNI)
+        const __m512i bias = _mm512_set1_epi8(static_cast<char>(0x80));
+#endif
         for (int g = 0; g < NUM_SUB; ++g, ++sub_global) {
             const bool is_r1 = (sub_global >= sub_per_row);
             const size_t xg = is_r1 ? (sub_global - sub_per_row) : sub_global;
             const float eff = sk_sub_eff(hdr, g, fine, has_fine);
             float* dst_acc = is_r1 ? acc1 : acc0;
+#if defined(STRATA_SK_AVX512_VNNI)
+            const __m512i vwu = _mm512_xor_si512(_mm512_loadu_si512(q + g * SUB_G), bias);
+#endif
             for (size_t t = 0; t < m_tile; ++t) {
                 const auto& xb = xs[(t0 + t) * sub_per_row + xg];
+#if defined(STRATA_SK_AVX512_VNNI)
+                dst_acc[t] += eff * xb.d * static_cast<float>(dot_i8_i8_64_zmm_prebiased(vwu, xb.qs));
+#else
                 dst_acc[t] += eff * xb.d * static_cast<float>(dot_i8_i8_64(q + g * SUB_G, xb.qs));
+#endif
             }
         }
         return true;
@@ -1169,6 +1260,13 @@ void gemv_paired2_sk_q8_1(
         float acc1 = 0.0f;
         size_t sub_global = 0;
         for (size_t s = 0; s < sb_per_pair; ++s) {
+#if defined(STRATA_SK_AVX512_VNNI) || defined(STRATA_SK_AVX2)
+            if (s + 2 < sb_per_pair) {
+                const char* pnext = reinterpret_cast<const char*>(pr + (s + 2) * sb_b);
+                _mm_prefetch(pnext,      _MM_HINT_T0);
+                _mm_prefetch(pnext + 64, _MM_HINT_T0);
+            }
+#endif
             if (!dot_paired2_sb_tile(pr + s * sb_b, code, x, 0, 1, sub_per_row, sub_global, &acc0, &acc1)) return;
         }
         out[2 * p]     = acc0;
@@ -1206,6 +1304,13 @@ void gemm_paired2_sk_q8_1(
             float acc1[16]{};
             size_t sub_global = 0;
             for (size_t s = 0; s < sb_per_pair; ++s) {
+#if defined(STRATA_SK_AVX512_VNNI) || defined(STRATA_SK_AVX2)
+                if (s + 2 < sb_per_pair) {
+                    const char* pnext = reinterpret_cast<const char*>(pr + (s + 2) * sb_b);
+                    _mm_prefetch(pnext,      _MM_HINT_T0);
+                    _mm_prefetch(pnext + 64, _MM_HINT_T0);
+                }
+#endif
                 if (!dot_paired2_sb_tile(pr + s * sb_b, code, xs, t0, m_tile, sub_per_row, sub_global, acc0, acc1)) return;
             }
             for (size_t t = 0; t < m_tile; ++t) {

@@ -177,8 +177,17 @@ export function presentTool({ callId, name, args, reason = null } = {}) {
 
 /** The tool and its arguments as one string, keys in a fixed order: two cards with the same signature are the same call (#7184). */
 export function callSignature(card) {
-  const sorted = value => Array.isArray(value) ? value.map(sorted)
-    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])])) : value;
+  if (!card || typeof card !== 'object') return '\u0000';
+  const seen = new WeakSet();
+  const sorted = value => {
+    if (!value || typeof value !== 'object') return value;
+    if (seen.has(value)) throw new TypeError('Circular structure');
+    seen.add(value);
+    try {
+      return Array.isArray(value) ? value.map(sorted)
+        : Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])]));
+    } finally { seen.delete(value); }
+  };
   try { return `${card.name}\u0000${JSON.stringify(sorted(card.args ?? {}))}`; } catch { return `${card.name}\u0000?${card.id}`; }
 }
 
@@ -252,7 +261,8 @@ export class TurnProjector {
   constructor({ startedAt = Date.now(), policy = 'ask', window = 0, catchUp = false } = {}) {
     this.startedAt = startedAt;
     this.catchUp = catchUp;
-    this.window = Number(window) || 0;   // the model's window, for the figures in the line that says the chat was summarised
+    const win = Number(window);
+    this.window = Number.isFinite(win) && win > 0 ? win : 0;   // the model's window, for the figures in the line that says the chat was summarised
     this.summarizing = false;
     this.policy = policy;
     this.byPolicy = new Set();       // callIds the approval policy rejected without asking
@@ -349,9 +359,11 @@ export class TurnProjector {
     this.#capStreams();
     if (now - this.lastStats < 400) return;
     const { tokens, seconds } = this.decode();
-    if (seconds < 0.5) return;
+    if (!Number.isFinite(seconds) || seconds < 0.5) return;
+    const tps = Number((tokens / seconds).toFixed(1));
+    if (!Number.isFinite(tps)) return;
     this.lastStats = now;
-    out.push({ type: 'stats', tokensOut: tokens, tps: Number((tokens / seconds).toFixed(1)), source: 'stream' });
+    out.push({ type: 'stats', tokensOut: tokens, tps, source: 'stream' });
   }
 
   decode() {
@@ -374,6 +386,7 @@ export class TurnProjector {
           this.emittedAny = true;
           this.#status({ phase: 'answering', code: 'answering', text: 'Writing the answer…' });
           this.emittedText.set(f.attemptId, (this.emittedText.get(f.attemptId) ?? 0) + c.text.length);
+          if (this.emittedText.size > 200) this.emittedText.delete(this.emittedText.keys().next().value);
           out.push({ type: 'delta', text: c.text });
         } else if (c.type === 'reasoning-delta' && c.text) {
           this.firstTokenAt ??= Date.now();
@@ -394,6 +407,7 @@ export class TurnProjector {
           this.#produced(f.attemptId, piece, out);
           call.add(piece);
           this.composing.set(c.id, call);
+          if (this.composing.size > 200) this.composing.delete(this.composing.keys().next().value);
           if (call.name && !NO_CARD.has(call.name)) {
             const target = call.target;
             const args = target ? { file_path: target, url: target } : {};
@@ -406,11 +420,13 @@ export class TurnProjector {
           this.usageSeen = true;
           // The Harness counts input, cache reads and cache writes apart (a prompt the server's conversation cache already held is `cacheReadTokens`,
           // not `inputTokens`): the prompt of a request is all three. Counting only `inputTokens` made a long agent chat look nearly empty (0%).
-          const prompt = (Number(c.usage.inputTokens) || 0) + (Number(c.usage.cacheReadTokens) || 0) + (Number(c.usage.cacheWriteTokens) || 0);
+          const safeTok = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+          const prompt = safeTok(c.usage.inputTokens) + safeTok(c.usage.cacheReadTokens) + safeTok(c.usage.cacheWriteTokens);
+          const outTok = safeTok(c.usage.outputTokens);
           this.tokensIn += prompt;
-          this.tokensOut += Number(c.usage.outputTokens) || 0;
-          this.lastOutput = Number(c.usage.outputTokens) || 0;
-          this.contextTokens = prompt + (Number(c.usage.outputTokens) || 0);
+          this.tokensOut += outTok;
+          this.lastOutput = outTok;
+          this.contextTokens = prompt + outTok;
           out.push({ type: 'context', contextTokens: this.contextTokens, contextMax: this.window || undefined });
         }
       }
@@ -457,6 +473,7 @@ export class TurnProjector {
         break;
       }
       case 'approval/decided': {
+        if (d.id === undefined || d.id === null) break;
         const callId = this.asked.get(d.id);
         this.asked.delete(d.id);
         if (callId && this.policy === 'never' && d.outcome !== 'allowed-once') {
@@ -482,7 +499,7 @@ export class TurnProjector {
           state: denied ? 'denied' : isError ? 'error' : 'done',
           // A card the person (or the mode) refused keeps its plain sentence; the model's own error text ("the user rejected ...") is not for them.
           result: this.byPolicy.has(callId) ? NOT_IN_MODE : denied ? (entry.card.result ?? 'Denied. Nothing ran.') : isError ? withPlain(resultText(d.message)) : outcomeText(entry.card.name, resultText(d.message), entry.card.args),
-          durationMs: Math.max(0, (e.time ?? 0) - (entry.calledAt ?? e.time ?? 0)),
+          durationMs: (() => { const endAt = Number(e.time), startAt = Number(entry.calledAt ?? e.time); return Number.isFinite(endAt) && Number.isFinite(startAt) ? Math.max(0, endAt - startAt) : 0; })(),
         });
         if (frame) out.push(frame);
         // #7184: the same call failed earlier in this turn and has now worked: the failed row is no longer true
@@ -510,7 +527,7 @@ export class TurnProjector {
         this.summarizing = false;
         this.#afterTool();
         if (!d.error) {
-          const before = this.window > 0 && this.contextTokens ? Math.min(100, Math.round(100 * this.contextTokens / this.window)) : null;
+          const before = this.window > 0 && Number.isFinite(this.contextTokens) && this.contextTokens > 0 ? Math.min(100, Math.round(100 * this.contextTokens / this.window)) : null;
           const text = before === null ? FIT_TEXT.summarizedShort : FIT_TEXT.summarizedWas;
           const values = before === null ? [] : [before];
           out.push({ type: 'delta', own: true, text: '\n\n' + fill(text, values), key: text, values, noteReason: 'compacted' });
@@ -563,7 +580,7 @@ export class TurnProjector {
 
   #finished({ model, contextMax, engine = null } = {}, cutInfo = null) {
     const reason = this.ended ?? { kind: 'interrupted' };
-    const durationMs = Date.now() - this.startedAt;
+    const durationMs = Math.max(0, Date.now() - this.startedAt);
     const usage = this.usageSeen
       ? { tokensIn: this.tokensIn, tokensOut: this.tokensOut, usageSource: 'reported' }
       : { tokensIn: null, tokensOut: null, usageSource: 'unavailable' };
@@ -573,11 +590,12 @@ export class TurnProjector {
     // Monitor shows) when the bridge could read them; otherwise the stream's own span. A very short reply has almost no span, so its decode time
     // is then the time from its first chunk to the end of the turn (only when no tool ran, so no tool time is in it): the number is still shown.
     let tps = null;
-    if (engine?.tps > 0) tps = engine.tps;
-    else if (generated > 0 && decoded.seconds >= 0.3) tps = Number((generated / decoded.seconds).toFixed(1));
+    if (Number.isFinite(engine?.tps) && engine.tps > 0) tps = engine.tps;
+    else if (generated > 0 && Number.isFinite(decoded.seconds) && decoded.seconds >= 0.3) tps = Number((generated / decoded.seconds).toFixed(1));
     else if (generated > 0 && this.tools.size === 0 && this.firstTokenAt && Date.now() - this.firstTokenAt >= 50) tps = Number((generated / ((Date.now() - this.firstTokenAt) / 1000)).toFixed(1));
-    const promptTps = engine?.promptTps > 0 ? engine.promptTps : null;
-    const base = { durationMs, ttftMs: this.firstTokenAt ? this.firstTokenAt - this.startedAt : null, model, contextMax, tps, ...(promptTps ? { promptTps } : {}), contextTokens: this.contextTokens };
+    if (tps !== null && !Number.isFinite(tps)) tps = null;
+    const promptTps = Number.isFinite(engine?.promptTps) && engine.promptTps > 0 ? engine.promptTps : null;
+    const base = { durationMs, ttftMs: this.firstTokenAt ? Math.max(0, this.firstTokenAt - this.startedAt) : null, model, contextMax, tps, ...(promptTps ? { promptTps } : {}), contextTokens: this.contextTokens };
     switch (reason.kind) {
       case 'completed':
         return [{ type: 'done', ...base, ...usage, finishReason: 'stop' }];

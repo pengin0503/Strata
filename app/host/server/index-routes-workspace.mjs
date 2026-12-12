@@ -3,14 +3,16 @@
  */
 import { cpSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { validateTask } from './tasks.mjs';
 import { skillEdit } from './skill-edits.mjs';
 import { SKILLS_REMOVED, archiveSkillFolder, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
 import { chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders } from './chat-files.mjs';
 import { measureFolder, timeskipRevisionMessage, imageTypeOf } from './timeskip.mjs';
-import { error, json, sameSecret, uid } from './util.mjs';
+import { prepareOversized } from './oversize.mjs';
+import { error, json, readRaw, sameSecret, uid } from './util.mjs';
 import { isPathInsideRoot, readJsonObject, safeDecodeURIComponent, safeParseJsonObject, safeResEnd, safeSseWrite, streamFileToResponse } from './index-static.mjs';
 
 export function createWorkspaceApiRoutes(ctx) {
@@ -24,15 +26,21 @@ export function createWorkspaceApiRoutes(ctx) {
     models,
     native,
     agent,
+    supervisor,
+    modelProviders,
+    visionProbe,
     tuning,
     forkTs,
     timeskip,
     tasks,
     chatFolders,
     chatRoot,
+    chatAttachments,
     uploads,
     nativeDrops,
     userRules,
+    workspaceIndexManager,
+    cognitiveMemoryStore,
     runTurn,
     skills,
     syncAgentSkills,
@@ -43,7 +51,9 @@ export function createWorkspaceApiRoutes(ctx) {
     INTERNAL_SECRET,
     timeskipChoices,
     TIMESKIP_CHOICE_CAP,
+    trials,
     trialByChat,
+    trialActivity,
     watchTrial,
     stopTrial,
     state,
@@ -177,7 +187,7 @@ export function createWorkspaceApiRoutes(ctx) {
     const cwd = String(body.cwd ?? '');
     // Only the job's own candidate folders may be worked in.
     const root = resolve(timeskip.stateDir());
-    if (!cwd || !resolve(cwd).startsWith(root + sep)) return error(res, 400, 'That folder is not part of a Time-skip run.');
+    if (!cwd || cwd.includes('\0') || resolve(cwd) === root || !isPathInsideRoot(cwd, root)) return error(res, 400, 'That folder is not part of a Time-skip run.');
     const runId = resolve(cwd).slice(root.length + 1).split(sep)[0];
     const chosen = timeskipChoices.get(runId) ?? (() => { try { return { instanceId: native.resolveInstance(native.state().defaultId).id }; } catch { return null; } })();
     if (!chosen) return error(res, 503, 'Load a model first, then try Time-skip again.');
@@ -188,10 +198,12 @@ export function createWorkspaceApiRoutes(ctx) {
     const write = frame => { safeSseWrite(res, `${JSON.stringify(frame)}\n`); };
     write({ type: 'beat' });
     const beat = setInterval(() => write({ type: 'beat' }), 15_000);
+    beat.unref?.();
     const controller = new AbortController();
     const trial = trials.get(runId);
     if (trial) { trial.turnChat = chatId; trial.controller = controller; }
-    res.on('close', () => { clearInterval(beat); if (!res.writableEnded) { controller.abort(); void agent.stop(chatId).catch(() => {}); } });
+    const onClose = () => { clearInterval(beat); if (!res.writableEnded) { controller.abort(); void agent.stop(chatId).catch(() => {}); } };
+    res.on('close', onClose);
     let text = '', failure = null;
     try {
       await agent.runTurn({ chatId, message: timeskipRevisionMessage(String(body.prompt ?? '')), workspacePath: cwd, choice: chosen, mode: 'bypass', thinking: 'low', history: [], signal: controller.signal, onFrame: frame => {
@@ -202,10 +214,10 @@ export function createWorkspaceApiRoutes(ctx) {
           trial.step = frame.phase === 'idle' ? null : { code: frame.code, text: frame.text, args: frame.args };
         }
       } });
-    } catch (e) { failure = failure ?? e.message; } finally { agent.forget(chatId); clearInterval(beat); if (trial) trial.step = null; }
+    } catch (e) { failure = failure ?? (e?.message ?? String(e)); } finally { res.off('close', onClose); clearInterval(beat); if (trial) trial.step = null; try { agent.forget(chatId); } catch {} }
     if (controller.signal.aborted) failure = failure ?? 'The trial was stopped.';
     write(failure ? { type: 'error', message: failure } : { type: 'result', text: text.slice(-600) });
-    res.end();
+    safeResEnd(res);
     return undefined;
   }
   if (path === '/api/timeskip/apply' && method === 'POST') {
@@ -232,7 +244,18 @@ export function createWorkspaceApiRoutes(ctx) {
     let draft = { title: description.slice(0, 70), prompt: description, frequency: /week/i.test(description) ? 'weekly' : /hour/i.test(description) ? 'hourly' : 'daily', at: '09:00', weekday: 1, timeZone: body.timeZone ?? 'UTC', enabled: true };
     if (models.REAL) {
       let text = '', failure = null;
-      await runTurn({ message: 'Draft a recurring prompt task from the description below. Return only JSON with title (short), prompt (self-contained; text reasoning only, no file, web, email or external tools), frequency (hourly/daily/weekdays/weekly), at (HH:MM), weekday (0 Sunday to 6 Saturday). Do not claim to execute it. Description: ' + description, signal: AbortSignal.timeout(120000), client: 'Task drafting', onFrame: frame => { if (frame.type === 'delta') text += frame.text ?? ''; if (frame.type === 'error') failure = frame.message; } });
+      const draftCtrl = new AbortController();
+      const draftTimer = setTimeout(() => { const err = new Error('Task drafting timed out.'); err.name = 'TimeoutError'; draftCtrl.abort(err); }, 120000);
+      draftTimer.unref?.();
+      const onDraftClose = () => { if (!res.writableEnded) draftCtrl.abort(); };
+      res.on('close', onDraftClose);
+      try {
+        await runTurn({ message: 'Draft a recurring prompt task from the description below. Return only JSON with title (short), prompt (self-contained; text reasoning only, no file, web, email or external tools), frequency (hourly/daily/weekdays/weekly), at (HH:MM), weekday (0 Sunday to 6 Saturday). Do not claim to execute it. Description: ' + description, signal: draftCtrl.signal, client: 'Task drafting', onFrame: frame => { if (frame.type === 'delta') text += frame.text ?? ''; if (frame.type === 'error') failure = frame.message; } });
+      } finally {
+        clearTimeout(draftTimer);
+        res.off('close', onDraftClose);
+      }
+      if (res.writableEnded || res.destroyed) return undefined;
       if (failure) return error(res, 400, failure);
       const parsedDraft = safeParseJsonObject(text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim());
       if (!parsedDraft) return error(res, 400, 'The model did not return a usable draft. Try again or set up manually.');
@@ -246,7 +269,9 @@ export function createWorkspaceApiRoutes(ctx) {
   }
   const taskRoute = path.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop))?$/);
   if (taskRoute) {
-    const [, id, action] = taskRoute;
+    const decodedTask = safeDecodeURIComponent(taskRoute[1]);
+    if (!decodedTask.ok || !decodedTask.value) return error(res, 400, 'Invalid task id.');
+    const id = decodedTask.value, action = taskRoute[2];
     if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
     try {
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readJsonObject(req), id));
@@ -476,14 +501,15 @@ export function createWorkspaceApiRoutes(ctx) {
     try { const p = resolveChatFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); return json(res, 200, { path: p }); }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
-  if (path === '/api/state.workspaces' && method === 'GET') {
+  if (path === '/api/workspaces' && method === 'GET') {
     return json(res, 200, { workspaces: state.workspaces });
   }
 
-  if (path === '/api/state.workspaces' && method === 'POST') {
+  if (path === '/api/workspaces' && method === 'POST') {
     const body = await readJsonObject(req);
-    const target = resolve(String(body.path ?? '').trim().replace(/^~/, store.HOME));
-    if (!target) return error(res, 400, 'Choose a folder first.');
+    const rawPath = String(body.path ?? '').trim();
+    if (!rawPath || rawPath.includes('\0')) return error(res, 400, 'Choose a folder first.');
+    const target = resolve(rawPath.replace(/^~/, store.HOME));
     let st;
     try {
       st = statSync(target);
@@ -492,21 +518,23 @@ export function createWorkspaceApiRoutes(ctx) {
     }
     if (!st.isDirectory()) return error(res, 400, "That's a file, not a folder.");
     if (state.workspaces.some((w) => w.path === target)) {
-      return error(res, 400, 'That folder is already in your state.workspaces.');
+      return error(res, 400, 'That folder is already in your workspaces.');
     }
     const ws = {
       id: `ws_${Math.random().toString(36).slice(2, 8)}`,
       name: basename(target) || target,
       path: target,
     };
-    state.workspaces = [...workspaces, ws];
+    state.workspaces = [...state.workspaces, ws];
     saveWorkspaces();
     return json(res, 200, ws);
   }
 
   /* A workspace's name is only what the sidebar shows; its folder stays. */
-  if (path.startsWith('/api/state.workspaces/') && method === 'PATCH') {
-    const id = path.split('/')[3];
+  if (path.startsWith('/api/workspaces/') && method === 'PATCH') {
+    const decodedWs = safeDecodeURIComponent(path.slice('/api/workspaces/'.length));
+    if (!decodedWs.ok || !decodedWs.value || decodedWs.value.includes('/')) return error(res, 400, 'Invalid workspace id.');
+    const id = decodedWs.value;
     const body = await readJsonObject(req);
     const name = String(body.name ?? '').trim().slice(0, 80);
     if (!name) return error(res, 400, 'Type a name for this workspace.');
@@ -517,8 +545,10 @@ export function createWorkspaceApiRoutes(ctx) {
     return json(res, 200, state.workspaces[at]);
   }
 
-  if (path.startsWith('/api/state.workspaces/') && method === 'DELETE') {
-    const id = path.split('/')[3];
+  if (path.startsWith('/api/workspaces/') && method === 'DELETE') {
+    const decodedWs = safeDecodeURIComponent(path.slice('/api/workspaces/'.length));
+    if (!decodedWs.ok || !decodedWs.value || decodedWs.value.includes('/')) return error(res, 400, 'Invalid workspace id.');
+    const id = decodedWs.value;
     if (id === state.workspaces[0]?.id) {
       return error(res, 400, 'The first workspace cannot be removed.');
     }
@@ -551,7 +581,11 @@ export function createWorkspaceApiRoutes(ctx) {
       if (!existsSync(mdPath)) {
         return error(res, 400, `That folder has no SKILL.md, so there is nothing for the model to read. A skill folder holds a SKILL.md with its instructions.`);
       }
-      const dest = join(WORKSPACE, 'skills', base);
+      const skillsRoot = join(WORKSPACE, 'skills');
+      const dest = join(skillsRoot, base);
+      if (!base || base === '.' || base === '..' || !isPathInsideRoot(dest, skillsRoot)) {
+        return error(res, 400, 'That skill folder name is not valid.');
+      }
       if (existsSync(dest)) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
@@ -564,7 +598,7 @@ export function createWorkspaceApiRoutes(ctx) {
     }
   }
 
-  if (path === '/api/state.workspaces/pick' && method === 'POST') {
+  if (path === '/api/workspaces/pick' && method === 'POST') {
     try {
       const typed = await typedFolder((await readJsonObject(req)).path, { isAbsolute });
       const picked = typed ? { path: typed } : await chooseFolder('Choose a folder for Strata');

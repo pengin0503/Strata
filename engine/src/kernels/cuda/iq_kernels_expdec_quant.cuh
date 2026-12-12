@@ -26,9 +26,11 @@ constexpr int ED_HB = 20;       // q8_1 blocks of a down row (n_ff 640)
 
 // WGP-safe LDS-only barrier for gfx1101 (lgkmcnt(0) + s_barrier).
 __device__ __forceinline__ void expdec_sync_lds() {
-#if defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     iq_sync_lds();
 #endif
@@ -149,8 +151,12 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
 // gate/up: 16 sub-warps of 16 lanes, R rows each = 16 R rows per pass, `rb` rows per block (a multiple of 16 R; 2 n_ff
 // is one too, so a pass is whole or absent for the entire block).  Group stride as native_gu_multi_kernel.
 template<int TG, int R, int MINB>
+#if defined(__HIPCC__)
 // Cap minBlocksPerCU at 4 (4 * 256 = 1024 threads/CU max on RDNA3 gfx1101) to prevent artificial VGPR spilling.
 __global__ void __launch_bounds__(256, (MINB > 4 ? 4 : MINB)) expdec_gu_kernel(
+#else
+__global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
+#endif
                                                                             const unsigned long long* __restrict__ grp_ptr,
                                                                             const int32_t* __restrict__ grp_start,
                                                                             const int32_t* __restrict__ n_groups,
@@ -334,7 +340,12 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
 // down (IQ4_NL: 32 sub-warps of 8 lanes; Q2_0: 16 of 16), R rows per lane, `rb` rows per block (a multiple of the
 // rows per pass; n_embd too).  The entries' h rows are contiguous in hq (entry e at e * ED_HB).
 template<int TD, int R>
-__global__ void __launch_bounds__(256, (STRATA_EXPDEC_MINB > 4 ? 4 : STRATA_EXPDEC_MINB)) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, (STRATA_EXPDEC_MINB > 4 ? 4 : STRATA_EXPDEC_MINB)) expdec_down_kernel(
+#else
+__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(
+#endif
+const unsigned long long* __restrict__ grp_ptr,
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
                                                                               const int32_t* __restrict__ ent_dst,
@@ -453,7 +464,12 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
-__global__ void __launch_bounds__(256, 4) quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, 4) quantize_q8_1_kernel(
+#else
+__global__ void __launch_bounds__(256) quantize_q8_1_kernel(
+#endif
+const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     q8_1_store(x[i], y, i);
@@ -466,17 +482,28 @@ __global__ void __launch_bounds__(256, 4) quantize_q8_1_kernel(const float* __re
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
 // the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
-__global__ void __launch_bounds__(256, 4) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, 4) swiglu_q8_1_entries_kernel(
+#else
+__global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(
+#endif
+                                                                     const float* __restrict__ gate,
                                                                      const float* __restrict__ up,
                                                                      const int32_t* __restrict__ grp_start,
                                                                      const int32_t* __restrict__ n_groups, int n_ff,
                                                                      block_q8_1* __restrict__ hq) {
+#if defined(__HIPCC__)
 #pragma clang fp contract(off)
+#endif
     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
+#if defined(__HIPCC__)
         const float h = (g / (1.0f + __expf(-g))) * up[i];
+#else
+        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+#endif
         q8_1_store(h, hq, i);
     }
 }
@@ -489,18 +516,29 @@ __global__ void __launch_bounds__(256, 4) swiglu_q8_1_entries_kernel(const float
 // (written to memory before), the product is rounded on its own as in swiglu_q8_1_entries_kernel, and q8_1_store is the
 // same.  It saves the gate/up round trip through memory and one launch per layer.
 template<int TG, bool STAGE_GRID, int XB = 80>
-__global__ void __launch_bounds__(512, 2) native_gu_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(512, 2) native_gu_swiglu_kernel(
+#else
+__global__ void __launch_bounds__(512) native_gu_swiglu_kernel(
+#endif
+                                                                  const unsigned long long* __restrict__ grp_ptr,
                                                                   const int32_t* __restrict__ grp_start,
                                                                   const int32_t* __restrict__ n_groups,
                                                                   const int32_t* __restrict__ ent_tok,
                                                                   const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                                   block_q8_1* __restrict__ hq) {
+#if defined(__HIPCC__)
 #pragma clang fp contract(off)
+#endif
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 512);
+#if defined(__HIPCC__)
     __shared__ float sh[GRP_NC][33];  // +1 bank-conflict-free LDS padding (32 banks on RDNA3)
+#else
+    __shared__ float sh[GRP_NC][32];
+#endif
     const int sw = threadIdx.x >> 4, t = threadIdx.x & 15, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 32 + sw;                       // the hidden column (gate row r, up row r)
     const size_t g_off = (size_t) r * L.gu_row, u_off = L.up_off + (size_t) r * L.gu_row;
@@ -541,7 +579,11 @@ __global__ void __launch_bounds__(512, 2) native_gu_swiglu_kernel(const unsigned
             for (int c = 0; c < GRP_NC; ++c) {
                 if (c < n && t == c) {
                     const float gg = gv[c] * sg, uu = uv[c] * su;
+#if defined(__HIPCC__)
                     sh[c][sw] = (gg / (1.0f + __expf(-gg))) * uu;
+#else
+                    sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+#endif
                 }
             }
             expdec_sync_lds();

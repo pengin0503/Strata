@@ -55,6 +55,7 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa requires Wave32 on RX 7800 XT 
 #endif
 
 #ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
 // WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
 #define STRATA_HIP_LDS_BARRIER()                                        \
     do {                                                                \
@@ -63,6 +64,9 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa requires Wave32 on RX 7800 XT 
         __builtin_amdgcn_s_barrier();                                   \
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
     } while (0)
+#else
+#define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 #endif
 
 #include <atomic>
@@ -133,23 +137,38 @@ void validate(const QsaShapes& s, const char* who) {
 
 __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits); }
 
-// Pure RDNA3 Wave32 DPP butterfly primitives (gfx1101: permlanex16 + row_xmask mov_dpp, zero LDS traffic).
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#define STRATA_QSA_DPP_W32 1
+#else
+#define STRATA_QSA_DPP_W32 0
+#endif
+
+// RDNA3 Wave32 DPP butterfly primitives (gfx1101: permlanex16 + row_xmask mov_dpp, zero LDS traffic) with CUDA __shfl_xor_sync fallback.
 template <int O>
 __device__ __forceinline__ int shfl_xor_i32(int v) {
+#if STRATA_QSA_DPP_W32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
+#if STRATA_QSA_DPP_W32
     return __int_as_float(shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
 }
 
 template <int O>
 __device__ __forceinline__ double shfl_xor_f64(double v) {
+#if STRATA_QSA_DPP_W32
     int halves[2];
     memcpy(halves, &v, sizeof(double));
     halves[0] = shfl_xor_i32<O>(halves[0]);
@@ -157,6 +176,9 @@ __device__ __forceinline__ double shfl_xor_f64(double v) {
     double out;
     memcpy(&out, halves, sizeof(double));
     return out;
+#else
+    return __shfl_xor_sync(0xffffffffu, v, O);
+#endif
 }
 
 __device__ __forceinline__ int warp_sum_i32(int v) {

@@ -1,5 +1,5 @@
-// Modular fragment of src/prefill/moe_fused_iq.cu: geometry, tables, Wave32 DPP helpers, activation quant & Hadamard.
-// Optimized strictly for AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 KiB LDS/CU, ROCm 10.2 / HIP).
+// Modular fragment of src/prefill/moe_fused_iq.cu: geometry, tables, Wave32 DPP / CUDA shuffle helpers, activation quant & Hadamard.
+// Supports both AMD RX 7800 XT (gfx1101, Wave32 DPP, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_75 / sm_86+ weight staging).
 #pragma once
 
 void ck(cudaError_t e, const char* what) {
@@ -19,9 +19,14 @@ void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_
     if (!sync_debug()) return;
     std::vector<int> kind;
     for (int i = b.e0; i < b.e1; ++i) {
-        hipPointerAttribute_t pa{};
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        hipPointerAttribute_t pa{};   // the HIP build has no mapping for the CUDA names (fnx_hip.h maps the same two)
         if (hipPointerGetAttributes(&pa, b.blob[i - b.e0]) == hipSuccess) kind.push_back((int) pa.type);
-        else { (void) hipGetLastError(); kind.push_back(-1); }
+#else
+        cudaPointerAttributes pa{};
+        if (cudaPointerGetAttributes(&pa, b.blob[i - b.e0]) == cudaSuccess) kind.push_back((int) pa.type);
+#endif
+        else { (void) cudaGetLastError(); kind.push_back(-1); }
     }
     const cudaError_t e = cudaStreamSynchronize(s);
     if (e == cudaSuccess) return;
@@ -39,7 +44,15 @@ constexpr int THREADS = 512;
 constexpr int WLD = 80;                 // bytes per decoded weight row of a stage: 64 int8 + 16 (no bank conflicts)
 __host__ __device__ constexpr int tile_rows(int ww, int nt = THREADS) { return nt / 32 / ww * 16; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
-constexpr int ASTAGES = 4;
+constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
+// Turing: 2 (its copies are plain loads, so depth buys nothing, and 4 does not fit its 64 KB of shared memory)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+constexpr int ASTAGES_DEV = 2;
+constexpr bool T75_DEV = true;    // the Q2_0 stage epilogue in native_kernel: fewer instructions, its sums in another order
+#else
+constexpr int ASTAGES_DEV = ASTAGES;
+constexpr bool T75_DEV = false;
+#endif
 constexpr int GU_ROWS_K = kMoeEmbd, D_ROWS_K = kMoeFF;
 constexpr int GU_ROWS_N = kMoeGuRows, D_ROWS_N = kMoeEmbd;
 constexpr int H_ROW_BYTES = D_ROWS_K / 64 * AB;
@@ -60,6 +73,13 @@ constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) s
               T_Q6_K = (int) strata::quant::Type::Q6_K,
               T_TQ2_T = 144, T_TQK6 = 145, T_TQK7 = 146,
               T_NVFP4 = (int) strata::quant::Type::NVFP4;
+// Turing (sm_75, STRATA_PF_FUSED_SM75): the i-quant gate/up formats and the IQ4_NL down that have a set-up instance of native_kernel there.
+__host__ __device__ constexpr int t75_slot(int t) {
+    return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : -1;
+}
+__host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
+constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
+                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
 
 // Trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks per 64-value stage.
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
@@ -86,10 +106,19 @@ __host__ __device__ constexpr int grid_bytes(int t) {
          : t == T_IQ3_S ? 512 * 4 : is_tq(t) ? 2048 * 2 : 0;
 }
 
-// Weight-staging compatibility helpers (HIP gfx1101 does not use CUDA cp.async staging).
+// Weight staging (CUDA sm_80+ / sm_86): 16-byte cp.async ring into shared memory (disabled on HIP).
 constexpr int kSwAst = 3;
-__host__ __device__ constexpr bool sw_on(int, bool) { return false; }
-__host__ __device__ constexpr bool sw_inst(int, bool, int, int, bool) { return false; }
+constexpr size_t kSmemOptIn = 101376;   // 99 KB: the opt-in shared memory a block gets on sm_86 / sm_89 / sm_120 / sm_121
+__host__ __device__ constexpr bool sw_on(int t, bool gu) {
+#if defined(__HIPCC__)
+    (void) t; (void) gu;
+    return false;
+#else
+    return gu ? (t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS || t == T_Q8_0 || t == T_Q6_K || t == T_Q4_K || t == T_Q5_K)
+              : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0));
+#endif
+}
+__host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
 __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == T_Q5_0 || t == T_Q8_0; }
 __host__ __device__ constexpr bool sw_gu256(int t, bool gu) {
     return (gu || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && t != T_Q2_0 && t != T_Q8_0 && t != T_NVFP4 && !is_tq(t);
@@ -98,9 +127,10 @@ __host__ __device__ constexpr int sw_spb(int t, bool gu) { return sw_gu256(t, gu
 __host__ __device__ constexpr int sw_slot_bytes(int t, bool gu) { return sw_gu256(t, gu) ? block_bytes(t) : sw_spb(t, gu) * 2 * block_bytes(t); }
 __host__ __device__ constexpr int sw_chunks(int t, bool gu) { return (t == T_Q6_K || t == T_Q5_K) ? 10 : (sw_slot_bytes(t, gu) + 14 + 15) / 16; }
 constexpr int WLDH = 144;
-__host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages, int nt, bool f16, bool /*gu*/) {
-    return (size_t) 2 * weight_rows(ww) * (f16 ? WLDH : WLD + 16) + (size_t) astages * tile_rows(ww, nt) * AB +
-           (size_t) tile_rows(ww, nt) * 4 + grid_bytes(t);
+__host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages, int nt, bool f16, bool gu) {
+    const bool sw = sw_inst(t, gu, ww, nt, f16) && astages == ASTAGES;
+    return (size_t) 2 * weight_rows(ww) * (f16 ? WLDH : WLD + 16) + (size_t) (sw ? kSwAst : astages) * tile_rows(ww, nt) * AB +
+           (size_t) tile_rows(ww, nt) * 4 + grid_bytes(t) + (sw ? (size_t) 2 * weight_rows(ww) * 16 * sw_chunks(t, gu) : 0);
 }
 
 // moe_fused.cu's grouping tables (the same layout: fused::group writes them).
@@ -115,11 +145,17 @@ Tables tables(void* scratch, int n_expert) {
             (int2*) ((uint8_t*) scratch + tiles_at(n_expert))};
 }
 
-// Wave32 DPP shuffle/reduction helpers for RX 7800 XT (gfx1101): zero LDS traffic vs ds_bpermute_b32.
+// Wave32 DPP shuffle/reduction helpers for gfx11 / gfx12 (zero LDS traffic vs ds_bpermute_b32); warp shuffles on CUDA.
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define STRATA_IQ_DPP_W32 1
+#else
+#define STRATA_IQ_DPP_W32 0
+#endif
 
 template <int MASK>
 __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
+#if STRATA_IQ_DPP_W32
     const int iv = __float_as_int(v);
     if constexpr (MASK == 1)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x161, 0xf, 0xf, false));
     if constexpr (MASK == 2)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x162, 0xf, 0xf, false));
@@ -127,24 +163,39 @@ __device__ __forceinline__ float iq_shfl_xor_f32(float v) {
     if constexpr (MASK == 8)  return __int_as_float(__builtin_amdgcn_update_dpp(0, iv, 0x168, 0xf, 0xf, false));
     if constexpr (MASK == 16) return __int_as_float(__builtin_amdgcn_permlanex16(iv, iv, 0x76543210u, 0xfedcba98u, false, false));
     return __shfl_xor_sync(0xffffffffu, v, MASK);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, MASK);
+#endif
 }
 
 __device__ __forceinline__ float iq_wmax32(float v) {
+#if STRATA_IQ_DPP_W32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
     return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+#endif
 }
 
 __device__ __forceinline__ int iq_wsum32_i32(int v) {
+#if STRATA_IQ_DPP_W32
     v += __builtin_amdgcn_update_dpp(0, v, 0x161, 0xf, 0xf, false);
     v += __builtin_amdgcn_update_dpp(0, v, 0x162, 0xf, 0xf, false);
     v += __builtin_amdgcn_update_dpp(0, v, 0x164, 0xf, 0xf, false);
     v += __builtin_amdgcn_update_dpp(0, v, 0x168, 0xf, 0xf, false);
     v += __builtin_amdgcn_permlanex16(0, v, 0x76543210u, 0xfedcba98u, false, false);
     return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
 }
 
 // ---- activations in natural order: one Wave32 wave per 64 values

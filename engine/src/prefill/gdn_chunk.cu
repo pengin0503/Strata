@@ -1,11 +1,20 @@
 // src/prefill/gdn_chunk.cu - see include/strata/prefill/gdn_chunk.hpp for the math and the contract.
 //
-// Optimized strictly for AMD RX 7800 XT (gfx1101, 60 CUs / 30 WGPs, Wave32, 64 KiB LDS/CU, 64 MiB MALL, ROCm 10.2 / HIP).
-// Dead CUDA Volta (sm_70) WMMA paths have been stripped; three HIP Wave32 kernels (cumsum / kkt / fwd) run FP32
-// WY chunk recurrence with bit-exact NaN/Inf/subnormal guards (Delta-KLD == 0).
+// Three kernels, the same three stages as llama.cpp-v100's gdn-chunk-sm70 (cumsum / kkt / fwd), hand-written
+// plain CUDA/HIP - FP32 throughout, no FP16 staging and no tensor cores yet.  What the chunking buys is the
+// shape of the serial chain: T tokens become T/64 chunk steps, each step a batch of dense matmuls over 64
+// tokens instead of one token's rank-1 update behind two __syncthreads.
+//
+// Per CTA: one (v head, 32-column slice) of the state, all chunks in order (the state slice lives in
+// registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
+// computed once per (chunk, head) by the kkt kernel and read by the four column slices.
 #include "strata/prefill/gdn_chunk.hpp"
 
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__)
+#include <cuda_fp16.h>
+#include <mma.h>
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -23,11 +32,11 @@ constexpr int S = strata::core::kCompiledGeometry.ssm_state_size,
               HK = strata::core::kCompiledGeometry.ssm_k_heads,
               HV = strata::core::kCompiledGeometry.ssm_v_heads,
               C = strata::core::kCompiledGeometry.ssm_conv_channels;
-constexpr int CH = 64;                               // tokens per chunk (2 Wave32 waves)
+constexpr int CH = 64;                               // tokens per chunk
 constexpr int NS = 32;                               // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head
 constexpr int SEG = 32;                              // chunks per pipeline segment (sizes the workspace)
-// Wave32 active mask & RDNA3 (gfx1101) 64 KiB LDS/CU ceiling.
+// Wave32 active mask & RDNA3 (gfx1101) 64 KiB LDS ceiling.
 constexpr uint32_t kWarpFullMask = 0xFFFFFFFFu;
 constexpr int kWarpSize = 32;
 constexpr int kGfx1101LdsMaxBytes = 65536;
@@ -35,6 +44,11 @@ constexpr int kGfx1101LdsMaxBytes = 65536;
 constexpr float kSubnormalFlushThresh = 1.17549435e-38f;  // FLT_MIN
 constexpr float kSafeExpMin = -80.0f;
 constexpr float kSafeExpMax = 20.0f;
+
+// the wmma kernel's dynamic shared memory: 84 KB (opt-in on Volta sm_70)
+constexpr int WMMA_SMEM = (2 * CH * S + S * NS) * (int) sizeof(__half) + S * NS * (int) sizeof(float) +
+                          2 * CH * CH * (int) sizeof(__half) + CH * NS * (int) sizeof(float) +
+                          CH * NS * (int) sizeof(__half);
 
 __device__ __forceinline__ float gdn_sanitize_finite(float x) {
     if (!isfinite(x)) return 0.0f;
@@ -83,12 +97,19 @@ __global__ void __launch_bounds__(CH, 4) gdn_chunk_cumsum_kernel(float* __restri
 // Per (chunk, head): the decayed Gram matrices the fwd kernel's solve and output sum read,
 //   A[t][s] = beta_t exp(c_t - c_s) (k_t . k_s)  for s < t   (the (I + strict_lower) solve matrix)
 //   P[t][s] = exp(c_t - c_s) (q_t . k_s)          for s <= t  (the output sum)
-// RDNA 3 (gfx1101) has a 64 KiB (65,536 B) LDS/CU ceiling: SP = S (128) keeps 2 * 64 * 128 * 4 == 65,536 B exact,
+#if defined(__HIPCC__)
+// RDNA 3 (gfx1101) has a 64 KiB (65,536 B) LDS ceiling: SP = S (128) keeps 2 * 64 * 128 * 4 == 65,536 B exact,
 // and XOR bank swizzle (col ^ (row & 31)) eliminates 32-bank conflicts on both staging and row-strided reads.
 constexpr int kKktSp = S;
 __device__ __forceinline__ int kkt_swizzle(int row, int col) { return col ^ (row & 31); }
+#else
+constexpr int kKktSp = S + 1;
+__device__ __forceinline__ int kkt_swizzle(int /*row*/, int col) { return col; }
+#endif
 constexpr int kKktSmemBytes = 2 * CH * kKktSp * (int) sizeof(float);
+#if defined(__HIPCC__)
 static_assert(kKktSmemBytes <= kGfx1101LdsMaxBytes, "gdn_chunk_kkt_kernel LDS exceeds gfx1101 64 KiB/CU limit");
+#endif
 
 // Deduplicated 2-way unrolled swizzled dot-product over S elements.
 __device__ __forceinline__ float kkt_dot_swizzled(const float* __restrict__ a, int row_a,
@@ -254,6 +275,209 @@ __global__ void __launch_bounds__(128, 2) gdn_chunk_fwd_kernel(float* __restrict
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = gdn_sanitize_finite(W[r]);
 }
 
+// ---------------------------------------------------------------- wmma (m16n16k16) variant (CUDA Volta sm_70)
+#if !defined(__HIPCC__)
+
+__global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__ state, float* __restrict__ oc,
+                                                             const float* __restrict__ h,
+                                                             const float* __restrict__ beta,
+                                                             const float* __restrict__ gcum, int nchunks) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    namespace wmma = ::nvcuda::wmma;
+    extern __shared__ __align__(1024) unsigned char smem[];
+    __half* Ks = (__half*) smem;                                   // [CH][S]
+    __half* Qs = Ks + CH * S;                                      // [CH][S]
+    __half* W16 = Qs + CH * S;                                     // [S][NS]
+    float* Ug = (float*) (W16 + S * NS);                           // [S][NS] f32
+    __half* As = (__half*) (Ug + S * NS);                          // [CH][CH]
+    __half* Ps = As + CH * CH;                                     // [CH][CH]
+    float* dlt = (float*) (Ps + CH * CH);                          // [CH][NS]
+    __half* dlt16 = (__half*) (dlt + CH * NS);                     // [CH][NS]
+
+    const int hh = blockIdx.y, sl = blockIdx.x, j0 = sl * NS, qh = hh % HK;
+    const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
+    for (int i = threadIdx.x; i < S * NS; i += blockDim.x) {
+        const int r = i / NS, j = i % NS;
+        Ug[i] = state[(size_t) r * HV * S + (size_t) hh * S + j0 + j];
+        W16[i] = __float2half_rn(Ug[i]);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> wF[2][2];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj)
+            wmma::load_matrix_sync(wF[mi][nj], Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, NS,
+                                   wmma::mem_row_major);
+    const float rsqrt_S = rsqrtf((float) S);
+    for (int ch = 0; ch < nchunks; ++ch) {
+        const int64_t base = (size_t) ch * CH;
+        const float sg = gcum[(base + CH - 1) * HV + hh];
+        for (int i4 = threadIdx.x; i4 < CH * S / 4; i4 += blockDim.x) {
+            const int t = (i4 * 4) / S, j4 = (i4 * 4) % S;
+            const float4 k4 = *reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) HK * S + (size_t) qh * S + j4);
+            const float4 q4 = *reinterpret_cast<const float4*>(h + (base + t) * C + (size_t) qh * S + j4);
+            Ks[t * S + j4 + 0] = __float2half_rn(k4.x);
+            Ks[t * S + j4 + 1] = __float2half_rn(k4.y);
+            Ks[t * S + j4 + 2] = __float2half_rn(k4.z);
+            Ks[t * S + j4 + 3] = __float2half_rn(k4.w);
+            Qs[t * S + j4 + 0] = __float2half_rn(q4.x);
+            Qs[t * S + j4 + 1] = __float2half_rn(q4.y);
+            Qs[t * S + j4 + 2] = __float2half_rn(q4.z);
+            Qs[t * S + j4 + 3] = __float2half_rn(q4.w);
+        }
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int nj = 0; nj < 2; ++nj)
+                wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, wF[mi][nj], NS,
+                                        wmma::mem_row_major);
+        __syncthreads();
+        for (int i = threadIdx.x; i < S * NS; i += blockDim.x) W16[i] = __float2half_rn(Ug[i]);
+        __syncthreads();
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bF;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> gF[4];
+            for (int pass = 0; pass < 2; ++pass) {
+#pragma unroll
+                for (int nj = 0; nj < 4; ++nj) wmma::fill_fragment(gF[nj], 0.0f);
+                for (int kk = 0; kk < S / 16; ++kk) {
+                    wmma::load_matrix_sync(aF, (pass ? Qs : Ks) + (size_t) (w * 16) * S + kk * 16, S);
+                    for (int nj = 0; nj < 4; ++nj) {
+                        wmma::load_matrix_sync(bF, Ks + kk * 16 + (size_t) (16 * nj) * S, S);
+                        wmma::mma_sync(gF[nj], aF, bF, gF[nj]);
+                    }
+                }
+                for (int nj = 0; nj < 4; ++nj)
+                    wmma::store_matrix_sync(Ug + (size_t) (w * 16) * CH + 16 * nj, gF[nj], CH, wmma::mem_row_major);
+                __syncthreads();
+                for (int p = threadIdx.x; p < CH * CH; p += blockDim.x) {
+                    const int t = p / CH, s = p % CH;
+                    const float dec = gdn_safe_exp(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
+                    if (pass)
+                        Ps[t * CH + s] = s <= t ? __float2half_rn(Ug[t * CH + s] * dec) : __float2half_rn(0.0f);
+                    else if (s < t)
+                        As[t * CH + s] = __float2half_rn(Ug[t * CH + s] * dec * beta[(base + t) * HV + hh]);
+                }
+                __syncthreads();
+            }
+        }
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> uF[2][2];
+            const __half* src = w < 2 ? Ks : Qs;
+            const int row0 = (w & 1) * 32;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int nj = 0; nj < 2; ++nj) wmma::fill_fragment(uF[mi][nj], 0.0f);
+            for (int kk = 0; kk < S / 16; ++kk) {
+                for (int nj = 0; nj < 2; ++nj)
+                    wmma::load_matrix_sync(bF[nj], W16 + kk * 16 * NS + 16 * nj, NS);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    wmma::load_matrix_sync(aF, src + (size_t) (row0 + 16 * mi) * S + kk * 16, S);
+                    for (int nj = 0; nj < 2; ++nj) wmma::mma_sync(uF[mi][nj], aF, bF[nj], uF[mi][nj]);
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int nj = 0; nj < 2; ++nj)
+                    wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, uF[mi][nj], NS,
+                                            wmma::mem_row_major);
+            __syncthreads();
+        }
+        for (int t = 0; t < CH; ++t) {
+            if (w == 0) {
+                const float gc = gcum[(base + t) * HV + hh];
+                const float ex0 = gdn_safe_exp(gc);
+                const float b = beta[(base + t) * HV + hh];
+                const float v_t = h[(base + t) * C + (size_t) 2 * HK * S + (size_t) hh * S + col];
+                float d[8];
+                d[0] = b * (v_t - ex0 * Ug[t * NS + c]);
+#pragma unroll
+                for (int q = 1; q < 8; ++q) d[q] = 0.0f;
+                int s0 = 0;
+#pragma unroll 1
+                for (; s0 + 8 <= t; s0 += 8) {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+                        d[q] = fmaf(-__half2float(As[t * CH + s0 + q]), dlt[(s0 + q) * NS + c], d[q]);
+                }
+#pragma unroll 1
+                for (; s0 < t; ++s0) d[0] = fmaf(-__half2float(As[t * CH + s0]), dlt[s0 * NS + c], d[0]);
+                dlt[t * NS + c] = gdn_sanitize_finite((d[0] + d[1] + d[2] + d[3]) + (d[4] + d[5] + d[6] + d[7]));
+            }
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) dlt16[i] = __float2half_rn(dlt[i]);
+        __syncthreads();
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> oF[2];
+            for (int nj = 0; nj < 2; ++nj) wmma::fill_fragment(oF[nj], 0.0f);
+            for (int kk = 0; kk < CH / 16; ++kk) {
+                for (int nj = 0; nj < 2; ++nj)
+                    wmma::load_matrix_sync(bF[nj], dlt16 + (size_t) (kk * 16) * NS + 16 * nj, NS);
+                wmma::load_matrix_sync(aF, Ps + (size_t) (w * 16) * CH + kk * 16, CH);
+                for (int nj = 0; nj < 2; ++nj) wmma::mma_sync(oF[nj], aF, bF[nj], oF[nj]);
+            }
+            for (int nj = 0; nj < 2; ++nj)
+                wmma::store_matrix_sync(Ug + S * NS + (size_t) (w * 16) * NS + 16 * nj, oF[nj], NS,
+                                        wmma::mem_row_major);
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) {
+            const int t = i / NS;
+            oc[((base + t) * HV + hh) * S + j0 + (i % NS)] = gdn_sanitize_finite(
+                (Ug[S * NS + i] + gdn_safe_exp(gcum[(base + t) * HV + hh]) * Ug[(64 + t) * NS + (i % NS)]) * rsqrt_S);
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < CH * NS; i += blockDim.x) {
+            const int s = i / NS;
+            dlt16[i] = __float2half_rn(__half2float(dlt16[i]) * gdn_safe_exp(sg - gcum[(base + s) * HV + hh]));
+        }
+        const float sg_exp = gdn_safe_exp(sg);
+        __syncthreads();
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int nj = 0; nj < 2; ++nj)
+#pragma unroll
+                for (int q = 0; q < 8; ++q) wF[mi][nj].x[q] *= sg_exp;
+        {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::col_major> aF;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bF[2];
+            for (int kk = 0; kk < CH / 16; ++kk) {
+                for (int nj = 0; nj < 2; ++nj)
+                    wmma::load_matrix_sync(bF[nj], dlt16 + (size_t) (kk * 16) * NS + 16 * nj, NS);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    wmma::load_matrix_sync(aF, Ks + (w * 32 + 16 * mi) + (size_t) (kk * 16) * S, S);
+                    for (int nj = 0; nj < 2; ++nj) wmma::mma_sync(wF[mi][nj], aF, bF[nj], wF[mi][nj]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj)
+            wmma::store_matrix_sync(Ug + (size_t) (w * 32 + 16 * mi) * NS + 16 * nj, wF[mi][nj], NS,
+                                    wmma::mem_row_major);
+    __syncthreads();
+    for (int i = threadIdx.x; i < S * NS; i += blockDim.x) {
+        const int r = i / NS, j = i % NS;
+        state[(size_t) r * HV * S + (size_t) hh * S + j0 + j] = gdn_sanitize_finite(Ug[i]);
+    }
+#endif
+}
+#endif  // !HIPCC
+
 struct Ws {
     float* A = nullptr;      // [SEG][HV][CH][CH]
     float* P = nullptr;      // [SEG][HV][CH][CH]
@@ -298,13 +522,41 @@ Ws& ws() {
     return w[dev];
 }
 
+int gdn_chunk_cc_of(int dev) {
+    static int cc[64] = {};
+    if (dev < 0 || dev >= 64) return 0;
+    if (cc[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        cc[dev] = p.major * 10 + p.minor;
+    }
+    return cc[dev];
+}
+
+int gdn_chunk_cc() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return gdn_chunk_cc_of(dev);
+}
+
 }  // namespace
 
-// Dynamic STRATA_GDN_CHUNK guard (never static-const cached).
 bool gdn_chunk_available() {
+#if defined(__HIPCC__)
     const char* v = std::getenv("STRATA_GDN_CHUNK");
     const int mode = (v && *v) ? std::atoi(v) : 2;
     return mode == 1 || mode == 2;
+#elif !defined(STRATA_EXPERIMENTAL_SM60)
+    return false;
+#else
+    return gdn_chunk_cc() == 70;
+#endif
 }
 
 void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
@@ -313,27 +565,41 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     const int64_t T64 = T - T % CH;
     if (T64 <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
-    // Dynamic STRATA_GDN_CHUNK read (never cached).
     const char* forced_v = std::getenv("STRATA_GDN_CHUNK");
-    (void) forced_v;
+    const int forced = forced_v && *forced_v ? std::atoi(forced_v) : -1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         cudaGetLastError();
         dev = 0;
     }
+#if !defined(__HIPCC__)
+    const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
+#else
+    const bool wmma_ok = false;
+#endif
     static std::mutex attr_mu;
     static std::atomic<bool> attr_done[64] = {};
+    static std::atomic<bool> wmma_attr[64] = {};
     if (dev >= 0 && dev < 64 && !attr_done[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(attr_mu);
         if (!attr_done[dev].load(std::memory_order_relaxed)) {
             const cudaError_t ek = cudaFuncSetAttribute(gdn_chunk_kkt_kernel,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         kKktSmemBytes);
+#if !defined(__HIPCC__)
+            const cudaError_t ew = cudaFuncSetAttribute(gdn_chunk_wmma_kernel,
+                                                        cudaFuncAttributeMaxDynamicSharedMemorySize, WMMA_SMEM);
+            wmma_attr[dev].store(ew == cudaSuccess, std::memory_order_relaxed);
+#else
+            wmma_attr[dev].store(false, std::memory_order_relaxed);
+#endif
             cudaGetLastError();
             (void) ek;
             attr_done[dev].store(true, std::memory_order_release);
         }
     }
+    const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 &&
+                          wmma_attr[dev].load(std::memory_order_relaxed);
     Ws& w = ws();
     const size_t chunks_total = (size_t) (T64 / CH);
     w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG);
@@ -358,13 +624,24 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
         check("cumsum");
         prof_end(0, true);
-        gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, (size_t) kKktSmemBytes, cs>>>(
-            w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
-        check("kkt");
+#if !defined(__HIPCC__)
+        if (use_wmma) {
+            gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
+                state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            check("wmma");
+        } else
+#endif
+        {
+            gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, (size_t) kKktSmemBytes, cs>>>(
+                w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
+            check("kkt");
+        }
         prof_end(1, true);
-        gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
-                                                            w.gcum, w.A, w.P, nch);
-        check("fwd");
+        if (!use_wmma) {
+            gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
+                                                                w.gcum, w.A, w.P, nch);
+            check("fwd");
+        }
         prof_end(2, false);
     }
     if (prof) {

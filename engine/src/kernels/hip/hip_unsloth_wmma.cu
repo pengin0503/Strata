@@ -43,7 +43,7 @@ constexpr uint32_t kArchFlagGfx11    = 1u << 4;
 constexpr uint32_t kArchFlagRdna2    = 1u << 5;
 
 uint32_t hip_device_arch_flags(int dev) {
-    static std::atomic<uint32_t> cache[64]{};
+    alignas(64) static std::atomic<uint32_t> cache[64]{};
     if (dev < 0 || dev >= 64) return 0u;
     uint32_t f = cache[dev].load(std::memory_order_acquire);
     if (f == 0u) {
@@ -246,6 +246,7 @@ __global__ void STRATA_WMMA_LAUNCH_BOUNDS(256, 1) hip_wmma_gemm_128x128_bk64(
     const int rem = b % (GM * num_n);
     const int m0 = (first_m + rem % gsize) * BM;
     const int n0 = (rem / gsize) * BN;
+    if (m0 >= M || n0 >= N) return;
 
     const int sr = tid >> 3;  // 0..31
     const int sq = tid & 7;   // 0..7 (8 x 8 = 64 elems)
@@ -359,16 +360,22 @@ bool dispatch_dense_wmma(const uint16_t* X, int64_t ldx, const uint16_t* W, int6
     const auto* Xe = reinterpret_cast<const ElemT*>(X);
     const auto* We = reinterpret_cast<const ElemT*>(W);
 
-    if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30)) {
-        const unsigned grid = static_cast<unsigned>(((T + 127) / 128) * ((N + 127) / 128));
+    if (T >= 64 && N >= 128 && (K % 64) == 0 && T <= (1LL << 30) && N <= (1LL << 30) && K <= (1LL << 30)) {
+        const int64_t grid64 = ((T + 127) / 128) * ((N + 127) / 128);
+        if (grid64 <= 0 || grid64 > static_cast<int64_t>(0x7fffffff)) return false;
+        const unsigned grid = static_cast<unsigned>(grid64);
         hip_wmma_gemm_128x128_bk64<ElemT><<<grid, 256, 0, s>>>(
             Xe, ldx, We, ldw, Y, static_cast<int>(T), static_cast<int>(N), static_cast<int>(K),
             ldy, beta == 1.0f ? 1 : 0);
     } else if (T >= 32 && N >= 32) {
-        dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((T + 63) / 64), 1);
+        const int64_t gy = (T + 63) / 64;
+        if (gy > 65535) return false;
+        dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(gy), 1);
         hip_wmma_gemm_64x64_4w<ElemT><<<grid, 128, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     } else {
-        dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>((T + 15) / 16), 1);
+        const int64_t gy = (T + 15) / 16;
+        if (gy > 65535) return false;
+        dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(gy), 1);
         hip_wmma_gemm_16x16_1w<ElemT><<<grid, 32, 0, s>>>(Xe, ldx, We, ldw, Y, T, N, K, ldy, beta);
     }
     return hipGetLastError() == hipSuccess;
@@ -618,17 +625,19 @@ __device__ __forceinline__ void dequant32_to_f16(
                        (((b->scales_h >> (2 * j)) & 3) << 4);
         const float dl = __half2float(b->d) * static_cast<float>(ls - 32);
         const uint8_t* qs = b->qs + 16 * j;
+        uint2* dst2 = reinterpret_cast<uint2*>(dst32);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t q4 = static_cast<uint32_t>(hip_ld_b4(qs, i));
             const int2 v = hip_iq4_lut16(q4);
             const auto* lo = reinterpret_cast<const int8_t*>(&v.x);
             const auto* hi = reinterpret_cast<const int8_t*>(&v.y);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                dst32[4 * i + k] = static_cast<_Float16>(dl * static_cast<float>(lo[k]));
-                dst32[16 + 4 * i + k] = static_cast<_Float16>(dl * static_cast<float>(hi[k]));
-            }
+            dst2[i] = make_uint2(
+                pack_f32x2_to_f16x2(dl * static_cast<float>(lo[0]), dl * static_cast<float>(lo[1])),
+                pack_f32x2_to_f16x2(dl * static_cast<float>(lo[2]), dl * static_cast<float>(lo[3])));
+            dst2[4 + i] = make_uint2(
+                pack_f32x2_to_f16x2(dl * static_cast<float>(hi[0]), dl * static_cast<float>(hi[1])),
+                pack_f32x2_to_f16x2(dl * static_cast<float>(hi[2]), dl * static_cast<float>(hi[3])));
         }
     } else if constexpr (TY == 18) {
         // IQ3_XXS (98 B / 256)
@@ -637,6 +646,7 @@ __device__ __forceinline__ void dequant32_to_f16(
         const int ls = static_cast<int>(aux32 >> 28);
         const float dl = __half2float(b->d) * (0.5f + static_cast<float>(ls)) * 0.5f;
         const uint8_t* qs = b->qs + 8 * j;
+        uint4* dst4 = reinterpret_cast<uint4*>(dst32);
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t g0 = s_iq3xxs[qs[l0 + 0]];
@@ -647,15 +657,16 @@ __device__ __forceinline__ void dequant32_to_f16(
             const int w1 = hip_iq_sign_negate(g1, s8 >> 4);
             const auto* b0 = reinterpret_cast<const int8_t*>(&w0);
             const auto* b1 = reinterpret_cast<const int8_t*>(&w1);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                dst32[4 * l0 + k] = static_cast<_Float16>(dl * static_cast<float>(b0[k]));
-                dst32[4 * l0 + 4 + k] = static_cast<_Float16>(dl * static_cast<float>(b1[k]));
-            }
+            dst4[l0 >> 1] = make_uint4(
+                pack_f32x2_to_f16x2(dl * static_cast<float>(b0[0]), dl * static_cast<float>(b0[1])),
+                pack_f32x2_to_f16x2(dl * static_cast<float>(b0[2]), dl * static_cast<float>(b0[3])),
+                pack_f32x2_to_f16x2(dl * static_cast<float>(b1[0]), dl * static_cast<float>(b1[1])),
+                pack_f32x2_to_f16x2(dl * static_cast<float>(b1[2]), dl * static_cast<float>(b1[3])));
         }
     } else if constexpr (TY == 40) {
         // NVFP4 (36 B / 64): k_stage is block_nvfp4 index; sub_half selects sub-blocks (0,1) vs (2,3)
         const auto* b = reinterpret_cast<const block_nvfp4*>(row_ptr) + k_stage;
+        uint4* dst4 = reinterpret_cast<uint4*>(dst32);
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
             const int is = sub_half * 2 + s;
@@ -666,13 +677,16 @@ __device__ __forceinline__ void dequant32_to_f16(
             const auto* y0 = reinterpret_cast<const int8_t*>(&v0.y);
             const auto* x1 = reinterpret_cast<const int8_t*>(&v1.x);
             const auto* y1 = reinterpret_cast<const int8_t*>(&v1.y);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                dst32[16 * s + 0 + k] = static_cast<_Float16>(sc * static_cast<float>(x0[k]));
-                dst32[16 * s + 4 + k] = static_cast<_Float16>(sc * static_cast<float>(x1[k]));
-                dst32[16 * s + 8 + k] = static_cast<_Float16>(sc * static_cast<float>(y0[k]));
-                dst32[16 * s + 12 + k] = static_cast<_Float16>(sc * static_cast<float>(y1[k]));
-            }
+            dst4[2 * s + 0] = make_uint4(
+                pack_f32x2_to_f16x2(sc * static_cast<float>(x0[0]), sc * static_cast<float>(x0[1])),
+                pack_f32x2_to_f16x2(sc * static_cast<float>(x0[2]), sc * static_cast<float>(x0[3])),
+                pack_f32x2_to_f16x2(sc * static_cast<float>(x1[0]), sc * static_cast<float>(x1[1])),
+                pack_f32x2_to_f16x2(sc * static_cast<float>(x1[2]), sc * static_cast<float>(x1[3])));
+            dst4[2 * s + 1] = make_uint4(
+                pack_f32x2_to_f16x2(sc * static_cast<float>(y0[0]), sc * static_cast<float>(y0[1])),
+                pack_f32x2_to_f16x2(sc * static_cast<float>(y0[2]), sc * static_cast<float>(y0[3])),
+                pack_f32x2_to_f16x2(sc * static_cast<float>(y1[0]), sc * static_cast<float>(y1[1])),
+                pack_f32x2_to_f16x2(sc * static_cast<float>(y1[2]), sc * static_cast<float>(y1[3])));
         }
     }
     (void) s_iq3xxs;
@@ -837,7 +851,7 @@ bool hip_exp8_auto_enabled(int dev) {
             v1030 != nullptr && v1030[0] == '1',
         };
     }();
-    static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
+    alignas(64) static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
     int c = cache[dev].load(std::memory_order_acquire);
     if (c == 0) {
@@ -888,7 +902,7 @@ bool hip_unsloth_wmma_q80_mmvq(const void* W_q8_0, const void* X_q8_1, float* Y,
 bool hip_unsloth_wmma_dequant_prefill(int ggml_type, const void* W_quant, const uint16_t* X_f16,
                                       int64_t ldx, float* Y, int64_t T, int64_t N, int64_t K,
                                       int64_t ldy, float global_scale, void* stream) {
-    if (!W_quant || !X_f16 || !Y || T <= 0 || N <= 0 || K <= 0) return false;
+    if (!W_quant || !X_f16 || !Y || T <= 0 || N <= 0 || K <= 0 || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!hip_wmma_device_available()) return false;
     if (ldx <= 0) ldx = K;
     if (ldy <= 0) ldy = N;

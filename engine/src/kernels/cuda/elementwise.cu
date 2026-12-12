@@ -17,14 +17,23 @@ namespace {
 
 constexpr int THREADS = 256;
 constexpr int kWarpSize = 32;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
 constexpr unsigned long long kWarpFullMask = 0xFFFFFFFFull;
 constexpr int kRx7800XtMaxGrid = 120;   // 2 workgroups/CU across 60 CUs
+#else
+constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
+constexpr int kRx7800XtMaxGrid = 64;
+#endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "elementwise.cu requires Wave32 (gfx1101)");
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
 #define STRATA_EW_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_EW_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
 
 #if defined(__HIP_DEVICE_COMPILE__)
 #define STRATA_EW_DPP_WAVE32 1
@@ -33,9 +42,13 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "elementwise.cu requires Wave32 (gf
 #endif
 
 __device__ __forceinline__ void ew_lds_barrier() {
-#if defined(__gfx1101__) || defined(__gfx1100__) || defined(__gfx1102__)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // WGP-safe lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
     __syncthreads();
 #endif
@@ -60,7 +73,9 @@ __device__ __forceinline__ float wave32_sum(float v) {
 
 __device__ __forceinline__ void doorbell_signal_seq(uint32_t* seq) {
     *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+#if defined(__HIPCC__)  // #697: on RDNA3/4 the volatile store alone can sit in L2 until stream sync
     __threadfence_system();  // RDNA3 gfx1101: flush volatile doorbell past L2/MALL to host
+#endif
 }
 
 inline bool is_aligned_f4(const void* a, const void* b, int64_t n) {
@@ -229,8 +244,17 @@ rms_norm_weighted_kernel(float* __restrict__ x, const float* __restrict__ w, int
     float acc = 0.0f;
     for (int64_t c = lane; c < cols; c += kWarpSize) acc += r[c] * r[c];
     acc = wave32_sum(acc);
+#if STRATA_EW_DPP_WAVE32
     const float mean_sq = acc / (float) cols + (eps > 0.0f ? eps : 0.0f);
     const float inv = (mean_sq > 0.0f && isfinite(mean_sq)) ? rsqrtf(mean_sq) : 0.0f;
+#else
+    float inv = 0.0f;
+    if (lane == 0) {
+        const float mean_sq = acc / (float) cols + (eps > 0.0f ? eps : 0.0f);
+        inv = (mean_sq > 0.0f && isfinite(mean_sq)) ? rsqrtf(mean_sq) : 0.0f;
+    }
+    inv = __shfl_sync(kWarpFullMask, inv, 0);
+#endif
     for (int64_t c = lane; c < cols; c += kWarpSize) r[c] = (w ? r[c] * __ldg(w + c) : r[c]) * inv;
 }
 
@@ -539,10 +563,8 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     if (n <= 0) return;
     if (n > 8) { std::fprintf(stderr, "copy_from_mapped_multi: at most 8 copies\n"); std::exit(1); }
-    static const bool multi_on = [] {
-        const char* e = std::getenv("STRATA_MTP_MULTI_COPY");
-        return e == nullptr || e[0] != '0';
-    }();
+    const char* multi_e = std::getenv("STRATA_MTP_MULTI_COPY");
+    const bool multi_on = (multi_e == nullptr || multi_e[0] != '0');
     if (!multi_on) {
         for (int i = 0; i < n; ++i) {
             const MappedCopy& c = copies[i];

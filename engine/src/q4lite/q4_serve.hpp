@@ -28,7 +28,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
@@ -96,14 +98,12 @@ inline void proto(const char* fmt, ...) {
     fflush(o);
 }
 
-// Wave 19: cache env-derived serve flags once per process (no test toggles them inside a running serve process).
+// Dynamic env-derived serve flags (evaluated per request so runtime env toggles are always respected).
 inline bool dev_argmax_enabled() noexcept {
-    static const bool enabled = strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true);
-    return enabled;
+    return strata::core::resolve_fusion_flag("STRATA_Q4_DEV_ARGMAX", /*fallback_mega_fuse=*/true);
 }
-inline const strata::core::PhaseSamplingState& env_phase_sampling() noexcept {
-    static const strata::core::PhaseSamplingState st = strata::core::PhaseSamplingState::from_env();
-    return st;
+inline strata::core::PhaseSamplingState env_phase_sampling() noexcept {
+    return strata::core::PhaseSamplingState::from_env();
 }
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -208,8 +208,9 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         return false;
     }
     char* e = nullptr;
+    errno = 0;
     const long mn = std::strtol(w[1].c_str(), &e, 10);
-    if (*e || mn < 0) {
+    if (errno == ERANGE || e == w[1].c_str() || *e != '\0' || mn < 0 || mn > INT_MAX) {
         err = "bad max_new";
         return false;
     }
@@ -221,28 +222,53 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             return false;
         }
         const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
-        const double d = std::atof(val.c_str());
         auto chk_f = [&](float& dst) -> bool {
-            if (!std::isfinite(d)) { err = "non-finite value for " + key; return false; }
+            char* fe = nullptr;
+            errno = 0;
+            const double d = std::strtod(val.c_str(), &fe);
+            if (errno == ERANGE || fe == val.c_str() || *fe != '\0' || !std::isfinite(d)) {
+                err = "invalid or non-finite value for " + key;
+                return false;
+            }
             dst = static_cast<float>(d);
+            return true;
+        };
+        auto chk_i = [&](int& dst) -> bool {
+            char* ie = nullptr;
+            errno = 0;
+            const long long iv = std::strtoll(val.c_str(), &ie, 10);
+            if (errno == ERANGE || ie == val.c_str() || *ie != '\0' || iv < INT_MIN || iv > INT_MAX) {
+                err = "invalid integer value for " + key;
+                return false;
+            }
+            dst = static_cast<int>(iv);
             return true;
         };
         if (key == "image") { r.has_image = true; r.images.push_back(pct_decode(val)); }
         else if (key == "temperature") { if (!chk_f(r.temperature)) return false; }
         else if (key == "top_p") { if (!chk_f(r.top_p)) return false; }
-        else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
+        else if (key == "top_k") { int tk = 64; if (!chk_i(tk)) return false; r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
         else if (key == "min_p") { if (!chk_f(r.min_p)) return false; }
-        else if (key == "seed") r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
-        else if (key == "penalty_repeat") { if (!chk_f(r.pen_repeat)) return false; }
+        else if (key == "seed") {
+            char* se = nullptr;
+            errno = 0;
+            const unsigned long long sv = std::strtoull(val.c_str(), &se, 10);
+            if (errno == ERANGE || se == val.c_str() || *se != '\0') { err = "invalid seed"; return false; }
+            r.seed = static_cast<uint64_t>(sv);
+        }
+        else if (key == "penalty_repeat") {
+            if (!chk_f(r.pen_repeat)) return false;
+            if (!(r.pen_repeat > 0.0f)) { err = "penalty_repeat must be > 0"; return false; }
+        }
         else if (key == "penalty_freq") { if (!chk_f(r.pen_freq)) return false; }
         else if (key == "penalty_present") { if (!chk_f(r.pen_present)) return false; }
-        else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
-        else if (key == "pen_from") r.pen_from = static_cast<int>(d);
-        else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "penalty_last_n") { if (!chk_i(r.pen_last_n)) return false; }
+        else if (key == "pen_from") { if (!chk_i(r.pen_from)) return false; }
+        else if (key == "loop_passes") { if (!chk_i(r.loop_passes)) return false; }
         else if (key == "think_temp") { if (!chk_f(r.think_temp)) return false; }
         else if (key == "answer_temp") { if (!chk_f(r.answer_temp)) return false; }
-        else if (key == "think_start_id") r.think_start_id = static_cast<int>(d);
-        else if (key == "think_end_id") r.think_end_id = static_cast<int>(d);
+        else if (key == "think_start_id") { if (!chk_i(r.think_start_id)) return false; }
+        else if (key == "think_end_id") { if (!chk_i(r.think_end_id)) return false; }
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -255,8 +281,9 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     size_t p = 0;
     while (p < ids.size()) {
         char* ee = nullptr;
+        errno = 0;
         const long v = std::strtol(ids.c_str() + p, &ee, 10);
-        if (ee == ids.c_str() + p) {
+        if (errno == ERANGE || ee == ids.c_str() + p || v < INT_MIN || v > INT_MAX) {
             err = "bad token id list";
             return false;
         }
@@ -281,7 +308,7 @@ inline bool finite_row(const float* lg, int V) {
 
 // llama-style penalties over the window of the sequence so far (repeat: divide a positive / multiply a negative logit; then minus freq * count and minus present once)
 inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector<int>& seq, std::vector<int>& cnt_scratch) {
-    if (!q.has_penalty() || q.pen_last_n == 0) return;
+    if (!lg || V <= 0 || !q.has_penalty() || q.pen_last_n == 0) return;
     const int n = static_cast<int>(seq.size());
     int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
     if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
@@ -292,7 +319,7 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
         size_t b = a;
         while (b < cnt_scratch.size() && cnt_scratch[b] == cnt_scratch[a]) ++b;
         float& x = lg[cnt_scratch[a]];
-        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
+        if (q.pen_repeat > 0.0f && q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
         x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
         a = b;
     }
@@ -300,6 +327,7 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
 
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
 inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, float eff_temp_override = -1.0f) {
+    if (!lg || V <= 0) return 0;
     const float eff_temp = (eff_temp_override >= 0.0f) ? eff_temp_override : q.temperature;
     if (eff_temp <= 0.0f) {
         // Wave 10: register-held best_v avoids 248K redundant lg[best] reloads per greedy token (bit-identical, incl. NaN).
@@ -371,7 +399,7 @@ inline int pictures_prepare(const Q4Engine& E, const ServeCfg& cfg, GenReq& q, M
     std::string ierr;
     if (!cfg.vision->build(q.ids, q.images, cfg.max_ctx, cfg.n_embd, mp, ierr)) { proto("ERR image: %s", ierr.c_str()); return -1; }
     for (size_t i = 0; i < mp.tokens.size(); ++i) proto("IMG %zu %d", i + 1, mp.tokens[i]);
-    std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s)\n", mp.tokens.size(), mp.emb.size() / static_cast<size_t>(mp.D), mp.encode_ms / 1000.0,
+    std::fprintf(stderr, "[vision] %zu picture(s), %zu picture rows, encoded in %.2f s (%s%s)\n", mp.tokens.size(), mp.D > 0 ? mp.emb.size() / static_cast<size_t>(mp.D) : size_t(0), mp.encode_ms / 1000.0,
                  cfg.vision->backend().c_str(), mp.any_cpu ? ", CPU for at least one" : "");
     q.ids = mp.ids;
     return 1;
@@ -396,9 +424,14 @@ inline bool mm_table_for(Q4Engine& E, bool mm_req, const MmPrompt& mp, bool& dir
 
 // the picture rows of the prefill chunk done .. done+n go to the engine's next forward() (rows of text tokens stay null)
 inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::vector<const float*>& crow) {
+    if (done < 0 || n <= 0) { E.set_embd_rows(nullptr); return; }
     crow.assign(static_cast<size_t>(n), nullptr);
     bool any = false;
-    for (int i = 0; i < n; ++i) { crow[static_cast<size_t>(i)] = mp.row[static_cast<size_t>(done + i)]; any = any || crow[static_cast<size_t>(i)] != nullptr; }
+    for (int i = 0; i < n; ++i) {
+        const size_t idx = static_cast<size_t>(done + i);
+        crow[static_cast<size_t>(i)] = idx < mp.row.size() ? mp.row[idx] : nullptr;
+        any = any || crow[static_cast<size_t>(i)] != nullptr;
+    }
     E.set_embd_rows(any ? crow.data() : nullptr);
 }
 
@@ -408,6 +441,10 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
+    if (V <= 0 || max_ctx <= 1 || cfg.chunk <= 0) {
+        proto("ERR invalid serve configuration (vocab=%d max_ctx=%d chunk=%d)", V, max_ctx, cfg.chunk);
+        return 1;
+    }
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());

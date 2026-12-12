@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { useImeKeys } from '../lib/ime-keys';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { LifecycleNotice } from '../components/LifecycleNotice';
 /** One configuration draft shared by simple choices, parameters and JSON. */
@@ -44,6 +45,7 @@ export function TuningScreen() {
     const [discardOpen, setDiscardOpen] = useState(false);
     const importRef = useRef<HTMLInputElement>(null);
     const moreRef = useRef<HTMLButtonElement>(null);
+    const ime = useImeKeys();
     const mountedRef = useRef(true);
     const pendingUrlsRef = useRef<Set<string>>(new Set());
     const revokeTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -54,8 +56,9 @@ export function TuningScreen() {
             for (const timer of revokeTimersRef.current)
                 clearTimeout(timer);
             revokeTimersRef.current.clear();
-            for (const url of pendingUrlsRef.current)
-                URL.revokeObjectURL(url);
+            for (const url of pendingUrlsRef.current) {
+                try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+            }
             pendingUrlsRef.current.clear();
         };
     }, []);
@@ -163,13 +166,16 @@ export function TuningScreen() {
             const a = document.createElement('a');
             a.href = url;
             a.download = 'strata-engine.json';
+            document.body.appendChild(a);
             a.click();
+            a.remove();
         }
         finally {
             const timer = setTimeout(() => {
                 revokeTimersRef.current.delete(timer);
-                if (pendingUrlsRef.current.delete(url))
-                    URL.revokeObjectURL(url);
+                if (pendingUrlsRef.current.delete(url)) {
+                    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+                }
             }, 1000);
             revokeTimersRef.current.add(timer);
         }
@@ -206,7 +212,7 @@ export function TuningScreen() {
     const recommendedContext = RECOMMENDED_CONTEXT_TOKENS / 1024;
     const recommendedPosition = contextMax === contextMin ? 0 : Math.max(0, Math.min(100, (recommendedContext - contextMin) / (contextMax - contextMin) * 100));
     const ctxK = Number.isFinite(cfg.context) && cfg.context > 0 ? cfg.context / 1024 : recommendedContext;
-    const cpuCores = typeof hardware?.cpu?.cores === 'number' && Number.isFinite(hardware.cpu.cores) ? hardware.cpu.cores : 4;
+    const cpuCores = typeof hardware?.cpu?.cores === 'number' && Number.isFinite(hardware.cpu.cores) && hardware.cpu.cores > 0 ? hardware.cpu.cores : 4;
     const experience = estimate(current, hardware, cfg, workload, library?.mode === 'simulated');
     const savedExperience = estimate(current, hardware, savedCfg, workload, library?.mode === 'simulated');
     const showPreview = <PerformancePreview experience={experience} saved={savedExperience} workload={workload} onWorkload={setWorkload} updating={updating}/>;
@@ -219,7 +225,7 @@ export function TuningScreen() {
       {tr(mode === 'beginner' && doc ? <div className="instrument-layout">
         <section className="instrument-controls simple-engine"><div className="auto-tune-card"><Icon name="gauge" size={28}/><h2 className="h3">{tr("Make the most of this computer")}</h2><p className="small muted">{tr("Find a starting point for your hardware, then review before saving.")}</p><Btn variant="primary" disabled={!hardware || !current} onClick={() => setTuneOpen(true)}>{tr("Auto-tune for my PC")}</Btn>
           <label className="input-field"><span>{tr("Conversation context \u00B7 ")}{tr(ctxK)}{tr("K")}</span>
-            <div className="context-slider"><input type="range" className="st-slider" aria-label={tr("Conversation context")} aria-valuetext={`${ctxK}K tokens`} aria-describedby="context-recommendation context-help" min={contextMin} max={contextMax} step={1} value={ctxK} onChange={e => changeParam('ctx.length', `${e.target.value}K`)}/><span className="context-recommendation-mark" aria-hidden="true" style={{ left: `calc(${recommendedPosition}% + ${8 - recommendedPosition * .16}px)` }}/></div>
+            <div className="context-slider"><input type="range" className="st-slider" aria-label={tr("Conversation context")} aria-valuetext={`${ctxK}K tokens`} aria-describedby="context-recommendation context-help" min={contextMin} max={contextMax} step={1} value={ctxK} onChange={e => { const n = Number(e.target.value); if (Number.isFinite(n) && n > 0) changeParam('ctx.length', `${n}K`); }}/><span className="context-recommendation-mark" aria-hidden="true" style={{ left: `calc(${recommendedPosition}% + ${8 - recommendedPosition * .16}px)` }}/></div>
             <div className="context-guidance"><div className="context-scale" aria-hidden="true"><span>{tr(`${contextMin}K`)}</span><span>{tr(contextMax)}{tr("K")}</span></div><p className="context-recommendation" id="context-recommendation"><span aria-hidden="true"/>{tr("Recommended: ")}{tr(recommendedContext)}{tr("K")}</p><p className="xs muted" id="context-help">{tr("More conversation history uses more memory.")}</p></div>
           </label></div>
           <section><h2 className="h4">{tr("Resources")}</h2><div className="workload-cards">{tr([{ id: 'shared', title: 'Leave room for other apps', detail: 'Keep this computer responsive' }, { id: 'full', title: 'Full speed', detail: 'Give the engine more CPU threads' }].map(h => <button key={h.id} aria-pressed={(doc.headroom ?? 'shared') === h.id} onClick={() => update({ ...doc, headroom: h.id, expert: { ...doc.expert, 'perf.threads': Math.max(1, cpuCores - (h.id === 'shared' ? 2 : 0)) } })}><strong>{tr(h.title)}</strong><span>{tr(h.detail)}</span></button>))}</div></section>
@@ -228,10 +234,10 @@ export function TuningScreen() {
         <div className="engine-subtabs" role="tablist" aria-label={tr("Expert editor")}>{tr((['parameters', 'raw'] as const).map(v => <button role="tab" aria-selected={view === v} key={v} onClick={() => setView(v)}>{tr(v === 'raw' ? 'Raw config' : 'Parameters')}</button>))}</div>
         {tr(view === 'raw' ? <section className="stack">
           <SectionHead title={tr("Configuration draft")} right={<div className="row"><Btn size="sm" onClick={() => setDiscardOpen(true)}>{tr("Reload saved")}</Btn><Btn size="sm" onClick={download} disabled={!doc}>{tr("Export")}</Btn><Btn size="sm" onClick={() => importRef.current?.click()}>{tr("Import")}</Btn></div>}/>
-          {tr(parsed.error ? <ErrorNotice message={parsed.error} next={tr("Correct the JSON before saving or applying.")}/> : null)}<textarea className="st-input config-editor" aria-label={tr("Configuration draft")} aria-invalid={!!parsed.error} aria-describedby={visibleIssues.length ? 'config-errors' : undefined} spellCheck={false} value={text} onChange={e => setConfigDraft(e.target.value)}/>
+          {tr(parsed.error ? <ErrorNotice message={parsed.error} next={tr("Correct the JSON before saving or applying.")}/> : null)}<textarea className="st-input config-editor" aria-label={tr("Configuration draft")} aria-invalid={!!parsed.error} aria-describedby={visibleIssues.length ? 'config-errors' : undefined} spellCheck={false} value={text} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }} onChange={e => setConfigDraft(e.target.value)}/>
         </section> : <>
           <div className="row small muted"><a href="#/serving">{tr("Server access is managed in Serving")}</a><label className="check-label"><input type="checkbox" checked={unsupported} onChange={e => setUnsupported(e.target.checked)}/>{tr("Show unsupported")}</label></div><div className="parameter-toolbar">
-            <input className="st-input" type="search" aria-label={tr("Search parameters")} placeholder={tr("Search name or technical key…")} value={query} onChange={e => setQuery(e.target.value)}/>
+            <input className="st-input" type="search" aria-label={tr("Search parameters")} placeholder={tr("Search name or technical key…")} value={query} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } return; } if (e.key === 'Escape' && query) { e.preventDefault(); setQuery(''); } }} onChange={e => setQuery(e.target.value)}/>
             <Select value={group} ariaLabel={tr("Parameter group")} options={[{ value: 'all', label: 'All groups' }, ...groups.map(g => ({ value: g, label: g }))]} onChange={setGroup}/>
             <label className="check-label"><input type="checkbox" checked={changedOnly} onChange={e => setChangedOnly(e.target.checked)}/>{tr("Changed only (")}{tr(changed.length)})</label><label className="check-label"><input type="checkbox" checked={descriptions} onChange={e => setDescriptions(e.target.checked)}/>{tr("Show descriptions")}</label>
           </div>
@@ -267,9 +273,10 @@ function ExpertInput({ param, onChange, disabled = false }: {
     disabled?: boolean;
     onChange: (value: ExpertParam['value']) => void;
 }) {
+    const ime = useImeKeys();
     if (param.type === 'select' && param.options)
         return <Select disabled={disabled} value={String(param.value ?? '')} ariaLabel={tr(param.label)} options={param.options.map(value => ({ value, label: value }))} onChange={onChange}/>;
     if (param.type === 'toggle')
         return <button disabled={disabled} className="st-toggle" type="button" role="switch" aria-checked={!!param.value} aria-label={tr(param.label)} onClick={() => onChange(!param.value)}/>;
-    return <input disabled={disabled} id={`param-${param.id}`} className="st-input" aria-label={tr(param.label)} inputMode={param.type === 'number' ? 'decimal' : undefined} value={String(param.value ?? '')} onChange={e => { const v = e.target.value; onChange(param.type === 'number' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v); }}/>;
+    return <input disabled={disabled} id={`param-${param.id}`} className="st-input" aria-label={tr(param.label)} inputMode={param.type === 'number' ? 'decimal' : undefined} value={String(param.value ?? '')} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } return; } }} onChange={e => { const v = e.target.value; onChange(param.type === 'number' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v); }}/>;
 }

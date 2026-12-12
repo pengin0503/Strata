@@ -4,12 +4,24 @@
 // 128-bit int4 vectorized LDS staging, and tuned __launch_bounds__.
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_IQ_GRP_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_IQ_GRP_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
 // RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
 __device__ __forceinline__ void iq_grp_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 // 128-bit int4 vectorized LDS staging when both pointers are 16-byte aligned and word count is a multiple of 4.
@@ -36,7 +48,7 @@ constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 // instead.  Each group's rows are computed by the same warp code in the same order either way, so the results do
 // not depend on gridDim.y (gridDim.y = cap_groups is the one-row-per-group launch).
 template<int TG>
-__global__ void __launch_bounds__(256, 2) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                            const int32_t* __restrict__ grp_start,
                                                            const int32_t* __restrict__ n_groups,
                                                            const int32_t* __restrict__ ent_tok,
@@ -74,7 +86,7 @@ __global__ void __launch_bounds__(256, 2) native_gu_kernel(const unsigned long l
 constexpr int GRP_NC = 4;
 
 template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
-__global__ void __launch_bounds__(256, 2) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_IQ_GRP_LB(256, 2) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                  const int32_t* __restrict__ grp_start,
                                                                  const int32_t* __restrict__ n_groups,
                                                                  const int32_t* __restrict__ ent_tok,
@@ -327,6 +339,7 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
     float v = ld_f<T>(x + at);
     if (signs) v *= signs[col];
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 32) && !defined(STRATA_HIP_GFX906)
     if (n > 1) {
         const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
         v = (i & 1) == 0 ? (v + p) : (p - v);
@@ -363,9 +376,22 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
     }
     iq_grp_lds_barrier();
     st_f<T>(y + at, hbuf[i] * scale);
+#else
+    hbuf[i] = v;
+    for (int len = 1; len < n; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hbuf[i], c = hbuf[i + len];
+            hbuf[i] = a + c;
+            hbuf[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    st_f<T>(y + at, hbuf[i] * scale);
+#endif
 }
 
-__global__ void __launch_bounds__(256, 4) swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+__global__ void STRATA_IQ_GRP_LB(256, 4) swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -374,7 +400,7 @@ __global__ void __launch_bounds__(256, 4) swiglu_entries_kernel(const float* __r
 }
 
 template<int TD>
-__global__ void __launch_bounds__(256, 2) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_IQ_GRP_LB(256, 2) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                              const int32_t* __restrict__ grp_start,
                                                              const int32_t* __restrict__ n_groups,
                                                              const int32_t* __restrict__ ent_dst,
@@ -409,7 +435,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 
 // native_down_kernel with the entries taken GRP_NC at a time
 template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
-__global__ void __launch_bounds__(256, 2) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void STRATA_IQ_GRP_LB(256, 2) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                    const int32_t* __restrict__ grp_start,
                                                                    const int32_t* __restrict__ n_groups,
                                                                    const int32_t* __restrict__ ent_dst,

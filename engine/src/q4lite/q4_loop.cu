@@ -91,15 +91,17 @@ bool read_header(std::ifstream& f, std::map<std::string, TInfo>& out, std::map<s
     return true;
 }
 
-// ---- kernels (RX 7800 XT gfx1101 Wave32 exclusive)
+// ---- kernels
 template <int M>
 __device__ __forceinline__ float w32_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
-    return v;
+    return __shfl_xor_sync(0xffffffffu, v, M);
 #endif
 }
 
@@ -113,10 +115,12 @@ __device__ __forceinline__ float w32_reduce_sum(float v) {
 }
 
 __device__ __forceinline__ float w32_broadcast_lane0(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32)
     return __int_as_float(__builtin_amdgcn_readfirstlane(__float_as_int(v)));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl(v, 0, 32);
 #else
-    return v;
+    return __shfl_sync(0xffffffffu, v, 0);
 #endif
 }
 

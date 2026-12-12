@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 namespace strata {
 namespace mix {
 
@@ -166,7 +170,9 @@ inline YarnRopeSchedule compute_yarn_inv_freqs(const YarnRopeConfig& cfg) {
         sched.high_dim = static_cast<double>(half_dim > 0 ? half_dim - 1u : 0u);
         for (uint32_t i = 0; i < half_dim; ++i) {
             const double exponent = (2.0 * static_cast<double>(i)) / static_cast<double>(cfg.dim);
-            sched.inv_freqs[i] = static_cast<float>(1.0 / std::pow(cfg.rope_theta, exponent));
+            const double denom_pow = std::pow(cfg.rope_theta, exponent);
+            const double inv_f = (denom_pow > 0.0 && std::isfinite(denom_pow)) ? (1.0 / denom_pow) : 0.0;
+            sched.inv_freqs[i] = std::isfinite(inv_f) ? static_cast<float>(inv_f) : 0.0f;
             sched.ramp_weights[i] = 0.0f;
         }
         return sched;
@@ -188,8 +194,11 @@ inline YarnRopeSchedule compute_yarn_inv_freqs(const YarnRopeConfig& cfg) {
 
     for (uint32_t i = 0; i < half_dim; ++i) {
         const double exponent = (2.0 * static_cast<double>(i)) / static_cast<double>(cfg.dim);
-        const double inv_freq_extrap = 1.0 / std::pow(cfg.rope_theta, exponent);
-        const double inv_freq_interp = inv_freq_extrap / sched.scale;
+        const double denom_pow = std::pow(cfg.rope_theta, exponent);
+        const double inv_freq_extrap = (denom_pow > 0.0 && std::isfinite(denom_pow)) ? (1.0 / denom_pow) : 0.0;
+        const double inv_freq_interp = (sched.scale > 0.0 && std::isfinite(sched.scale))
+                                           ? (inv_freq_extrap / sched.scale)
+                                           : 0.0;
 
         const double linear =
             std::max(0.0, std::min(1.0, (static_cast<double>(i) - sched.low_dim) / span));
@@ -333,7 +342,8 @@ public:
             const uint16_t h_scale = float_to_fp16(raw_scale);
             out.scales[g] = h_scale;
             const float scale = fp16_to_float(h_scale);
-            const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+            const float raw_inv = (scale > 0.0f && std::isfinite(scale)) ? (1.0f / scale) : 0.0f;
+            const float inv_scale = std::isfinite(raw_inv) ? raw_inv : 0.0f;
 
             for (size_t i = start; i < end; ++i) {
                 const float v = src[i];
@@ -344,8 +354,12 @@ public:
                     qi = (v > 0.0f) ? 127 : -127;
                 } else {
                     const float scaled = v * inv_scale;
-                    const float clamped = std::max(-127.0f, std::min(127.0f, std::round(scaled)));
-                    qi = static_cast<int>(clamped);
+                    if (!std::isfinite(scaled)) {
+                        qi = (v > 0.0f) ? 127 : ((v < 0.0f) ? -127 : 0);
+                    } else {
+                        const float clamped = std::max(-127.0f, std::min(127.0f, std::round(scaled)));
+                        qi = static_cast<int>(clamped);
+                    }
                 }
                 out.data[i] = static_cast<int8_t>(qi);
             }
@@ -461,7 +475,8 @@ public:
             const uint16_t h_scale = float_to_fp16(raw_scale);
             out.scales[g] = h_scale;
             const float scale = fp16_to_float(h_scale);
-            const float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+            const float raw_inv = (scale > 0.0f && std::isfinite(scale)) ? (1.0f / scale) : 0.0f;
+            const float inv_scale = std::isfinite(raw_inv) ? raw_inv : 0.0f;
 
             for (size_t i = start; i < end; ++i) {
                 const float v = src[i];
@@ -472,8 +487,12 @@ public:
                     qi = (v > 0.0f) ? 7 : -7;
                 } else {
                     const float scaled = v * inv_scale;
-                    const float clamped = std::max(-7.0f, std::min(7.0f, std::round(scaled)));
-                    qi = static_cast<int>(clamped);
+                    if (!std::isfinite(scaled)) {
+                        qi = (v > 0.0f) ? 7 : ((v < 0.0f) ? -7 : 0);
+                    } else {
+                        const float clamped = std::max(-7.0f, std::min(7.0f, std::round(scaled)));
+                        qi = static_cast<int>(clamped);
+                    }
                 }
                 const uint8_t nibble = static_cast<uint8_t>(qi + 8) & 0x0Fu;
                 if ((i & 1u) == 0u) {
@@ -667,6 +686,50 @@ public:
         if (x == nullptr) {
             return;
         }
+#if defined(__AVX512F__)
+        // Zen 5 native 512-bit 4-ZMM butterfly (exact len=1,2,4,8,16,32 order -> bit-identical to scalar).
+        __m512 v0 = _mm512_loadu_ps(x + 0);
+        __m512 v1 = _mm512_loadu_ps(x + 16);
+        __m512 v2 = _mm512_loadu_ps(x + 32);
+        __m512 v3 = _mm512_loadu_ps(x + 48);
+        auto bfly_in_zmm = [](__m512 v, const __m512i perm, const __m512 sgn) noexcept -> __m512 {
+            const __m512 sw = _mm512_permutexvar_ps(perm, v);
+            return _mm512_add_ps(_mm512_mul_ps(v, sgn), sw);
+        };
+        // Stage len = 1
+        const __m512i p1 = _mm512_setr_epi32(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        const __m512  s1 = _mm512_setr_ps(1.f, -1.f, 1.f, -1.f, 1.f, -1.f, 1.f, -1.f,
+                                          1.f, -1.f, 1.f, -1.f, 1.f, -1.f, 1.f, -1.f);
+        v0 = bfly_in_zmm(v0, p1, s1); v1 = bfly_in_zmm(v1, p1, s1);
+        v2 = bfly_in_zmm(v2, p1, s1); v3 = bfly_in_zmm(v3, p1, s1);
+        // Stage len = 2
+        const __m512i p2 = _mm512_setr_epi32(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+        const __m512  s2 = _mm512_setr_ps(1.f, 1.f, -1.f, -1.f, 1.f, 1.f, -1.f, -1.f,
+                                          1.f, 1.f, -1.f, -1.f, 1.f, 1.f, -1.f, -1.f);
+        v0 = bfly_in_zmm(v0, p2, s2); v1 = bfly_in_zmm(v1, p2, s2);
+        v2 = bfly_in_zmm(v2, p2, s2); v3 = bfly_in_zmm(v3, p2, s2);
+        // Stage len = 4
+        const __m512i p4 = _mm512_setr_epi32(4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11);
+        const __m512  s4 = _mm512_setr_ps(1.f, 1.f, 1.f, 1.f, -1.f, -1.f, -1.f, -1.f,
+                                          1.f, 1.f, 1.f, 1.f, -1.f, -1.f, -1.f, -1.f);
+        v0 = bfly_in_zmm(v0, p4, s4); v1 = bfly_in_zmm(v1, p4, s4);
+        v2 = bfly_in_zmm(v2, p4, s4); v3 = bfly_in_zmm(v3, p4, s4);
+        // Stage len = 8
+        const __m512i p8 = _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
+        const __m512  s8 = _mm512_setr_ps(1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f,
+                                          -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f);
+        v0 = bfly_in_zmm(v0, p8, s8); v1 = bfly_in_zmm(v1, p8, s8);
+        v2 = bfly_in_zmm(v2, p8, s8); v3 = bfly_in_zmm(v3, p8, s8);
+        // Stage len = 16
+        __m512 t0 = _mm512_add_ps(v0, v1), t1 = _mm512_sub_ps(v0, v1);
+        __m512 t2 = _mm512_add_ps(v2, v3), t3 = _mm512_sub_ps(v2, v3);
+        // Stage len = 32 + normalize by 1 / sqrt(64) = 0.125f
+        const __m512 sc = _mm512_set1_ps(0.125f);
+        _mm512_storeu_ps(x + 0,  _mm512_mul_ps(_mm512_add_ps(t0, t2), sc));
+        _mm512_storeu_ps(x + 16, _mm512_mul_ps(_mm512_add_ps(t1, t3), sc));
+        _mm512_storeu_ps(x + 32, _mm512_mul_ps(_mm512_sub_ps(t0, t2), sc));
+        _mm512_storeu_ps(x + 48, _mm512_mul_ps(_mm512_sub_ps(t1, t3), sc));
+#else
         for (size_t len = 1; len < 64u; len <<= 1u) {
             for (size_t i = 0; i < 64u; i += (len << 1u)) {
                 for (size_t j = 0; j < len; ++j) {
@@ -681,6 +744,7 @@ public:
         for (size_t i = 0; i < 64u; ++i) {
             x[i] *= kInvSqrt64;
         }
+#endif
     }
 
     static ColdKvCompressedVector encode_cold(const float* kv_256d) {
@@ -704,7 +768,8 @@ public:
                                                   : ((rope_max > 0.0f) ? (rope_max / 15.0f) : 1.0f);
         out.rope_scale_fp16 = float_to_fp16(rope_raw_scale);
         const float rope_scale = fp16_to_float(out.rope_scale_fp16);
-        const float rope_inv_scale = (rope_scale > 0.0f) ? (1.0f / rope_scale) : 0.0f;
+        const float raw_rope_inv = (rope_scale > 0.0f && std::isfinite(rope_scale)) ? (1.0f / rope_scale) : 0.0f;
+        const float rope_inv_scale = std::isfinite(raw_rope_inv) ? raw_rope_inv : 0.0f;
 
         std::array<uint8_t, kRopeDim> rope_codes{};
         for (size_t i = 0; i < kRopeDim; ++i) {
@@ -716,8 +781,12 @@ public:
                 qi = (v > 0.0f) ? 15 : -15;
             } else {
                 const float scaled = v * rope_inv_scale;
-                const float clamped = std::max(-15.0f, std::min(15.0f, std::round(scaled)));
-                qi = static_cast<int>(clamped);
+                if (!std::isfinite(scaled)) {
+                    qi = (v > 0.0f) ? 15 : ((v < 0.0f) ? -15 : 0);
+                } else {
+                    const float clamped = std::max(-15.0f, std::min(15.0f, std::round(scaled)));
+                    qi = static_cast<int>(clamped);
+                }
             }
             rope_codes[i] = static_cast<uint8_t>(qi + 16); // [1, 31] fits in 5 bits
         }
@@ -751,7 +820,15 @@ public:
 
             // Pre-scale to [-1, 1] before FWHT so extreme finite outliers (e.g. FLT_MAX)
             // never overflow float additions inside fwht64_inplace.
-            const float inv_pre = static_cast<float>(1.0 / pre_max);
+            const double inv_pre_d = (pre_max > 0.0 && std::isfinite(pre_max)) ? (1.0 / pre_max) : 0.0;
+            const float inv_pre = std::isfinite(inv_pre_d) ? static_cast<float>(inv_pre_d) : 0.0f;
+            if (inv_pre == 0.0f || !std::isfinite(inv_pre)) {
+                out.nope_norm_scales_fp16[b] = float_to_fp16(0.0f);
+                for (size_t i = 0; i < 64u; ++i) {
+                    nope_codes[b * 64u + i] = 0u;
+                }
+                continue;
+            }
             for (size_t i = 0; i < 64u; ++i) {
                 block[i] *= inv_pre;
             }
@@ -793,11 +870,16 @@ public:
                     continue;
                 }
                 const float inv_step = 1.0f / step;
+                if (!std::isfinite(inv_step)) {
+                    continue;
+                }
                 std::array<uint8_t, 64> cand_codes{};
                 double dot_yq = 0.0;
                 double norm_q2 = 0.0;
                 for (size_t i = 0; i < 64u; ++i) {
-                    const float qpos = std::floor(block[i] * inv_step + 4.0f);
+                    const float raw_qpos = block[i] * inv_step + 4.0f;
+                    const float qpos = std::isfinite(raw_qpos) ? std::floor(raw_qpos)
+                                                               : ((block[i] >= 0.0f) ? 7.0f : 0.0f);
                     const float clamped = std::max(0.0f, std::min(7.0f, qpos));
                     const int idx = static_cast<int>(clamped);
                     const double qval = static_cast<double>(idx) - 3.5;
@@ -805,10 +887,11 @@ public:
                     dot_yq += static_cast<double>(block[i]) * qval;
                     norm_q2 += qval * qval;
                 }
-                if (norm_q2 > 0.0) {
+                if (norm_q2 > 0.0 && std::isfinite(norm_q2)) {
                     const double norm_q = std::sqrt(norm_q2);
-                    const double cos_sim = dot_yq / (norm_y_scaled * norm_q);
-                    if (!found_candidate || cos_sim > best_cos) {
+                    const double denom = norm_y_scaled * norm_q;
+                    const double cos_sim = (denom > 0.0 && std::isfinite(denom)) ? (dot_yq / denom) : -2.0;
+                    if (std::isfinite(cos_sim) && (!found_candidate || cos_sim > best_cos)) {
                         found_candidate = true;
                         best_cos = cos_sim;
                         best_norm_q = norm_q;
@@ -827,7 +910,9 @@ public:
 
             // Norm-preserving dequantization scale: ||scale * q||_2 == ||y||_2
             const double norm_y = norm_y_scaled * pre_max;
-            const double scale_d = norm_y / best_norm_q;
+            const double scale_d = (best_norm_q > 0.0 && std::isfinite(best_norm_q))
+                                       ? (norm_y / best_norm_q)
+                                       : 0.0;
             const float norm_preserving_scale =
                 (std::isfinite(scale_d) && scale_d <= 65504.0)
                     ? static_cast<float>(scale_d)

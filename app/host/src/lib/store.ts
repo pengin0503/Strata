@@ -608,7 +608,7 @@ export function exportConversation() {
   const safeName = session.title.replace(/[<>:"/\\|?*\x00-\x1f]/g, '').trim().slice(0, 60) || 'conversation';
   const a = document.createElement('a'); a.href = url; a.download = safeName + '.md'; a.style.display = 'none';
   document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch { } }, 1000);
 }
 
 /* --------------------------------------------------------------- streaming */
@@ -684,6 +684,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
 
   const turnAbort = new AbortController();
   const turn: LiveTurn = { abort: turnAbort, agent: false };
+  const isCurrentTurn = () => liveTurns.get(sessionId) === turn;
   markTurn(sessionId, turn);
 
   const patchAssistant = (fn: (m: ChatMessage) => ChatMessage) =>
@@ -744,6 +745,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         workspaceId: workspaceIdForSession(state.workspaces, state.sessions.find(s => s.id === sessionId)) ?? state.activeWorkspace,
       },
       (frame) => {
+        if (turnAbort.signal.aborted || !isCurrentTurn()) return;
         if (frame.type === 'delta' && typeof frame.key === 'string') frame = { ...frame, text: tr(frame.key, Array.isArray(frame.values) ? frame.values : undefined) };
         const type = frame.type as string;
         if (type === 'delta' || type === 'reasoning') { queueText(type, String(frame.text ?? '')); return; }
@@ -843,33 +845,41 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
       turnAbort.signal,
     );
   } catch (err) {
-    flushWaiting();
-    if (reattach && (err as { status?: number } | null)?.status === 404) {
-      patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
-    } else if (!turnAbort.signal.aborted && (err as { name?: string } | null)?.name !== 'AbortError') {
-      patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined, error: err instanceof Error ? err.message : 'Engine error' }));
-      pushToast('error', 'Generation failed', err instanceof Error ? err.message : undefined);
-    } else {
-      patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
+    if (isCurrentTurn()) {
+      flushWaiting();
+      if (reattach && (err as { status?: number } | null)?.status === 404) {
+        patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
+      } else if (!turnAbort.signal.aborted && (err as { name?: string } | null)?.name !== 'AbortError') {
+        patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined, error: err instanceof Error ? err.message : 'Engine error' }));
+        pushToast('error', 'Generation failed', err instanceof Error ? err.message : undefined);
+      } else {
+        patchAssistant((m) => ({ ...m, streaming: false, drafts: undefined }));
+      }
     }
     turnFinished = true;
   } finally {
-    flushWaiting();
+    const owned = isCurrentTurn();
+    if (waitingTimer !== null) { clearTimeout(waitingTimer); waitingTimer = null; }
+    if (owned && !turnAbort.signal.aborted) coalescer.flushWaiting();
     coalescer.cancel();
-    if (!turnFinished) {
+    if (owned && !turnFinished) {
       patchAssistant((m) => (m.streaming ? { ...m, streaming: false, drafts: undefined } : m));
     }
-    flushSessions();
-    if (turnFinished && state.autoChatTitle && shouldAutoTitle) {
-      scheduleAutoChatTitle(core, sessionId, assistantId, provisionalTitle, body, renameSession);
+    if (owned) {
+      flushSessions();
+      if (turnFinished && state.autoChatTitle && shouldAutoTitle) {
+        scheduleAutoChatTitle(core, sessionId, assistantId, provisionalTitle, body, renameSession);
+      }
+      clearStatus(sessionId);
     }
-    clearStatus(sessionId);
     markTurn(sessionId, null, turn);
-    removeAgentAsk(sessionId);
-    const next = releasedMessages.get(sessionId)?.shift();
-    if (next !== undefined) {
-      if (!releasedMessages.get(sessionId)?.length) releasedMessages.delete(sessionId);
-      if (state.sessions.some(s => s.id === sessionId)) setTimeout(() => void sendMessage(next), 0);
+    if (owned) {
+      removeAgentAsk(sessionId);
+      const next = releasedMessages.get(sessionId)?.shift();
+      if (next !== undefined) {
+        if (!releasedMessages.get(sessionId)?.length) releasedMessages.delete(sessionId);
+        if (state.sessions.some(s => s.id === sessionId)) setTimeout(() => { if (state.sessions.some(s => s.id === sessionId) && !liveTurns.has(sessionId)) void sendMessage(next); }, 0);
+      }
     }
   }
 }
@@ -895,7 +905,14 @@ export function bootOnce() {
   void bootstrap();
 }
 
-async function takeOverTurns() {
+let takeOverInFlight: Promise<void> | null = null;
+function takeOverTurns(): Promise<void> {
+  if (takeOverInFlight) return takeOverInFlight;
+  const p = runTakeOverTurns().finally(() => { if (takeOverInFlight === p) takeOverInFlight = null; });
+  takeOverInFlight = p;
+  return p;
+}
+async function runTakeOverTurns() {
   let running: { chatId: string; requestId?: string; wake?: boolean }[] = [];
   let woken: { chatId: string; requestId: string }[] = [];
   try {
@@ -925,8 +942,10 @@ if (typeof matchMedia === 'function') {
 export function extendActiveSessionThinkingBudget(nextBudget: number) {
   if (!Number.isFinite(nextBudget)) return;
   const clamped = Math.max(256, Math.min(4096, Math.round(nextBudget)));
-  const mixPrefs = loadDesktopMixUiPrefs();
-  saveDesktopMixUiPrefs({ ...mixPrefs, thinkBudget: clamped });
+  try {
+    const mixPrefs = loadDesktopMixUiPrefs();
+    saveDesktopMixUiPrefs({ ...mixPrefs, thinkBudget: clamped });
+  } catch { /* restricted WebKitGTK storage */ }
   if (state.activeSession) setChatPreferences(state.activeSession, { thinkingBudget: clamped });
 }
 
@@ -950,8 +969,9 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 
   window.addEventListener('strata:rx7800xt-reload-model', (ev: Event) => {
     if (rxReloadInFlight) return;
-    const detail = (ev as CustomEvent<RememberedModelRecord | undefined>).detail ?? loadLastLoadedModel();
-    if (!detail?.path) { clearLastLoadedModel(); go('models'); return; }
+    let detail = (ev as CustomEvent<RememberedModelRecord | undefined>).detail ?? null;
+    if (!detail) { try { detail = loadLastLoadedModel(); } catch { detail = null; } }
+    if (!detail?.path) { try { clearLastLoadedModel(); } catch { } go('models'); return; }
     const finish = () => { rxReloadInFlight = false; };
     const native = nativeState();
     if (native) {
@@ -969,7 +989,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
       }
     }
     const found = state.library?.variants.find(v => v.id === detail.path || v.name === detail.name);
-    if (!found) { clearLastLoadedModel(); go('models'); return; }
+    if (!found) { try { clearLastLoadedModel(); } catch { } go('models'); return; }
     rxReloadInFlight = true;
     void loadVariant(found.id).then((ok) => { if (!ok) go('models'); else selectRemoteModel(null); }).finally(finish);
   });

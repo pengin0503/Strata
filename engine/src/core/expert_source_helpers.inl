@@ -32,7 +32,7 @@ uint64_t clamp_budget_to_shared_segment(uint64_t budget, uint64_t segment_left, 
 }
 
 bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve) {
-    return bytes > 0 && free_now < bytes + reserve;
+    return bytes > 0 && (bytes > std::numeric_limits<uint64_t>::max() - reserve || free_now < bytes + reserve);
 }
 
 bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s,
@@ -54,7 +54,7 @@ bool wait_for_ram(uint64_t need, double max_wait_s, double step_s, double note_s
 }
 
 bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve) {
-    return available >= step + reserve;
+    return step <= std::numeric_limits<uint64_t>::max() - reserve && available >= step + reserve;
 }
 
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) {
@@ -79,7 +79,12 @@ uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) 
                         while (u < line_end && (*u == ' ' || *u == '\t')) ++u;
                         const bool is_kb = (line_end - u) >= 2 && u[0] == 'k' && u[1] == 'B' &&
                                            ((line_end - u) == 2 || u[2] == ' ' || u[2] == '\t' || u[2] == '\r');
-                        return is_kb ? (uint64_t) value * 1024ull : (uint64_t) value;
+                        if (is_kb) {
+                            return (uint64_t) value > std::numeric_limits<uint64_t>::max() / 1024ull
+                                       ? std::numeric_limits<uint64_t>::max()
+                                       : (uint64_t) value * 1024ull;
+                        }
+                        return (uint64_t) value;
                     }
                 }
             }
@@ -92,7 +97,11 @@ uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) 
 uint64_t numa_pin_free(uint64_t global_free, const std::vector<uint64_t>& node_free) {
     if (node_free.size() < 2) return global_free;
     const uint64_t smallest = *std::min_element(node_free.begin(), node_free.end());
-    return std::min<uint64_t>(global_free, smallest * (uint64_t) node_free.size());
+    const uint64_t n = (uint64_t) node_free.size();
+    const uint64_t scaled = smallest > std::numeric_limits<uint64_t>::max() / n
+                                ? std::numeric_limits<uint64_t>::max()
+                                : smallest * n;
+    return std::min<uint64_t>(global_free, scaled);
 }
 
 std::array<std::pair<uint64_t, uint64_t>, 3> numa_slice_ranges(uint64_t slot_off, const uint64_t role_bytes[3],
@@ -226,8 +235,13 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
                                   std::vector<uint64_t>& offsets, uint64_t& bytes, uint64_t cap_bytes,
                                   const std::vector<std::vector<std::pair<int32_t, int32_t>>>& regions,
                                   std::string& err) {
-    const size_t blobs = (size_t) (n_layers * n_expert);
-    if (n_layers <= 0 || n_expert <= 0 || layer_blob_bytes.size() != (size_t) n_layers || offsets.size() != blobs) {
+    if (n_layers <= 0 || n_expert <= 0 ||
+        (uint64_t) n_layers > (uint64_t) std::numeric_limits<size_t>::max() / (uint64_t) n_expert) {
+        err = "append_stage_lend_regions: the plan does not match the geometry";
+        return -1;
+    }
+    const size_t blobs = (size_t) n_layers * (size_t) n_expert;
+    if (layer_blob_bytes.size() != (size_t) n_layers || offsets.size() != blobs) {
         err = "append_stage_lend_regions: the plan does not match the geometry";
         return -1;
     }
@@ -530,7 +544,12 @@ bool free_memory_bytes(uint64_t& bytes) {
         char buf[256];
         while (std::fgets(buf, sizeof buf, info) != nullptr) {
             unsigned long long kb = 0;
-            if (std::sscanf(buf, "MemFree: %llu kB", &kb) == 1) { bytes = (uint64_t) kb * 1024ull; break; }
+            if (std::sscanf(buf, "MemFree: %llu kB", &kb) == 1) {
+                bytes = (uint64_t) kb > std::numeric_limits<uint64_t>::max() / 1024ull
+                            ? std::numeric_limits<uint64_t>::max()
+                            : (uint64_t) kb * 1024ull;
+                break;
+            }
         }
         std::fclose(info);
     }
@@ -551,7 +570,9 @@ bool free_memory_bytes(uint64_t& bytes) {
             int nid = 0;
             unsigned long long kb = 0;
             if (std::sscanf(buf, "Node %d MemFree: %llu kB", &nid, &kb) == 2) {
-                nodes.push_back((uint64_t) kb * 1024ull);
+                nodes.push_back((uint64_t) kb > std::numeric_limits<uint64_t>::max() / 1024ull
+                                    ? std::numeric_limits<uint64_t>::max()
+                                    : (uint64_t) kb * 1024ull);
                 break;
             }
         }
@@ -827,12 +848,12 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
     uint64_t size = 0;
     for (const std::string& p : paths) {
         struct stat st{};
-        if (::stat(p.c_str(), &st) == 0 && (uint64_t) st.st_size > size) { size = (uint64_t) st.st_size; best = &p; }
+        if (::stat(p.c_str(), &st) == 0 && st.st_size > 0 && (uint64_t) st.st_size > size) { size = (uint64_t) st.st_size; best = &p; }
     }
     constexpr uint64_t kRegion = 1ull << 20;
     constexpr int kPerPass = 96, kRounds = 2;
     constexpr int kDirectThreads = 8, kCachedThreads = 3;
-    if (best == nullptr || size < 8ull * kPerPass * kRegion * 2) return false;
+    if (best == nullptr || size < 8ull * kPerPass * kRegion * 2 || size > (uint64_t) std::numeric_limits<size_t>::max()) return false;
     const int fd_d = ::open(best->c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     const int fd_b = ::open(best->c_str(), O_RDONLY | O_CLOEXEC);
     void* map = fd_b >= 0 ? mmap(nullptr, (size_t) size, PROT_READ, MAP_SHARED, fd_b, 0) : MAP_FAILED;
@@ -866,6 +887,7 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
     auto preadn = [&](uint8_t* dst, uint64_t off) {
         uint64_t done = 0;
         while (done < kRegion) {
+            if ((done & 4095ull) != 0) return false;   // O_DIRECT requires 4 KiB-aligned remainder
             const ssize_t r = ::pread(fd_d, dst + done, (size_t) (kRegion - done), (off_t) (off + done));
             if (r < 0) { if (errno == EINTR) continue; return false; }
             if (r == 0) return false;
@@ -879,9 +901,9 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
         for (int mode = 0; mode < 2 && ok; ++mode) {   // 0: direct, 1: cached
             std::vector<uint64_t> offs;
             if (!pick(offs)) { ok = false; break; }
-            std::atomic<size_t> next{0};
-            std::atomic<uint64_t> bytes{0};
-            std::atomic<int> failed{0};
+            alignas(64) std::atomic<size_t> next{0};
+            alignas(64) std::atomic<uint64_t> bytes{0};
+            alignas(64) std::atomic<int> failed{0};
             const auto t0 = std::chrono::steady_clock::now();
             const auto deadline = t0 + std::chrono::milliseconds(1500);
             std::vector<std::thread> th;
@@ -892,14 +914,14 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
                     if (mode == 0 && posix_memalign(&buf, 4096, kRegion) != 0) { failed = 1; return; }
                     volatile uint8_t sink = 0;
                     for (;;) {
-                        const size_t i = next.fetch_add(1);
+                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                         if (i >= offs.size() || std::chrono::steady_clock::now() > deadline) break;
                         if (mode == 0) {
-                            if (!preadn((uint8_t*) buf, offs[i])) { failed = 1; break; }
+                            if (!preadn((uint8_t*) buf, offs[i])) { failed.store(1, std::memory_order_relaxed); break; }
                         } else {
                             for (uint64_t pg = 0; pg < kRegion; pg += 4096) sink = (uint8_t) (sink + base[offs[i] + pg]);
                         }
-                        bytes.fetch_add(kRegion);
+                        bytes.fetch_add(kRegion, std::memory_order_relaxed);
                     }
                     std::free(buf);
                 });
@@ -983,7 +1005,10 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
     if (keepable && !old_rule && read_bytes > 0) {
         const char* pe = std::getenv("STRATA_FILE_TIER_PROBE");
         const uint64_t margin = 1ull << 30;
-        const double room = avail > arena_bytes + margin ? (double) (avail - arena_bytes - margin) : 0.0;
+        const double room = (arena_bytes <= std::numeric_limits<uint64_t>::max() - margin &&
+                             avail > arena_bytes + margin)
+                                ? (double) (avail - arena_bytes - margin)
+                                : 0.0;
         const double held = room / (double) read_bytes;
         if (!(pe != nullptr && pe[0] == '0') && held < 0.5) {
             double d = 0, c = 0;

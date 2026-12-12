@@ -48,16 +48,6 @@ namespace strata::kernels::hip_gfx1101_verify {
 // 1. PR #8737 Win11 HIP Guardrails & Opt-In Gate (default OFF)
 // ============================================================================
 
-inline bool env_eq(const char* name, const char* expect) noexcept {
-    const char* v = std::getenv(name);
-    return v != nullptr && std::strcmp(v, expect) == 0;
-}
-
-inline bool env_is_one(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
-
 inline bool env_is_nonzero(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
@@ -372,7 +362,13 @@ __device__ __forceinline__ double uniform_u01(uint64_t seed, uint64_t round_idx,
 // 4. Fused Small-Batch Q8_1 Activation Quantizer (N=2..5 in 1 launch)
 // ============================================================================
 
-__global__ void __launch_bounds__(256)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+#define STRATA_VERIFY_SB_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_VERIFY_SB_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+__global__ void STRATA_VERIFY_SB_LB(256, 4)
 quantize_q8_1_smallbatch_kernel(const float* __restrict__ X, VerifyBlockQ8_1* __restrict__ Y,
                                 int n_in, int n_tok) {
     const int blk_idx = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
@@ -410,10 +406,10 @@ quantize_q8_1_smallbatch_kernel(const float* __restrict__ X, VerifyBlockQ8_1* __
 // ============================================================================
 
 template <int N_TOK>
-__global__ void __launch_bounds__(256)
+__global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                            const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
-                           int n_in, int n_out, float global_scale) {
+                           int n_in, int n_out, int out_stride, float global_scale) {
     // 16 q8_1 blocks = 512 elements per tile; N_TOK <= 5 => <= 2880 B LDS
     __shared__ VerifyBlockQ8_1 sx[N_TOK][16];
 
@@ -512,17 +508,17 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
         const float y0 = w32_sum_f32(acc0[t]) * global_scale;
         const float y1 = w32_sum_f32(acc1[t]) * global_scale;
         if (lane == 0) {
-            if (r0_ok) Y[static_cast<std::size_t>(t) * n_out + row0]     = y0;
-            if (r1_ok) Y[static_cast<std::size_t>(t) * n_out + row0 + 1] = y1;
+            if (r0_ok) Y[static_cast<std::size_t>(t) * out_stride + row0]     = y0;
+            if (r1_ok) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
         }
     }
 }
 
 template <int N_TOK>
-__global__ void __launch_bounds__(256)
+__global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
                            const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
-                           int n_in, int n_out, float global_scale) {
+                           int n_in, int n_out, int out_stride, float global_scale) {
     // 8 q8_1 blocks = 256 elements per tile (4 items/block x 8 blocks = 32 lanes)
     __shared__ VerifyBlockQ8_1 sx[N_TOK][8];
 
@@ -587,15 +583,15 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
         const float y0 = w32_sum_f32(acc0[t]) * global_scale;
         const float y1 = w32_sum_f32(acc1[t]) * global_scale;
         if (lane == 0) {
-            if (r0_ok) Y[static_cast<std::size_t>(t) * n_out + row0]     = y0;
-            if (r1_ok) Y[static_cast<std::size_t>(t) * n_out + row0 + 1] = y1;
+            if (r0_ok) Y[static_cast<std::size_t>(t) * out_stride + row0]     = y0;
+            if (r1_ok) Y[static_cast<std::size_t>(t) * out_stride + row0 + 1] = y1;
         }
     }
 }
 
 // Q4Lite S8_K_PACKED (int8_t q[rows][K], float ep[rows][K/64]) with LDS q8_1 reuse + sudot4
 template <int N_TOK>
-__global__ void __launch_bounds__(256)
+__global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __restrict__ ep,
                                   const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                                   int n_in, int n_out, int out_stride) {
@@ -666,7 +662,7 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
 // Q4Lite S4_K_STRATA (134 B/256 weights: fp16 D, u8 u[4], 128 B nibbles, q = bits - 7.5)
 // Uses exact integer identity: (bits - 7.5) = 0.5 * (2*bits - 15) in int8 -> native sudot4!
 template <int N_TOK>
-__global__ void __launch_bounds__(256)
+__global__ void STRATA_VERIFY_SB_LB(256, 2)
 verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
                                   const VerifyBlockQ8_1* __restrict__ X, float* __restrict__ Y,
                                   int n_in, int n_out, int out_stride) {
@@ -708,7 +704,7 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
         auto run_row = [&](int r, float (&acc)[N_TOK]) {
             const uint8_t* sbp = W + static_cast<std::size_t>(r) * row_bytes + static_cast<std::size_t>(sb) * 134u;
             uint16_t d_bits;
-            std::memcpy(&d_bits, sbp, 2);
+            __builtin_memcpy(&d_bits, sbp, 2);
             const float eff_half = 0.5f * __half2float(__ushort_as_half(d_bits)) *
                                    (static_cast<float>(sbp[2 + g]) * (1.0f / 255.0f));
             // Load 4 nibble bytes covering weights [lane*8 .. lane*8 + 7]
@@ -721,8 +717,8 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
                 wq[2 * k + 1] = static_cast<int8_t>(static_cast<int>(b >> 4)    * 2 - 15);
             }
             int w0, w1;
-            std::memcpy(&w0, wq + 0, 4);
-            std::memcpy(&w1, wq + 4, 4);
+            __builtin_memcpy(&w0, wq + 0, 4);
+            __builtin_memcpy(&w1, wq + 4, 4);
 #pragma unroll
             for (int t = 0; t < N_TOK; ++t) {
                 const VerifyBlockQ8_1* bx = &sx[t][q8_b];
@@ -760,7 +756,7 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
 /// Quantize N in [2..5] FP32 activation rows to VerifyBlockQ8_1 in a single launch.
 inline bool launch_quantize_q8_1_smallbatch(const float* X_f32, VerifyBlockQ8_1* X_q8_1,
                                             int n_in, int n_tok, hipStream_t stream) {
-    if (!smallbatch_verify_enabled() || n_tok < 2 || n_tok > kMaxSmallBatchN || (n_in & 31) != 0) {
+    if (!smallbatch_verify_enabled() || !X_f32 || !X_q8_1 || n_in <= 0 || n_tok < 2 || n_tok > kMaxSmallBatchN || (n_in & 31) != 0) {
         return false;
     }
     const unsigned nb = static_cast<unsigned>(n_in >> 5);
@@ -780,9 +776,12 @@ inline bool launch_verify_mmvq_smallbatch(VerifyQuantType qtype,
                                           int n_in, int n_out, int n_tok,
                                           int out_stride, float global_scale,
                                           hipStream_t stream) {
-    if (!smallbatch_verify_enabled() || n_tok < 2 || n_tok > kMaxSmallBatchN || n_out <= 0) {
+    if (!smallbatch_verify_enabled() || !W_quant || !X_q8_1 || !Y || n_in <= 0 || n_out <= 0 ||
+        n_tok < 2 || n_tok > kMaxSmallBatchN) {
         return false;
     }
+    const int stride = (out_stride > 0) ? out_stride : n_out;
+    if (stride < n_out) return false;
     const unsigned blocks = static_cast<unsigned>((n_out + 15) / 16);  // 8 waves * 2 rows/wave
 
     auto dispatch = [&](auto tag) -> bool {
@@ -792,26 +791,26 @@ inline bool launch_verify_mmvq_smallbatch(VerifyQuantType qtype,
                 if ((n_in & 255) != 0) return false;
                 const std::size_t rb = static_cast<std::size_t>(n_in >> 8) * 144u;
                 detail::verify_mmvq_q4k_w32_kernel<NT><<<blocks, 256, 0, stream>>>(
-                    static_cast<const uint8_t*>(W_quant), rb, X_q8_1, Y, n_in, n_out, global_scale);
+                    static_cast<const uint8_t*>(W_quant), rb, X_q8_1, Y, n_in, n_out, stride, global_scale);
                 return true;
             }
             case VerifyQuantType::Q8_0: {
                 if ((n_in & 31) != 0) return false;
                 const std::size_t rb = static_cast<std::size_t>(n_in >> 5) * 34u;
                 detail::verify_mmvq_q80_w32_kernel<NT><<<blocks, 256, 0, stream>>>(
-                    static_cast<const uint8_t*>(W_quant), rb, X_q8_1, Y, n_in, n_out, global_scale);
+                    static_cast<const uint8_t*>(W_quant), rb, X_q8_1, Y, n_in, n_out, stride, global_scale);
                 return true;
             }
             case VerifyQuantType::S8_K_PACKED: {
                 if ((n_in & 255) != 0 || aux_scales == nullptr) return false;
                 detail::verify_mmvq_s8k_packed_w32_kernel<NT><<<blocks, 256, 0, stream>>>(
-                    static_cast<const int8_t*>(W_quant), aux_scales, X_q8_1, Y, n_in, n_out, out_stride);
+                    static_cast<const int8_t*>(W_quant), aux_scales, X_q8_1, Y, n_in, n_out, stride);
                 return true;
             }
             case VerifyQuantType::S4_K_STRATA: {
                 if ((n_in & 255) != 0) return false;
                 detail::verify_mmvq_s4k_strata_w32_kernel<NT><<<blocks, 256, 0, stream>>>(
-                    static_cast<const uint8_t*>(W_quant), X_q8_1, Y, n_in, n_out, out_stride);
+                    static_cast<const uint8_t*>(W_quant), X_q8_1, Y, n_in, n_out, stride);
                 return true;
             }
             default:
@@ -838,7 +837,7 @@ inline bool launch_verify_rejection_sampler(const float* target_logits,
                                             float tau,
                                             SpecVerifyResult* d_out,
                                             hipStream_t stream) {
-    if (!smallbatch_verify_enabled(tau) || N < 2 || N > kMaxSmallBatchN || V <= 0 || !d_out) {
+    if (!smallbatch_verify_enabled(tau) || !target_logits || !win_ids || N < 2 || N > kMaxSmallBatchN || V <= 0 || !d_out) {
         return false;
     }
     if (sp.temperature <= 0.0f) {
@@ -851,6 +850,7 @@ inline bool launch_verify_rejection_sampler(const float* target_logits,
     return true;
 }
 
+#undef STRATA_VERIFY_SB_LB
 #endif  // defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
 
 }  // namespace strata::kernels::hip_gfx1101_verify

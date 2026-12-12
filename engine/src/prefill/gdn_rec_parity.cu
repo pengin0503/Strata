@@ -22,7 +22,7 @@
 //                             fraction of a second (see native_grouped_parity); then both at 1 to 6 blocks per
 //                             SM, as on cards with more or fewer SMs (scale), and both with the engine's grids on
 //                             32 to all of this card's SMs, the others held by a sleeping kernel (fewer_sms)
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
+// Supports AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) and NVIDIA CUDA (sm_86 / sm_80+).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -42,6 +42,46 @@ namespace {
 
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gdn_rec_parity requires Wave32 (gfx1101)");
+#endif
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+using hipError_t = cudaError_t;
+using hipStream_t = cudaStream_t;
+using hipEvent_t = cudaEvent_t;
+using hipFuncAttributes = cudaFuncAttributes;
+#define hipSuccess cudaSuccess
+#define hipErrorNotSupported cudaErrorNotSupported
+#define hipErrorNotReady cudaErrorNotReady
+#define hipErrorNoDevice cudaErrorNoDevice
+#define hipStreamNonBlocking cudaStreamNonBlocking
+#define hipEventDisableTiming cudaEventDisableTiming
+#define hipMemcpyDeviceToHost cudaMemcpyDeviceToHost
+#define hipMemcpyHostToDevice cudaMemcpyHostToDevice
+#define hipMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
+#define hipFuncAttributeMaxDynamicSharedMemorySize cudaFuncAttributeMaxDynamicSharedMemorySize
+#define hipMalloc cudaMalloc
+#define hipFree cudaFree
+#define hipMemset cudaMemset
+#define hipMemsetAsync cudaMemsetAsync
+#define hipMemcpy cudaMemcpy
+#define hipMemcpyAsync cudaMemcpyAsync
+#define hipDeviceSynchronize cudaDeviceSynchronize
+#define hipStreamCreateWithFlags cudaStreamCreateWithFlags
+#define hipStreamDestroy cudaStreamDestroy
+#define hipStreamSynchronize cudaStreamSynchronize
+#define hipStreamQuery cudaStreamQuery
+#define hipStreamWaitEvent cudaStreamWaitEvent
+#define hipEventCreate cudaEventCreate
+#define hipEventCreateWithFlags cudaEventCreateWithFlags
+#define hipEventDestroy cudaEventDestroy
+#define hipEventRecord cudaEventRecord
+#define hipEventSynchronize cudaEventSynchronize
+#define hipEventElapsedTime cudaEventElapsedTime
+#define hipGetDevice cudaGetDevice
+#define hipGetLastError cudaGetLastError
+#define hipFuncSetAttribute cudaFuncSetAttribute
+#define hipFuncGetAttributes cudaFuncGetAttributes
+#define hipOccupancyMaxActiveBlocksPerMultiprocessor cudaOccupancyMaxActiveBlocksPerMultiprocessor
 #endif
 
 template <typename T> T* dalloc(size_t n) {
@@ -659,6 +699,10 @@ void fewer_sms(int64_t T) {
     const int sms = caps.sms, optin = caps.optin_smem, smem_sm = caps.smem_per_sm, reserved = caps.reserved_smem;
     for (const void* f : {(const void*) hold_sm, (const void*) land}) {
         ck(hipFuncSetAttribute(f, hipFuncAttributeMaxDynamicSharedMemorySize, optin), "shared memory");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        ck(cudaFuncSetAttribute(f, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared),
+           "carveout");
+#endif
     }
     // Loaded now rather than at a first launch: with lazy loading (CUDA 12's default) a kernel's first launch may wait
     // until the device is idle, and so for hold_sm, which waits for release_sms.
@@ -894,7 +938,11 @@ int main(int argc, char** argv) {
     }
     const GdnDevCaps& caps = gdn_dev_caps(0);
     if (!caps.valid) ck(hipErrorNoDevice, "device");
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     std::printf("gdn_rec_parity on %s (gfx%d%d, %d CUs)\n", caps.name, caps.major, caps.minor, caps.sms);
+#else
+    std::printf("gdn_rec_parity on %s (sm_%d%d)\n", caps.name, caps.major, caps.minor);
+#endif
     int fails = 0;
     if (do_self) {   // the tensor-core helpers alone (one warp each, any sm_80+ card; the device code below sm_80 traps)
         if (caps.major < 8) { std::printf("--selftest-frag: the tensor-core helpers need sm_80 or newer (skipped)\n"); return 77; }

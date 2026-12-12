@@ -21,6 +21,7 @@ void check(cudaError_t e, const char* what) {
 // A NaN pattern, not zero.  Zeros read from uninitialised memory are indistinguishable from real zeros in a
 // dequantized weight or a masked attention score, which is exactly the kind of wrong-but-plausible value the
 // Phase 1 harnesses kept catching.
+#if !defined(STRATA_GPU_METAL)
 __global__ __launch_bounds__(256) void poison_kernel_vec4(uint4* p, uint64_t n_vec4) {
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_vec4) p[i] = make_uint4(0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u);
@@ -30,6 +31,7 @@ __global__ __launch_bounds__(256) void poison_kernel_tail(uint32_t* p, uint64_t 
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_u32) p[i] = 0x7fc00000u;
 }
+#endif
 
 #if defined(STRATA_USE_HIP)
 #if !defined(STRATA_HIP_ARCHS)
@@ -184,7 +186,16 @@ std::string gpu_arch_problem(int ordinal) {
 }
 
 std::string device_code_error() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return "";   // gpu_arch_problem() checks the HIP architectures against STRATA_HIP_ARCHS, before this point
+#else
+    // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
+    cudaFuncAttributes a{};
+    const cudaError_t e = cudaFuncGetAttributes(&a, poison_kernel_vec4);
+    if (e == cudaSuccess) return {};
+    cudaGetLastError();
+    return cudaGetErrorString(e);
+#endif
 }
 
 DeviceInfo device_info(int ordinal) {
@@ -226,9 +237,31 @@ DeviceInfo device_info(int ordinal) {
     // supported arch is enforced by CMake; RUNNING on an older card is caught here, because a binary can be carried
     // to a machine with an older card and would otherwise silently take whatever path the driver chose.  The HIP
     // backend checks the card against the architectures the binary was compiled for (and wave32).
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_HIP_GFX906)
+    {
+        std::string arch(p.gcnArchName);
+        if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
+        d.arch = arch;
+    }
+    if (p.gcnArchName[0] != 0) d.name += std::string(" (") + p.gcnArchName + ")";
+#elif defined(STRATA_USE_HIP)
     d.arch = base_arch(p.gcnArchName);
     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
+#else
+    // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
+    // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    constexpr int kMinCc = 60;
+    const char* const kNeed = "6.0 or newer (this is the experimental Pascal / Volta build)";
+#else
+    constexpr int kMinCc = 75;
+    const char* const kNeed = "7.5 or newer (RTX 20 / 30 / 40 / 50 series)";
+#endif
+    if (d.cc_major * 10 + d.cc_minor < kMinCc) {
+        throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) +
+                            "." + std::to_string(d.cc_minor) + "; Strata needs compute capability " + kNeed,
+                        -1);
+    }
 #endif
     return d;
 }
@@ -240,26 +273,41 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
     // happens once, here, before anything depends on it.
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
-    if (poison_) {
-        const int threads = 256;
-        const uint64_t n_u32 = bytes / sizeof(uint32_t);
-        const uint64_t n_vec4 = n_u32 / 4;
-        const uint64_t tail = n_u32 - n_vec4 * 4;
-        const uint64_t max_blocks = 0x7FFFFFFFull;
-        if (n_vec4 > 0) {
-            const uint64_t blocks = (n_vec4 + threads - 1) / threads;
-            for (uint64_t b = 0; b < blocks; b += max_blocks) {
-                const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
-                poison_kernel_vec4<<<(unsigned) chunk, threads>>>((uint4*) base_ + b * threads, n_vec4 - b * threads);
-                check(cudaGetLastError(), "poison_kernel_vec4");
+    try {
+#if defined(STRATA_GPU_METAL)   // unified memory: the CPU writes the pattern through the allocation's CPU view
+        if (poison_) {
+            uint32_t* h = (uint32_t*) strata::gpu::host_view(base_);
+            for (uint64_t i = 0; i < bytes / sizeof(float); ++i) h[i] = 0x7fc00000u;
+        }
+#else
+        if (poison_) {
+            const int threads = 256;
+            const uint64_t n_u32 = bytes / sizeof(uint32_t);
+            const uint64_t n_vec4 = n_u32 / 4;
+            const uint64_t tail = n_u32 - n_vec4 * 4;
+            const uint64_t max_blocks = 0x7FFFFFFFull;
+            if (n_vec4 > 0) {
+                const uint64_t blocks = (n_vec4 + threads - 1) / threads;
+                for (uint64_t b = 0; b < blocks; b += max_blocks) {
+                    const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
+                    poison_kernel_vec4<<<(unsigned) chunk, threads>>>((uint4*) base_ + b * threads, n_vec4 - b * threads);
+                    check(cudaGetLastError(), "poison_kernel_vec4");
+                }
             }
+            if (tail > 0) {
+                poison_kernel_tail<<<1, (unsigned) tail>>>((uint32_t*) base_ + n_vec4 * 4, tail);
+                check(cudaGetLastError(), "poison_kernel_tail");
+            }
+            // Sync only the default stream (not cudaDeviceSynchronize) to avoid stalling non-blocking HIP streams.
+            check(cudaStreamSynchronize(nullptr), "poison sync");
         }
-        if (tail > 0) {
-            poison_kernel_tail<<<1, (unsigned) tail>>>((uint32_t*) base_ + n_vec4 * 4, tail);
-            check(cudaGetLastError(), "poison_kernel_tail");
+#endif
+    } catch (...) {
+        if (base_) {
+            (void) cudaFree(base_);
+            base_ = nullptr;
         }
-        // Sync only the default stream (not cudaDeviceSynchronize) to avoid stalling non-blocking HIP streams.
-        check(cudaStreamSynchronize(nullptr), "poison sync");
+        throw;
     }
 }
 

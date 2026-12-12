@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -27,27 +29,53 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+    *h = nullptr;
+    *d = nullptr;
+    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess || *h == nullptr) {
+        (void) cudaGetLastError();
+        *h = nullptr;
+        return false;
+    }
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess || *d == nullptr) {
+        (void) cudaFreeHost(*h);
+        (void) cudaGetLastError();
+        *h = nullptr;
+        *d = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool fread_full_eintr(void* dst, size_t n, std::FILE* f) {
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < n) {
+        errno = 0;
+        const size_t got = std::fread(out + done, 1, n - done, f);
+        done += got;
+        if (done == n) return true;
+        if (std::ferror(f) && errno == EINTR) {
+            std::clearerr(f);
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool df2_hip_graph_disabled() {
-    static const bool disabled = [] {
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
-        const char* v = std::getenv("STRATA_HIP_GRAPH");
-        return !(v != nullptr && v[0] == '1' && v[1] == '\0');
+    const char* v = std::getenv("STRATA_HIP_GRAPH");
+    return !(v != nullptr && v[0] == '1' && v[1] == '\0');
 #else
-        const char* v = std::getenv("STRATA_HIP_GRAPH");
-        return v != nullptr && v[0] == '0' && v[1] == '\0';
+    const char* v = std::getenv("STRATA_HIP_GRAPH");
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
 #endif
-    }();
-    return disabled;
 }
 
 bool df2_ring_stats_enabled() {
-    static const bool enabled = (std::getenv("STRATA_DF2_RING_STATS") != nullptr);
-    return enabled;
+    return std::getenv("STRATA_DF2_RING_STATS") != nullptr;
 }
 
 }  // namespace
@@ -223,6 +251,13 @@ struct Dflash2Drafter::CtxBatch {
 
     bool ensure_rb_host(size_t need_rows, size_t n_b, size_t nb32, std::string& err) {
         if (rb_hq != nullptr && rb_hd != nullptr && rb_hpos != nullptr && rb_hcap >= need_rows) return true;
+        constexpr size_t kMaxSz = (std::numeric_limits<size_t>::max)();
+        if (need_rows == 0 || (n_b > 0 && need_rows > kMaxSz / n_b) ||
+            (nb32 > 0 && need_rows > kMaxSz / (nb32 * sizeof(float))) ||
+            need_rows > kMaxSz / sizeof(int32_t)) {
+            err = "dflash2: ring rebuild host staging size overflow";
+            return false;
+        }
         free_rb_host();
         if (cudaHostAlloc((void**) &rb_hq, need_rows * n_b, cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**) &rb_hd, need_rows * nb32 * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
@@ -286,8 +321,16 @@ struct Dflash2Drafter::Prof {
 };
 
 void Dflash2Drafter::prof_free() {
-    delete prof_;
-    prof_ = nullptr;
+    if (prof_ != nullptr) {
+        if (device_ >= 0 && !prof_->ev.empty()) {
+            const OnDevice on_device(device_);
+            for (cudaEvent_t e : prof_->ev)
+                if (e != nullptr) (void) cudaEventDestroy(e);
+            prof_->ev.clear();
+        }
+        delete prof_;
+        prof_ = nullptr;
+    }
 }
 
 // STRATA_DF2_SKIP=attn,head,ctx,mlp,qkvo (measurement only): leaves those parts out of the round, so the graph's GPU time without them can be read
@@ -298,9 +341,16 @@ static bool skip_part(const char* what) {
 
 void Dflash2Drafter::stamp(const char* name) {
     if (!prof_) return;
-    cudaEvent_t e;
-    cudaEventCreate(&e);
-    cudaEventRecord(e, cs_);
+    cudaEvent_t e = nullptr;
+    if (cudaEventCreate(&e) != cudaSuccess || e == nullptr) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (cudaEventRecord(e, cs_) != cudaSuccess) {
+        (void) cudaEventDestroy(e);
+        (void) cudaGetLastError();
+        return;
+    }
     prof_->ev.push_back(e);
     prof_->name.push_back(name);
 }
@@ -342,10 +392,11 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
     uint32_t hdr[3];
-    if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "dflash2: " + path + " is not a DF2P v1 pack"; return false; }
+    if (!fread_full_eintr(hdr, sizeof(hdr), f) || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "dflash2: " + path + " is not a DF2P v1 pack"; return false; }
+    if (hdr[2] == 0 || hdr[2] > (64u << 20)) { err = "dflash2: invalid pack index size"; return false; }
     std::string index(hdr[2], ' ');
-    if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "dflash2: the pack's index is cut short"; return false; }
-    const long data_off = 12 + (long) hdr[2];
+    if (!fread_full_eintr(index.data(), hdr[2], f)) { err = "dflash2: the pack's index is cut short"; return false; }
+    const uint64_t data_off = 12ULL + (uint64_t) hdr[2];
     uint64_t total = 0;
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -374,15 +425,25 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
                 for (const char* q = c; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
             }
         } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2, &v3, &v4) == 6) {
+            if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) {
+                err = "dflash2: negative tensor metadata in pack index";
+                return false;
+            }
+            const uint64_t uoff = (uint64_t) v3, ubytes = (uint64_t) v4;
+            if (uoff > (std::numeric_limits<uint64_t>::max)() - ubytes) {
+                err = "dflash2: tensor offset/size overflow in pack index";
+                return false;
+            }
             Tensor t;
-            t.name = a; t.dtype = b; t.rows = v1; t.cols = v2; t.off = (uint64_t) v3; t.bytes = (uint64_t) v4;
+            t.name = a; t.dtype = b; t.rows = v1; t.cols = v2; t.off = uoff; t.bytes = ubytes;
             tensors_.push_back(t);
             total = std::max(total, t.off + t.bytes);
         }
     }
     const bool shape_flash_next = (NH_ == 32 && NKV_ == 8 && N_ == 2560);
     const bool shape_qwen4      = (NH_ == 16 && NKV_ == 2 && N_ == 2048);
-    if (tensors_.empty() || (!shape_flash_next && !shape_qwen4) || HD_ != 128 || rank_ != 256 || L_ > 8 || window_ + 16 > kRing) {
+    if (tensors_.empty() || (!shape_flash_next && !shape_qwen4) || HD_ != 128 || rank_ != 256 ||
+        L_ <= 0 || L_ > 8 || group_ <= 0 || (N_ % group_ != 0) || I_ <= 0 || window_ < 0 || window_ + 16 > kRing) {
         err = "dflash2: the pack's shape is not a supported drafter (expected Flash-Next 32/8/2560 or Qwen4 16/2/2048)";
         return false;
     }
@@ -395,12 +456,19 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
     for (const Tensor& t : tensors_) {
+        if (t.off > (std::numeric_limits<uint64_t>::max)() - data_off) {
+            err = "dflash2: tensor file offset overflow";
+            return false;
+        }
+        const uint64_t file_off = data_off + t.off;
 #if defined(_WIN32)
-        _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
+        if (file_off > (uint64_t) (std::numeric_limits<long long>::max)() ||
+            _fseeki64(f, (long long) file_off, SEEK_SET) != 0) { err = "dflash2: pack seek failed"; return false; }
 #else
-        fseeko(f, data_off + (off_t) t.off, SEEK_SET);
+        if (file_off > (uint64_t) (std::numeric_limits<off_t>::max)() ||
+            fseeko(f, (off_t) file_off, SEEK_SET) != 0) { err = "dflash2: pack seek failed"; return false; }
 #endif
-        if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
+        if (!fread_full_eintr(stage.data(), (size_t) t.bytes, f)) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
@@ -443,7 +511,8 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         err = "dflash2: stream";
         return false;
     }
-    for (auto& e : ev_hs_) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+    for (auto& e : ev_hs_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "dflash2: events";
         return false;
@@ -454,9 +523,13 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     static const bool timing_on = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e && e[0] == '1'; }();
     if (prof_on) prof_ = new Prof();
     if (timing_on) {
-        timing_ = true;
-        cudaEventCreate(&ev_a_);
-        cudaEventCreate(&ev_b_);
+        if (cudaEventCreate(&ev_a_) == cudaSuccess && cudaEventCreate(&ev_b_) == cudaSuccess) {
+            timing_ = true;
+        } else {
+            if (ev_a_) { (void) cudaEventDestroy(ev_a_); ev_a_ = nullptr; }
+            if (ev_b_) { (void) cudaEventDestroy(ev_b_); ev_b_ = nullptr; }
+            (void) cudaGetLastError();
+        }
     }
     return true;
 }
@@ -516,14 +589,23 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
         } else {
+            if (vocab.size() > (std::numeric_limits<size_t>::max)() / 4) { err = "dflash2: draft vocabulary size overflow"; return false; }
             if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+            if (cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaFree(dvocab_);
+                dvocab_ = nullptr;
+                err = "dflash2: draft vocabulary upload failed";
+                return false;
+            }
             vram_ += vocab.size() * 4;
-            cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         }
     }
-    if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (n_dvocab_ <= 0 || (n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
+    if ((uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) { err = "dflash2: draft logits size overflow"; return false; }
+    if (!logits_) {
+        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+        vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    }
     bound_ = true;
     return true;
 }
@@ -556,7 +638,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             std::fseek(vf, 0, SEEK_SET);
             if (size >= 4 && size % 4 == 0) {
                 vocab.resize((size_t) size / 4);
-                if (std::fread(vocab.data(), 4, vocab.size(), vf) != vocab.size()) vocab.clear();
+                if (!fread_full_eintr(vocab.data(), vocab.size() * 4, vf)) vocab.clear();
             }
             std::fclose(vf);
         }
@@ -574,34 +656,54 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty() && head_device >= 0 && head_device != device_) {
         // the head is on another card: gather the subset's rows there, copy them over once
-        const size_t bytes = (size_t) ((int64_t) vocab.size() * row_bytes);
+        if (row_bytes <= 0 || vocab.size() > (std::numeric_limits<size_t>::max)() / (size_t) row_bytes) {
+            err = "dflash2: draft head size overflow";
+            return false;
+        }
+        const size_t bytes = vocab.size() * (size_t) row_bytes;
         uint8_t* tmp = nullptr;
         int32_t* dv = nullptr;
         {
             const OnDevice on_head(head_device);
             if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
-                if (dv) cudaFree(dv);
+                if (dv) (void) cudaFree(dv);
                 err = "dflash2: the draft vocabulary's head rows do not fit on the head's card";
                 return false;
             }
-            cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
-            kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), tmp, nullptr);
-            cudaDeviceSynchronize();
-            cudaFree(dv);
+            const cudaError_t ce1 = cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+            if (ce1 == cudaSuccess) {
+                kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), tmp, nullptr);
+            }
+            const cudaError_t ce2 = (ce1 == cudaSuccess) ? cudaDeviceSynchronize() : ce1;
+            (void) cudaFree(dv);
+            if (ce2 != cudaSuccess) {
+                (void) cudaFree(tmp);
+                err = std::string("dflash2: head row gather failed on head device: ") + cudaGetErrorString(ce2);
+                return false;
+            }
         }
         if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
-            { const OnDevice on_head(head_device); cudaFree(tmp); }
+            { const OnDevice on_head(head_device); (void) cudaFree(tmp); }
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
         const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
-        { const OnDevice on_head(head_device); cudaFree(tmp); }
-        if (pe != cudaSuccess) { err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
+        { const OnDevice on_head(head_device); (void) cudaFree(tmp); }
+        if (pe != cudaSuccess) {
+            (void) cudaFree(dhead_);
+            dhead_ = nullptr;
+            err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe);
+            return false;
+        }
         vram_ += bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty() && head->is_split()) {
-        const size_t bytes = (size_t) ((int64_t) vocab.size() * row_bytes);
+        if (row_bytes <= 0 || vocab.size() > (std::numeric_limits<size_t>::max)() / (size_t) row_bytes) {
+            err = "dflash2: draft head size overflow";
+            return false;
+        }
+        const size_t bytes = vocab.size() * (size_t) row_bytes;
         if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
@@ -615,17 +717,30 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty()) {
+        if (row_bytes <= 0 || vocab.size() > (std::numeric_limits<size_t>::max)() / (size_t) row_bytes) {
+            err = "dflash2: draft head size overflow";
+            return false;
+        }
+        const size_t bytes = vocab.size() * (size_t) row_bytes;
         int32_t* dv = nullptr;
-        if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
-            if (dv) cudaFree(dv);
+        if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
+            if (dv) (void) cudaFree(dv);
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
-        cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
-        kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
-        cudaDeviceSynchronize();
-        cudaFree(dv);
-        vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);
+        const cudaError_t ce1 = cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+        if (ce1 == cudaSuccess) {
+            kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
+        }
+        const cudaError_t ce2 = (ce1 == cudaSuccess) ? cudaDeviceSynchronize() : ce1;
+        (void) cudaFree(dv);
+        if (ce2 != cudaSuccess) {
+            (void) cudaFree(dhead_);
+            dhead_ = nullptr;
+            err = std::string("dflash2: head row gather failed: ") + cudaGetErrorString(ce2);
+            return false;
+        }
+        vram_ += (uint64_t) bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }

@@ -24,7 +24,7 @@ namespace {
 // in 3 of 5 runs on that PC (with --adapt-swaps 0).  Unset: nothing here runs.
 void advise_mapped_experts(void* view, size_t bytes, const std::string& path, int fd = -1) {
 #if defined(__linux__)
-    static const bool on = [] {
+    const bool on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
         return v != nullptr && v[0] == '1';
     }();
@@ -51,9 +51,13 @@ void advise_mapped_experts(void* view, size_t bytes, const std::string& path, in
 namespace {
 /// Bytes of [p, p + n) whose pages are in the page cache (mincore, page-granular); 0 when the call fails.
 uint64_t resident_in(const uint8_t* p, uint64_t n) {
-    if (n == 0) return 0;
+    if (p == nullptr || n == 0) return 0;
+    const uintptr_t base_addr = (uintptr_t) p;
+    if (n > (uint64_t) (std::numeric_limits<uintptr_t>::max() - base_addr) ||
+        base_addr + (uintptr_t) n > std::numeric_limits<uintptr_t>::max() - 4095u) return 0;
     static thread_local std::vector<unsigned char> vec;
-    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, e = ((uintptr_t) p + (uintptr_t) n + 4095) & ~(uintptr_t) 4095;
+    const uintptr_t a = base_addr & ~(uintptr_t) 4095, e = (base_addr + (uintptr_t) n + 4095u) & ~(uintptr_t) 4095;
+    if (e <= a) return 0;
     vec.resize((size_t) ((e - a) / 4096));
     if (mincore((void*) a, (size_t) (e - a), vec.data()) != 0) return 0;
     uint64_t pages = 0;
@@ -62,8 +66,10 @@ uint64_t resident_in(const uint8_t* p, uint64_t n) {
 }
 /// A cheap residency probe: the first, last and two inner pages; the bytes of the range when all four are cached, else 0.
 uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
-    if (n == 0) return 0;
-    const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, e = ((uintptr_t) p + (uintptr_t) n - 1) & ~(uintptr_t) 4095;
+    if (p == nullptr || n == 0) return 0;
+    const uintptr_t base_addr = (uintptr_t) p;
+    if (n - 1 > (uint64_t) (std::numeric_limits<uintptr_t>::max() - base_addr)) return 0;
+    const uintptr_t a = base_addr & ~(uintptr_t) 4095, e = (base_addr + (uintptr_t) (n - 1)) & ~(uintptr_t) 4095;
     const uintptr_t pages = (e - a) / 4096;
     const uintptr_t at[4] = {a, a + (pages / 3) * 4096, a + (pages * 2 / 3) * 4096, e};
     uintptr_t prev = ~uintptr_t{0};
@@ -78,6 +84,9 @@ uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
 bool resident_sampled_n(const uint8_t* p, uint64_t n) { return resident_sampled(p, n) >= n; }
 /// The whole range with pread (a short read continues); false on an error or an end of file.
 bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
+    if (fd < 0 || (dst == nullptr && n > 0)) return false;
+    if (off > (uint64_t) std::numeric_limits<off_t>::max() ||
+        n > (uint64_t) std::numeric_limits<off_t>::max() - off) return false;
     uint64_t done = 0;
     while (done < n) {
         const ssize_t r = ::pread(fd, dst + done, (size_t) (n - done), (off_t) (off + done));
@@ -99,7 +108,9 @@ int FileExpertSource::spans(int64_t layer, int64_t expert, Span* out) const {
             const size_t i = (size_t) (3 * layer + r);
             const uint64_t per = role_bytes_[i];
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * per);
+            if (role_file_[i] < 0) return 0;
             const size_t f = (size_t) role_file_[i];
+            if (f >= maps_.size() || maps_[f].closed || p < maps_[f].base) return 0;
             out[r] = {p, per, f < io_fds_.size() ? io_fds_[f] : -1, (uint64_t) (p - maps_[f].base), at};
             at += per;
         }
@@ -397,16 +408,21 @@ void FileExpertSource::io_worker() {
                     cap = 0;
                     constexpr size_t kHuge = 2u << 20;
                     const size_t align = need >= kHuge ? kHuge : 4096u;
+                    if (need > std::numeric_limits<size_t>::max() - (align - 1)) return false;
                     const size_t sz = (need + align - 1) & ~(align - 1);
+                    size_t alloc_sz = sz;
+                    bool huge_ok = (align >= kHuge);
                     void* p = nullptr;
                     if (posix_memalign(&p, align, sz) != 0) {
                         p = nullptr;
-                        if (posix_memalign(&p, 4096u, (need + 4095u) & ~size_t(4095)) != 0) return false;
+                        huge_ok = false;
+                        alloc_sz = (need + 4095u) & ~size_t(4095);
+                        if (posix_memalign(&p, 4096u, alloc_sz) != 0) return false;
                     }
                     ptr = static_cast<uint8_t*>(p);
-                    cap = sz;
+                    cap = alloc_sz;
 #if defined(MADV_HUGEPAGE)
-                    if (sz >= kHuge) (void) madvise(ptr, sz, MADV_HUGEPAGE);
+                    if (huge_ok && alloc_sz >= kHuge) (void) madvise(ptr, alloc_sz, MADV_HUGEPAGE);
 #endif
                     return true;
                 }

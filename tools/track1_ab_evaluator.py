@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -68,13 +70,10 @@ def compute_efficiency(
         return {"tok_j": None, "jpy_per_1m_tok": None}
     if tok_f <= 0.0 or pwr_f <= 0.0 or jpy_f <= 0.0:
         return {"tok_j": None, "jpy_per_1m_tok": None}
-    tok_per_s = tok_f
-    avg_power_w = pwr_f
-    jpy_per_kwh = jpy_f
 
-    tok_j = tok_per_s / avg_power_w
+    tok_j = tok_f / pwr_f
     # 1 kWh = 3.6e6 J -> cost per 1M tokens = (1e6 / tok_j) / 3.6e6 * jpy_per_kwh
-    jpy_per_1m_tok = (jpy_per_kwh / 3.6) / tok_j
+    jpy_per_1m_tok = (jpy_f / 3.6) / tok_j
     return {
         "tok_j": round(tok_j, 4),
         "jpy_per_1m_tok": round(jpy_per_1m_tok, 2),
@@ -165,14 +164,17 @@ def evaluate_record(
             reject_reasons.append(f"zero_ssd_violation_{field}={val}")
 
     # 4. Provisional cumulative delta_kld <= 0.01 vs fixed all-OFF exact reference
+    eff_max_kld = _safe_finite_float(max_delta_kld)
+    if eff_max_kld is None or eff_max_kld < 0.0:
+        eff_max_kld = MAX_DELTA_KLD
     delta_kld = _extract_delta_kld(record)
     kld_ok = True
     if delta_kld is None or not math.isfinite(delta_kld):
         kld_ok = False
         block_reasons.append("missing_cumulative_delta_kld")
-    elif delta_kld > max_delta_kld:
+    elif delta_kld > eff_max_kld:
         kld_ok = False
-        reject_reasons.append(f"cumulative_delta_kld={delta_kld:.5f}>{max_delta_kld}")
+        reject_reasons.append(f"cumulative_delta_kld={delta_kld:.5f}>{eff_max_kld}")
 
     # 5. 256K --kv q4_0 Needle 3/3 requirement (blocks 4K KLD extrapolation)
     needle_ok = True
@@ -294,7 +296,7 @@ def evaluate_record(
             "avg_w": round(avg_w, 1) if avg_w is not None else None,
             "tok_j": tok_j,
             "jpy_1m": jpy_1m,
-            "jpy_kwh": jpy_per_kwh if math.isfinite(jpy_per_kwh) else ELECTRICITY_JPY_PER_KWH,
+            "jpy_kwh": jpy_per_kwh if (_safe_finite_float(jpy_per_kwh) is not None and jpy_per_kwh > 0.0) else ELECTRICITY_JPY_PER_KWH,
             "needle": needle_summary,
         },
     }
@@ -308,6 +310,11 @@ def evaluate_suite(
     jpy_per_kwh: float = ELECTRICITY_JPY_PER_KWH,
 ) -> dict[str, Any]:
     """Evaluate a list of Track 1 arms and aggregate into a compact v1.4.0 summary."""
+    eff_jpy_kwh = (
+        jpy_per_kwh
+        if (_safe_finite_float(jpy_per_kwh) is not None and jpy_per_kwh > 0.0)
+        else ELECTRICITY_JPY_PER_KWH
+    )
     if not records:
         return {
             "schema": SCHEMA_NAME,
@@ -315,7 +322,7 @@ def evaluate_suite(
             "track": "track1",
             "verdict": "BLOCKED",
             "reasons": ["empty_arm_list"],
-            "jpy_kwh": jpy_per_kwh,
+            "jpy_kwh": eff_jpy_kwh,
             "arms": [],
         }
 
@@ -362,7 +369,7 @@ def evaluate_suite(
         "track": "track1",
         "verdict": overall,
         "reasons": reasons[:6],
-        "jpy_kwh": jpy_per_kwh,
+        "jpy_kwh": eff_jpy_kwh,
         "arms": compact_arms,
     }
 
@@ -544,7 +551,21 @@ def main(argv: list[str] | None = None) -> int:
 
     compact = format_compact_json(summary)
     if args.output:
-        Path(args.output).write_text(compact + "\n", encoding="utf-8")
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".track1_ab_", suffix=".tmp", dir=str(out_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(compact + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, out_path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
     else:
         print(compact)
     return 0

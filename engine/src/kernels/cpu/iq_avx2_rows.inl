@@ -405,6 +405,7 @@ STRATA_ROWS_FN inline void wide_prep(const block_q8_K* y, int nb, uint8_t* u) {
 
 template <int TY> STRATA_ROWS_FN
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    if (T <= 0 || r0 >= r1 || n < 0) return;
     // tokens in tiles of kTile and rows in groups of kRows: a tile's activation slice of one block (kTile * 256 B) and the group's
     // accumulators (kRows * kTile * 32 B) stay in L1 while the group's rows go past, the tile's whole activation in L2
 #ifndef STRATA_WIDE_TILE
@@ -415,9 +416,10 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
 #endif
     constexpr int kTile = STRATA_WIDE_TILE, kRows = STRATA_WIDE_ROWS;
     const int nb = n / QK_K;
+    const size_t u_stride = (size_t) nb * 256u;
     static thread_local AlignedScratch<uint8_t> ubuf;
     static thread_local AlignedScratch<float> accb;
-    uint8_t* uptr = ubuf.ensure((size_t) (T < kTile ? T : kTile) * n);
+    uint8_t* uptr = u_stride > 0 ? ubuf.ensure((size_t) (T < kTile ? T : kTile) * u_stride) : nullptr;
     float* aptr = accb.ensure((size_t) kRows * kTile * 8);
     const __m256i one8 = _mm256_set1_epi8(1);
     const int pf = prefetch_distance();
@@ -426,7 +428,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
         const block_q8_K* y[kTile];
         for (int t = 0; t < tt; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            wide_prep(y[t], nb, uptr + (size_t) t * n);
+            if (u_stride > 0) wide_prep(y[t], nb, uptr + (size_t) t * u_stride);
         }
         for (int rg = r0; rg < r1; rg += kRows) {
             const int rr = r1 - rg < kRows ? r1 - rg : kRows;
@@ -450,8 +452,8 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                     const float dx = h2f(u16(blk));
                     float* accq = aptr + (size_t) q * tt * 8;
                     for (int t = 0; t < tt; ++t) {
-                        const uint8_t* u = uptr + (size_t) t * n + (size_t) i * 256;
-                        if (t + 1 < tt) _mm_prefetch((const char*) (u + n), _MM_HINT_T0);
+                        const uint8_t* u = uptr + (size_t) t * u_stride + (size_t) i * 256;
+                        if (t + 1 < tt) _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
                         __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
                         for (int k = 0; k < 8; k += 2) {
                             a0 = madd_add(a0, _mm256_maddubs_epi16(_mm256_load_si256((const __m256i*) (u + 32 * k)), w8[k]), sc[k]);
@@ -474,13 +476,16 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
 // (maddubs(1, q8), made once per tile).  Two float accumulators a (row, token), ggml's sum d*sumi1 and sum d*sumi2.
 STRATA_ROWS_FN
 void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    if (T <= 0 || r0 >= r1 || n < 0) return;
     constexpr int kTile = STRATA_WIDE_TILE, kRows = STRATA_WIDE_ROWS;
     const int nb = n / QK_K;
+    const size_t u_stride = (size_t) nb * 256u;
+    const size_t p_stride = (size_t) nb * 128u;
     static thread_local AlignedScratch<uint8_t> ubuf;
     static thread_local AlignedScratch<int16_t> pbuf;
     static thread_local AlignedScratch<float> accb;
-    uint8_t* uptr = ubuf.ensure((size_t) (T < kTile ? T : kTile) * n);
-    int16_t* pptr = pbuf.ensure((size_t) (T < kTile ? T : kTile) * n);
+    uint8_t* uptr = u_stride > 0 ? ubuf.ensure((size_t) (T < kTile ? T : kTile) * u_stride) : nullptr;
+    int16_t* pptr = p_stride > 0 ? pbuf.ensure((size_t) (T < kTile ? T : kTile) * p_stride) : nullptr;
     float* aptr = accb.ensure((size_t) kRows * kTile * 16);
     const __m256i one8 = _mm256_set1_epi8(1);
     const __m256i mask = _mm256_set1_epi16(0x7);
@@ -495,8 +500,10 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
         const block_q8_K* y[kTile];
         for (int t = 0; t < tt; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            wide_prep(y[t], nb, uptr + (size_t) t * n);
-            iq1m_pre_build(y[t], nb, pptr + (size_t) t * n);
+            if (u_stride > 0) {
+                wide_prep(y[t], nb, uptr + (size_t) t * u_stride);
+                iq1m_pre_build(y[t], nb, pptr + (size_t) t * p_stride);
+            }
         }
         for (int rg = r0; rg < r1; rg += kRows) {
             const int rr = r1 - rg < kRows ? r1 - rg : kRows;
@@ -542,11 +549,11 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
                     const float dx = h2f(d16);
                     float* accq = aptr + (size_t) q * tt * 16;
                     for (int t = 0; t < tt; ++t) {
-                        const uint8_t* u = uptr + (size_t) t * n + (size_t) i * 256;
-                        const int16_t* pp = pptr + (size_t) t * n + (size_t) i * 128;
+                        const uint8_t* u = uptr + (size_t) t * u_stride + (size_t) i * 256;
+                        const int16_t* pp = pptr + (size_t) t * p_stride + (size_t) i * 128;
                         if (t + 1 < tt) {
-                            _mm_prefetch((const char*) (u + n), _MM_HINT_T0);
-                            _mm_prefetch((const char*) (pp + n), _MM_HINT_T0);
+                            _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
+                            _mm_prefetch((const char*) (pp + p_stride), _MM_HINT_T0);
                         }
                         __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
                         __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
@@ -577,6 +584,7 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -585,13 +593,18 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
         case 5: gu_rows<TY, 5, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 6: gu_rows<TY, 6, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 7: gu_rows<TY, 7, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 8: gu_rows<TY, 8, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            gu_rows_nt<TY, EX>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
+        } break;
     }
 }
 
 template <int TY, bool EX> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     if constexpr (EX) {
         if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
             if constexpr (TY == 29) dot_rows_wide_iq1m(w, row_bytes, n, act, nt, out, r0, r1);
@@ -689,6 +702,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
 
 STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, int nt,
                              float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: iq4nl_rows<1>(w, row_bytes, n, y, out, r0, r1); break;
         case 2: iq4nl_rows<2>(w, row_bytes, n, y, out, r0, r1); break;

@@ -1,5 +1,5 @@
 // Included by q36_engine.cu inside struct Engine.
-// RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, ROCm 10.2 / HIP) hybrid & graph execution.
+// Hybrid & graph execution (supports both RX 7800 XT gfx1101 HIP and CUDA sm_86+).
     // ---- the hybrid mode
     const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
 
@@ -85,8 +85,13 @@
         // would be a second copy of the same rows.  The check is here so a future caller cannot hand it one.
         if (T > hybrid_t) {
             if (peer_prompt_refusals++ == 0)
+#if defined(STRATA_USE_HIP)
                 std::fprintf(stderr, "strata-q36: a prompt chunk (%d rows, layer %zu) was offered to the tier on HIP%d: "
                              "kept on card 0 (the tier serves decode only)\n", T, li, P.device);
+#else
+                std::fprintf(stderr, "strata-q36: a prompt chunk (%d rows, layer %zu) was offered to the tier on CUDA%d: "
+                             "kept on card 0 (the tier serves decode only)\n", T, li, P.device);
+#endif
             return 0;
         }
         const auto& g = m->g;
@@ -508,7 +513,18 @@
             const cudaError_t ec = cudaStreamEndCapture(st, &graph);
             const cudaError_t ei = (ec == cudaSuccess && graph != nullptr) ? cudaGraphInstantiate(&gx, graph, 0) : ec;
             if (graph != nullptr) (void) cudaGraphDestroy(graph);
-            if (ei != cudaSuccess) CK(ei);
+            if (ei != cudaSuccess) {
+                if (strata::core::volta_forever_active()) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "strata-q36: CUDA Graph instantiate returned %s under volta-forever "
+                                         "(sm_70 512-thread graph limit); running stream launches\n",
+                                 cudaGetErrorString(ei));
+                    use_graph = false;
+                    body();
+                    return;
+                }
+                CK(ei);
+            }
         }
         CK(cudaGraphLaunch(gx, st));
     }

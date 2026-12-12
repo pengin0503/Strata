@@ -4,7 +4,7 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { tuningDir } from './platform-paths.mjs';
 import { resolvePython } from './python-resolver.mjs';
@@ -31,8 +31,10 @@ export function createTurnSubsystem(ctx) {
     store,
     hub,
     models,
+    monitor,
     serving,
     native,
+    agentTools,
     modelProviders,
     visionProbe,
     cognitiveMemoryStore,
@@ -187,8 +189,9 @@ for the choice being made.`,
   const extra = [];
   skillFolders.clear();
   for (const [dir, source, prefix] of [[CREATED_SKILLS, 'created', 'my-'], [join(WORKSPACE, 'skills'), 'workspace', 'ws-']]) {
-    if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
-    for (const name of readdirSync(dir)) {
+    let entries = [];
+    try { if (!existsSync(dir) || !statSync(dir).isDirectory()) continue; entries = readdirSync(dir); } catch { continue; }
+    for (const name of entries) {
       const full = join(dir, name);
       try { if (!statSync(full).isDirectory()) continue; } catch { continue; }
       let text = '', sizeKb = 1;
@@ -275,7 +278,7 @@ function readableCandidates(root = WORKSPACE, depth = 3) {
       if (out.length > 60) return;
       if (e.name.startsWith('.') || e.name === 'node_modules') continue;
       const full = join(dir, e.name);
-      const rel = full.slice(root.length + 1);
+      const rel = relative(root, full);
       if (e.isDirectory()) walk(full, at + 1);
       else if (/\.(md|txt|json|ts|tsx|mjs|js|css)$/.test(e.name)) out.push(rel);
     }
@@ -358,7 +361,7 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     return result;
   } catch (err) {
     const refusedPicture = images.length && /HTTP [45]\d\d/.test(String(err.message)) ? ' If this model does not read pictures, turn off "Read pictures with this model" in Settings → Models (edit this connection), or choose a model that does.' : '';
-    const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : err.name === 'TimeoutError' ? 'The model API timed out. Try again.' : err.message + refusedPicture;
+    const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : err?.name === 'TimeoutError' ? 'The model API timed out. Try again.' : (err?.message ?? String(err)) + refusedPicture;
     if (entry) serving.finish(entry.id, { durationMs: Date.now() - started, error: message });
     onFrame({ type: 'error', message, requestId: entry?.id });
     return { error: message };
@@ -398,7 +401,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
   }
   const started = Date.now();
   // A turn the engine is serving must be visible to the rest of the host (Serving, unload guards).
-  const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel: () => { void getAgent().stop(chatId); } }) : null;
+  const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: (Array.isArray(instance.gpus) ? instance.gpus : []).map(String), cancel: () => { void Promise.resolve(getAgent().stop(chatId)).catch(() => {}); } }) : null;
   if (entry) serving.mark(entry.id, { state: 'generating' });
   const settle = (tokensOut, error) => {
     if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
@@ -435,7 +438,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
       : researchLine ? await getAgent().researchCommand({ ...turnOptions, line: researchLine[1] ?? '' })
       : planLine ? await getAgent().planCommand({ ...turnOptions, line: planLine[1] ?? '' })
       : goalLine ? await getAgent().goalCommand({ ...turnOptions, line: goalLine[1] ?? '' }) : await getAgent().runTurn(turnOptions);
-    if (result?.detached) void result.ended.then(r => settle(r?.tokensOut ?? null, r?.failure ? 'The agent turn failed.' : undefined), () => settle(null));
+    if (result?.detached) void Promise.resolve(result.ended).then(r => settle(r?.tokensOut ?? null, r?.failure ? 'The agent turn failed.' : undefined), () => settle(null));
     else settle(result?.tokensOut ?? null, result?.error ? 'The agent turn failed.' : undefined);
   } catch (err) {
     const plain = plainTurnFailure(err);
@@ -448,8 +451,8 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController(),nativeCombined=combineAbortSignals(signal?[signal,cancel.signal]:[cancel.signal]);
-    const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(state.skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}finally{nativeCombined.cleanup();}
+    const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:(Array.isArray(instance.gpus)?instance.gpus:[]).map(String),cancel:()=>cancel.abort()});
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(state.skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[thinkKey]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[thinkKey]??(thinkKey==='xhigh'?'high':thinkKey));const safeBudget=Number.isFinite(thinkingBudget)&&thinkingBudget>0?Math.floor(thinkingBudget):0;const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(state.skillState,message,workspaceId),history:historyWithSkills(state.skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(safeBudget>0&&thinkKey!=='off'?{reasoning_budget_tokens:safeBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:nativeCombined.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){const msg=e?.message??String(e);serving.finish(entry.id,{durationMs:Date.now()-started,error:msg});onFrame({type:'error',message:msg,requestId:entry.id});return {error:msg};}finally{nativeCombined.cleanup();}
   }
   runtimeState();
   let instance;
@@ -486,7 +489,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       const modelMonitor=models.REAL?monitor:{
         progressOutput:()=>{},
         beginReading:(total)=>getRuntimeModels().update(instance.id,{phase:'reading',prompt:{done:0,total,pct:0}}),
-        progressReading:(done)=>{const total=getRuntimeModels().state().instances.find(i=>i.id===instance.id)?.prompt.total??0;getRuntimeModels().update(instance.id,{prompt:{done,total,pct:total?done/total*100:0}});},
+        progressReading:(done)=>{const total=getRuntimeModels().state().instances.find(i=>i.id===instance.id)?.prompt?.total??0;const safeDone=Number.isFinite(done)?done:0;const pct=Number.isFinite(total)&&total>0?(safeDone/total)*100:0;getRuntimeModels().update(instance.id,{prompt:{done:safeDone,total,pct}});},
         beginGenerating:()=>getRuntimeModels().update(instance.id,{phase:'generating'}),
         beginThinking:()=>getRuntimeModels().update(instance.id,{phase:'thinking'}),
       };
@@ -533,7 +536,9 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
           tokensOut: result.tokensOut,
           durationMs: Date.now() - started,
         });
-        getRuntimeModels().update(instance.id,{phase:'idle',outputTps:result.tps??0,promptTps:result.promptTps??0,context:{usedTokens:(result.tokensIn??0)+(result.tokensOut??0),maxTokens:contextMax,pct:((result.tokensIn??0)+(result.tokensOut??0))/contextMax*100}});
+        const usedTokens=(Number.isFinite(result.tokensIn)?result.tokensIn:0)+(Number.isFinite(result.tokensOut)?result.tokensOut:0);
+        const safeContextMax=Number.isFinite(contextMax)&&contextMax>0?contextMax:0;
+        getRuntimeModels().update(instance.id,{phase:'idle',outputTps:Number.isFinite(result.tps)?result.tps:0,promptTps:Number.isFinite(result.promptTps)?result.promptTps:0,context:{usedTokens,maxTokens:safeContextMax,pct:safeContextMax>0?(usedTokens/safeContextMax)*100:0}});
         if(models.REAL)monitor.record({
           tokensIn: result.tokensIn,
           tokensOut: result.tokensOut,
@@ -552,7 +557,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
     });
     return result;
   } catch (err) {
-    const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : err.message;
+    const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : (err?.message ?? String(err));
     serving.finish(entry.id, { durationMs: Date.now() - started, error: message });
     onFrame({ type: 'error', message, requestId: entry.id });
     return { error: message };
@@ -610,16 +615,19 @@ function dropTrial(id, timer) {
 function watchTrial(id) {
   const trial = trials.get(id);
   if (!trial) return;
+  if (trial.timer) clearInterval(trial.timer);
   const timer = setInterval(() => {
-    const run = getTimeskip().status(id);
-    // The run's record is gone (its folder was deleted, or another program removed it): the trial is over, so it
-    // goes with everything keyed on its id - clearing only the timer left the entry, the chat's pointer and the
-    // model choice held until the host restarted.
-    if (!run) { dropTrial(id, timer); return; }
-    const activity = trialActivity(run);
-    const key = JSON.stringify([run.phase, activity]);
-    if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
-    if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+    try {
+      const run = getTimeskip().status(id);
+      // The run's record is gone (its folder was deleted, or another program removed it): the trial is over, so it
+      // goes with everything keyed on its id - clearing only the timer left the entry, the chat's pointer and the
+      // model choice held until the host restarted.
+      if (!run) { dropTrial(id, timer); return; }
+      const activity = trialActivity(run);
+      const key = JSON.stringify([run.phase, activity]);
+      if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
+      if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+    } catch { /* avoid uncaught timer error */ }
   }, 2000);
   timer.unref?.();
   trial.timer = timer;
@@ -655,29 +663,42 @@ function createTuning({ repoRoot, python, pythonArgs = [], env = process.env } =
     return new Promise((resolve) => {
       let settled = false;
       let killTimer = null;
+      const clearKillTimer = () => {
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      };
       const done = (value) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutTimer);
-        if (killTimer) clearTimeout(killTimer);
         resolve(value);
       };
-      const child = spawn(python, [...pythonArgs, cli, ...args, '--output', 'json'], {
-        cwd: repoRoot, windowsHide: true, env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', STRATA_TUNE_DIR: stateDir() },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      const timeoutTimer = setTimeout(() => {
+      const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60_000;
+      let child;
+      let timeoutTimer = null;
+      try {
+        child = spawn(python, [...pythonArgs, cli, ...args, '--output', 'json'], {
+          cwd: repoRoot, windowsHide: true, env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', STRATA_TUNE_DIR: stateDir() },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (e) {
+        done({ ok: false, error: e?.message ?? String(e) });
+        return;
+      }
+      timeoutTimer = setTimeout(() => {
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 3000);
-        killTimer.unref?.();
+        if (child.exitCode == null && child.signalCode == null && !killTimer) {
+          killTimer = setTimeout(() => { killTimer = null; try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 3000);
+          killTimer.unref?.();
+        }
         done({ ok: false, code: -1, error: 'Tuning CLI timed out.' });
-      }, timeoutMs);
+      }, safeTimeoutMs);
       timeoutTimer.unref?.();
       let out = '', err = '';
-      child.stdout.on('data', (b) => { out += b.toString(); });
-      child.stderr.on('data', (b) => { err += b.toString(); });
-      child.on('error', (e) => done({ ok: false, error: e.message }));
-      child.on('close', (code) => {
+      child.stdout.on('data', (b) => { if (out.length <= 4_000_000) out += b.toString(); });
+      child.stderr.on('data', (b) => { err += b.toString(); if (err.length > 200_000) err = err.slice(-100_000); });
+      child.once('exit', clearKillTimer);
+      child.on('error', (e) => { clearKillTimer(); done({ ok: false, error: e.message }); });
+      child.on('close', (code) => { clearKillTimer();
         const parsed = safeParseJsonObject(out.trim().split('\n').filter(Boolean).pop() ?? '');
         if (!parsed) return done({ ok: false, code, error: err.trim() || out.trim() || `exit ${code}` });
         done({ ok: Boolean(parsed.ok), code, envelope: parsed });

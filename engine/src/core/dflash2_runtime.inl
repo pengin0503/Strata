@@ -1,6 +1,7 @@
 // src/core/dflash2_runtime.inl - included inside namespace strata::core by dflash2.cpp.
 
 void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd) {
+    if (names.size() == 0 || names.size() > 3 || outs.size() < names.size()) return;
     kernels::Df2Mat mats[3];
     int n = 0, n_in = 0;
     auto o = outs.begin();
@@ -166,8 +167,14 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         return false;
     }
     cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_[n], cs_);
-    cudaStreamSynchronize(cs_);
+    const cudaError_t ue = cudaGraphUpload(exec_[n], cs_);
+    const cudaError_t se = (ue == cudaSuccess) ? cudaStreamSynchronize(cs_) : ue;
+    if (se != cudaSuccess) {
+        (void) cudaGraphExecDestroy(exec_[n]);
+        exec_[n] = nullptr;
+        err = std::string("dflash2: capture upload/sync: ") + cudaGetErrorString(se);
+        return false;
+    }
     return true;
 }
 
@@ -188,8 +195,14 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
-    if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (n_dvocab_ <= 0 || (uint64_t) n_dvocab_ > (std::numeric_limits<size_t>::max)() / ((uint64_t) kDrafts * 4ULL)) {
+        err = "dflash2: invalid draft vocabulary size";
+        return false;
+    }
+    if (!logits_) {
+        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
+        vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    }
     bound_ = true;
     return true;
 }
@@ -210,7 +223,15 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
 }
 
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
+    if (pos0 < 0 || n <= 0 || taps_.empty() || N_ <= 0) {
+        err = "dflash2: invalid defer_rows arguments";
+        return nullptr;
+    }
     if (dpend_ == nullptr) {
+        if (taps_.size() > (std::numeric_limits<size_t>::max)() / ((size_t) kRing2048 * (size_t) N_ * 4)) {
+            err = "dflash2: deferred-rows buffer size overflow";
+            return nullptr;
+        }
         const OnDevice on_device(device_);
         if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -231,7 +252,7 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_device(device_);
     const size_t row = taps_.size() * (size_t) N_;
-    int64_t from = std::max<int64_t>(dpend_lo_, upto - 2047);
+    int64_t from = std::max<int64_t>(0, std::max<int64_t>(dpend_lo_, upto - 2047));
     upto = std::min<int64_t>(upto, dpend_hi_);
     int64_t replayed = 0;
     while (from < upto) {
@@ -276,6 +297,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (taps == nullptr) { err = "dflash2: null taps pointer"; return false; }
     if (prof_ != nullptr || df2_hip_graph_disabled()) { graph_taps_ = taps; return true; }   // no graphs on STRATA_HIP_GRAPH=0
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -288,6 +310,8 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
 }
 
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    if (n <= 0) return true;
+    if (taps == nullptr || pos0 < 0) { err = "dflash2: invalid context arguments"; return false; }
     if (!context_wait(err)) return false;
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
@@ -383,6 +407,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
     if (n < 1 || n > kRows) { err = "dflash2: context_async rows out of range"; return false; }
+    if (taps == nullptr || pos0 < 0) { err = "dflash2: invalid context_async arguments"; return false; }
     if (!context_wait(err)) return false;   // h_meta_ is read by the queued copy: the previous call must be done
     const OnDevice on_device(device_);
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
@@ -412,6 +437,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
 
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (taps == nullptr || pos0 < 0) { err = "dflash2: invalid draft_launch arguments"; return false; }
     if (!context_wait(err)) return false;
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
@@ -459,6 +485,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
 
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
     if (!launched_) { err = "dflash2: draft_finish without draft_launch"; return false; }
+    if (drafts == nullptr) { err = "dflash2: null drafts output buffer"; return false; }
     launched_ = false;
     const OnDevice on_device(device_);
     const int n_new = launch_n_;

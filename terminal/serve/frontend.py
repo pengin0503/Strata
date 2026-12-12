@@ -2436,7 +2436,7 @@ class OutputParser:
                     self.ss = "between"
                     continue
                 # an undecided </parameter> (-2) is held from its start, like a tag still arriving
-                safe = min(k for k in (rest.find(c) for c in closers) if k >= 0) if end == -2 \
+                safe = min((k for k in (rest.find(c) for c in closers) if k >= 0), default=0) if end == -2 \
                     else len(rest) - self._hold(rest, closers)
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1

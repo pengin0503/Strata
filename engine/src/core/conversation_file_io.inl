@@ -162,9 +162,9 @@ public:
             return false;
         }
         LARGE_INTEGER s{};
-        if (!GetFileSizeEx(h_, &s)) {
+        if (!GetFileSizeEx(h_, &s) || s.QuadPart < 0) {
             const DWORD c_ = GetLastError();
-            kind_ = win_kind(c_); error_ = last_error(c_);
+            kind_ = win_kind(c_); error_ = s.QuadPart < 0 ? std::string("invalid file size") : last_error(c_);
             close_quietly();
             return false;
         }
@@ -259,7 +259,7 @@ public:
     bool create_temp(RawFile& f, std::string& error) {
         for (int attempt = 0; attempt < 8; ++attempt) {
             std::wstring name;
-            wide(temp_name(leaf_), name);
+            if (!wide(temp_name(leaf_), name)) { error = "session file: temporary name conversion failed"; return false; }
             temp_ = prefix_ + name;
             if (f.create_new(temp_)) { own_ = true; return true; }
             if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) break;
@@ -370,6 +370,11 @@ public:
             close_quietly();
             return false;
         }
+        if (st.st_size < 0) {
+            refused_ = true; error_ = "invalid file size";
+            close_quietly();
+            return false;
+        }
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
@@ -401,8 +406,8 @@ public:
             close_quietly();
             return false;
         }
-        if (!S_ISREG(st.st_mode)) {
-            error_ = "not a regular file";
+        if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+            error_ = st.st_size < 0 ? "invalid file size" : "not a regular file";
             close_quietly();
             return false;
         }
@@ -450,7 +455,13 @@ public:
         }
     }
     bool read_at(uint64_t offset, uint8_t* p, size_t n) {
+        if (n && p == nullptr) { kind_ = SessionError::io; error_ = "null read buffer"; return false; }
         while (n) {
+            if (offset > (uint64_t) std::numeric_limits<off_t>::max()) {
+                kind_ = SessionError::io;
+                error_ = "file offset overflow";
+                return false;
+            }
             const ssize_t r = ::pread(fd_, p, n, (off_t) offset);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) {
@@ -464,6 +475,11 @@ public:
         return true;
     }
     bool truncate(uint64_t n) {
+        if (n > (uint64_t) std::numeric_limits<off_t>::max()) {
+            kind_ = SessionError::storage;
+            error_ = "file size overflow";
+            return false;
+        }
         for (;;) {
             if (::ftruncate(fd_, (off_t) n) == 0) return true;
             if (errno == EINTR) continue;
@@ -616,7 +632,9 @@ bool free_space(const std::string& path, uint64_t& out) {
         if (errno == EINTR) continue;
         return false;
     }
-    out = (uint64_t) s.f_bavail * (uint64_t) s.f_frsize;
+    const uint64_t blk = s.f_frsize ? (uint64_t) s.f_frsize : (uint64_t) s.f_bsize;
+    const uint64_t avail = (uint64_t) s.f_bavail;
+    out = (blk && avail > UINT64_MAX / blk) ? UINT64_MAX : avail * blk;
     return true;
 }
 #endif
@@ -633,7 +651,7 @@ public:
     SessionError kind() const { return buf_ ? (fault_ ? fault_kind_ : f_.kind()) : SessionError::memory; }
     // room in the block for in-place production (avoids a staging copy)
     uint8_t* span(size_t& room) { room = cap_ - used_; return buf_.get() + used_; }
-    bool commit(size_t n) { used_ += n; total_ += n; return used_ < cap_ || drain(); }
+    bool commit(size_t n) { if (n > cap_ - used_) return false; used_ += n; total_ += n; return used_ < cap_ || drain(); }
     bool write(const void* p, size_t n) {
         const uint8_t* s = static_cast<const uint8_t*>(p);
         while (n) {
@@ -690,7 +708,11 @@ public:
     explicit FileSource(RawFile& f, uint64_t expected_bytes = kBlock)
         : cap_(aligned_buf_size(expected_bytes)), buf_(aligned_block(cap_)), f_(f) {}
     bool ok() const { return buf_ != nullptr; }
-    std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
+    std::string error() const {
+        if (!buf_) return "out of memory for the read buffer";
+        if (eof_ && f_.error().empty()) return "unexpected end of file";
+        return f_.error();
+    }
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
     bool read(void* p, size_t n) {
         uint8_t* d = static_cast<uint8_t*>(p);
@@ -717,6 +739,7 @@ private:
         const uint64_t before = total_;
         total_ += have_;
         if (progress && total_ > before) (*progress)(total_, expected);
+        if (have_ == 0) eof_ = true;
         return have_ > 0;
     }
     size_t cap_ = kBlock;
@@ -724,4 +747,5 @@ private:
     RawFile& f_;
     size_t at_ = 0, have_ = 0;
     uint64_t total_ = 0;
+    bool eof_ = false;
 };

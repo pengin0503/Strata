@@ -192,6 +192,16 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
         // the copy fills their buffers).  Without a slot: the image's join as before, no layer tokens.
         const uint64_t slot = conversation_park_slot_tag();
+        struct ParkTokGuard {
+            uint64_t slot;
+            bool armed = true;
+            ~ParkTokGuard() {
+                if (armed) {
+                    conversation_park_join();
+                    conversation_park_slot_release(slot);
+                }
+            }
+        } tok_guard{slot};
         auto tok = std::shared_ptr<void>(&kPendingSentinel, [slot](void*) {
             conversation_park_join();
             conversation_park_slot_release(slot);
@@ -199,6 +209,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         captured.pending = tok;
         if (slot != 0)
             for (auto& k : captured.kv) k.pending = tok;
+        tok_guard.armed = false;
     }
     image = std::move(captured);
     return true;
@@ -336,6 +347,7 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
                                             SavedConversation& outgoing, const ConversationView& active,
                                             SessionState& ss, const ModelGeometry& g, size_t block_bytes,
                                             const std::function<bool(size_t, size_t)>& ready, std::string& error) {
+    if (!block_bytes) return ConversationSwap::unavailable;
     bool written = false;
     try {
         conversation_checkpoint_join(nullptr);

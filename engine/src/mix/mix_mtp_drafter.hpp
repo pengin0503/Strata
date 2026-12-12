@@ -142,6 +142,9 @@ struct MixMtpDrafter {
     static uint16_t f32_to_bf16(float f) {
         uint32_t u = 0;
         std::memcpy(&u, &f, sizeof(uint32_t));
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            return static_cast<uint16_t>((u >> 16) | 0x0040u);  // quiet NaN, avoid Inf overflow
+        }
         return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
     }
 
@@ -378,6 +381,11 @@ struct MixMtpDrafter {
                 for (int i = 0; i < c.I_moe; ++i) sxd[i] = 0x3C00;  // fp16 1.0
                 const size_t dn_b = static_cast<size_t>(c.D) * c.I_moe / 256 * strata::q4lite::sk_bytes(en.dn_code_id);
                 const size_t body_len = static_cast<size_t>(en.dn_offset) + dn_b;
+                if (en.body_offset > raw.size() || body_len > raw.size() - en.body_offset ||
+                    sx + body_len > static_cast<size_t>(desc[e].body_bytes)) {
+                    err = "MTP expert body_offset/body_len out of bounds";
+                    return false;
+                }
                 std::memcpy(dst + sx, raw.data() + en.body_offset, body_len);
                 const size_t payload_b = sx + body_len;
                 const size_t pad_b = static_cast<size_t>(desc[e].body_bytes) - payload_b;
@@ -581,7 +589,7 @@ struct MixMtpDrafter {
     }
 
     void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
-        if (!d_A || !d_B || rank <= 0 || rank > 64 || eff_scale == 0.0f) return;
+        if (!d_A || !d_B || rank <= 0 || rank > 64 || !std::isfinite(eff_scale) || eff_scale == 0.0f) return;
         const char* env_ml = std::getenv("STRATA_MTP_LORA");
         if (env_ml && std::atoi(env_ml) == 0) return;
         if (d_lora_z) {
@@ -844,6 +852,7 @@ struct MixMtpDrafter {
     }
 
     int step(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, bool want_next) {
+        if (!loaded || !target || !d_R || !host_toks || n <= 0 || n > kMaxN) return -1;
         bool nohead_force_sync = false;
         enqueue_step_common(d_R, host_toks, n, pos0, commit_kv, want_next, nohead_force_sync);
         if (!want_next) {
@@ -859,6 +868,7 @@ struct MixMtpDrafter {
 
     // Wave 19: Fused draft step + single logits D2H + single stream sync (eliminates argmax D2H + double sync).
     void step_logits(const float* d_R, const int32_t* host_toks, int n, int pos0, bool commit_kv, float* h_logits_out) {
+        if (!loaded || !target || !d_R || !host_toks || !h_logits_out || n <= 0 || n > kMaxN) return;
         bool nohead_force_sync = false;
         enqueue_step_common(d_R, host_toks, n, pos0, commit_kv, /*want_next=*/true, nohead_force_sync);
         const int rows = logits_vocab_size();
@@ -875,6 +885,7 @@ struct MixMtpDrafter {
         return (use_frspec_48k && !h_fr_ids.empty()) ? h_fr_ids.data() : nullptr;
     }
     void copy_logits_sync(float* h_out) const {
+        if (!h_out || !d_lg) return;
         const int rows = logits_vocab_size();
         check(hipMemcpyAsync(h_out, d_lg, static_cast<size_t>(rows) * sizeof(float), hipMemcpyDeviceToHost, stream),
               "mtp logits d2h");

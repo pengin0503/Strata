@@ -123,7 +123,7 @@ bool iq4nl_reference_ok() {
 }
 
 bool iq512_reference_ok(int type) {
-    static std::atomic<int> fast[32]{};
+    alignas(64) static std::atomic<int> fast[32]{};
     if (type >= 0 && type < 32) {
         const int cached = fast[type].load(std::memory_order_acquire);
         if (cached != 0) return cached == 2;
@@ -164,7 +164,7 @@ bool iq512_reference_ok(int type) {
 
 bool x512_one_ok(int type) {
     if (type <= 0 || type >= 32) return false;
-    static std::atomic<int> fast[32]{};
+    alignas(64) static std::atomic<int> fast[32]{};
     const int cached = fast[type].load(std::memory_order_acquire);
     if (cached != 0) return cached > 0;
     static std::mutex mu;
@@ -202,7 +202,7 @@ bool x512_one_ok(int type) {
 
 bool iq512f_ok(int type) {
     if (type <= 0 || type >= 32) return false;
-    static std::atomic<int> fast[32]{};
+    alignas(64) static std::atomic<int> fast[32]{};
     const int cached = fast[type].load(std::memory_order_acquire);
     if (cached != 0) return cached > 0;
     static std::mutex mu;
@@ -277,7 +277,7 @@ void init_once() {
 }
 
 // Consolidated immutable env + CPU ISA configuration (single guard check on all hot paths).
-struct NativeExpertCfg {
+struct alignas(64) NativeExpertCfg {
     bool cpu_vnni = false;
     bool cpu_avx512 = false;
     bool cpu_avx2 = false;
@@ -390,7 +390,7 @@ bool kq512_supported(int type) noexcept { return type == 12 || type == 7 || type
 namespace {
 
 bool kq512_ok(int type) {
-    static std::atomic<int> fast[32]{};
+    alignas(64) static std::atomic<int> fast[32]{};
     if (type >= 0 && type < 32) {
         const int cached = fast[type].load(std::memory_order_acquire);
         if (cached != 0) return cached == 2;
@@ -509,6 +509,7 @@ void ActDump::act_dump_flush() {
 }
 
 void act_dump_record(int layer, int kind, const float* v, int64_t n) {
+    if (!v || n <= 0) return;
     ActDump& d = act_dump();
     if (std::find(d.layers.begin(), d.layers.end(), layer) == d.layers.end()) return;
     std::lock_guard<std::mutex> lk(d.mu);
@@ -517,6 +518,8 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
         a.n = n;
         a.sq.assign((size_t) n, 0.0);
         if (d.cov) a.cov.assign((size_t) n * (size_t) n, 0.0);
+    } else if (a.n != n) {
+        return;
     }
     double* __restrict__ sq = a.sq.data();
     const float* __restrict__ vp = v;
@@ -591,9 +594,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: " STRATA_POOL_LIB " cannot quantize an activation for this layer";
         return false;
     }
-    if ((tq_g ? n_embd % kTqBlock : n_embd % blck_size_of(gu_type)) ||
-        (tq_d ? n_ff % kTqBlock : n_ff % blck_size_of(d_type)) ||
-        n_embd % blck_size_of(vdt_g) || n_ff % blck_size_of(vdt_d)) {
+    const int64_t gu_blk = tq_g ? kTqBlock : blck_size_of(gu_type);
+    const int64_t d_blk = tq_d ? kTqBlock : blck_size_of(d_type);
+    const int64_t vg_blk = blck_size_of(vdt_g);
+    const int64_t vd_blk = blck_size_of(vdt_d);
+    if (gu_blk <= 0 || d_blk <= 0 || vg_blk <= 0 || vd_blk <= 0 ||
+        (n_embd % gu_blk) != 0 || (n_ff % d_blk) != 0 ||
+        (n_embd % vg_blk) != 0 || (n_ff % vd_blk) != 0) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
@@ -639,7 +646,9 @@ namespace {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                          int r0, int r1) {
-    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || f.n_embd <= 0) return;
+    if (!blob || !act || !ff || nt <= 0 || f.n_embd <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     const NativeExpertCfg& cfg = native_cfg();
     const int mt_min = cfg.iq3s_mt1 && f.gu_type == 21 ? 1 : cfg.iq_mt_min;
     if (cfg.exact_one && nt == 1 && nt < mt_min && cfg.avx2 && !cfg.cpu_avx512 &&
@@ -675,6 +684,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             iq512x_rows(f.gu_type, g_base, f.gu_row, n1, act, 1, gp, 0, cnt);
             if (c0 + 64 < r1) {
                 row_prefetch_line(blob + (size_t) (c0 + 64) * f.gu_row, 1);
+                row_prefetch_line(blob + f.up_off + (size_t) (c0 + 64) * f.gu_row, 1);
             }
             iq512x_rows(f.gu_type, u_base, f.gu_row, n1, act, 1, up, 0, cnt);
             float* const dst_row = ff[0] + c0;
@@ -759,7 +769,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             ? strata::quant::dot_x4_kernel((strata::quant::Type) f.gu_type, strata::quant::Arith::Avx2)
             : nullptr;
 #endif
-    const int pf_rows = cfg.row_pf_bytes > 0 ? (int) ((size_t) (cfg.row_pf_bytes + (int) f.gu_row - 1) / f.gu_row) : 0;
+    const int pf_rows = (cfg.row_pf_bytes > 0 && f.gu_row > 0)
+                            ? (int) (((size_t) cfg.row_pf_bytes + f.gu_row - 1) / f.gu_row)
+                            : 0;
     const int pf_hint = cfg.row_pf_hint;
     if (pf_rows > 0 && cfg.row_pf_prologue != 0)
         for (int k = 0; k < pf_rows && r0 + k < r1; ++k) {
@@ -809,7 +821,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                            int r0, int r1) {
-    if (!blob || !hq || !out || nt <= 0 || r0 >= r1 || f.n_ff <= 0) return;
+    if (!blob || !hq || !out || nt <= 0 || f.n_ff <= 0) return;
+    if (r0 < 0) r0 = 0;
+    if (r0 >= r1) return;
     const NativeExpertCfg& cfg = native_cfg();
     if (tq_rows_own(f.d_type)) {
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
@@ -870,7 +884,9 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             ? strata::quant::dot_x4_kernel((strata::quant::Type) f.d_type, strata::quant::Arith::Avx2)
             : nullptr;
 #endif
-    const int pf_rows = cfg.row_pf_bytes > 0 ? (int) ((size_t) (cfg.row_pf_bytes + (int) f.d_row - 1) / f.d_row) : 0;
+    const int pf_rows = (cfg.row_pf_bytes > 0 && f.d_row > 0)
+                            ? (int) (((size_t) cfg.row_pf_bytes + f.d_row - 1) / f.d_row)
+                            : 0;
     const int pf_hint = cfg.row_pf_hint;
     if (pf_rows > 0 && cfg.row_pf_prologue != 0)
         for (int k = 0; k < pf_rows && r0 + k < r1; ++k)

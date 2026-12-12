@@ -23,7 +23,13 @@ struct MtpProf {
         on = e != nullptr && e[0] == '1';
         if (!on || d != nullptr) return;
         if (cudaMalloc((void**) &d, (size_t) kMpSlots * kMpGraphs * 8) != cudaSuccess) { on = false; d = nullptr; (void) cudaGetLastError(); return; }
-        cudaMemset(d, 0, (size_t) kMpSlots * kMpGraphs * 8);
+        if (cudaMemset(d, 0, (size_t) kMpSlots * kMpGraphs * 8) != cudaSuccess) {
+            (void) cudaFree(d);
+            d = nullptr;
+            on = false;
+            (void) cudaGetLastError();
+            return;
+        }
         h.assign((size_t) kMpSlots * kMpGraphs, 0);
     }
     void stamp(int i, cudaStream_t cs) const {
@@ -31,7 +37,10 @@ struct MtpProf {
     }
     void collect(int n_steps_run) {   // after the round's sync: the round graph and steps 1..n_steps_run-1
         if (!on || d == nullptr) return;
-        cudaMemcpy(h.data(), d, h.size() * 8, cudaMemcpyDeviceToHost);
+        if (cudaMemcpy(h.data(), d, h.size() * 8, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
         for (int gi = 0; gi < n_steps_run && gi < kMpGraphs; ++gi) {
             const unsigned long long* s = h.data() + (size_t) gi * kMpSlots;
             const int k = gi == 0 ? 0 : 1;
@@ -66,17 +75,18 @@ struct MtpProf {
 };
 MtpProf g_mp;
 
-// STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on ROCm HIP Linux)
+// STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on ROCm HIP Linux and CUDA)
 void mtp_list_nodes(cudaGraph_t graph, const char* what) {
+#if defined(STRATA_USE_HIP)
     if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
     size_t nn = 0;
-    hipGraphGetNodes(graph, nullptr, &nn);
+    if (hipGraphGetNodes(graph, nullptr, &nn) != hipSuccess) return;
     std::vector<hipGraphNode_t> nodes(nn);
-    hipGraphGetNodes(graph, nodes.data(), &nn);
+    if (nn > 0 && hipGraphGetNodes(graph, nodes.data(), &nn) != hipSuccess) return;
     std::vector<std::pair<std::string, int>> kinds;
     for (hipGraphNode_t nd : nodes) {
         hipGraphNodeType ty{};
-        hipGraphNodeGetType(nd, &ty);
+        if (hipGraphNodeGetType(nd, &ty) != hipSuccess) continue;
         std::string name = "type" + std::to_string((int) ty);
         if (ty == hipGraphNodeTypeKernel) {
             hipKernelNodeParams kp{};
@@ -93,11 +103,48 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
     for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
     std::fprintf(stderr, "\n");
+#elif !defined(STRATA_GPU_METAL)
+    if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
+    size_t nn = 0;
+    if (cudaGraphGetNodes(graph, nullptr, &nn) != cudaSuccess) return;
+    std::vector<cudaGraphNode_t> nodes(nn);
+    if (nn > 0 && cudaGraphGetNodes(graph, nodes.data(), &nn) != cudaSuccess) return;
+    std::vector<std::pair<std::string, int>> kinds;
+    for (cudaGraphNode_t nd : nodes) {
+        cudaGraphNodeType ty{};
+        if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess) continue;
+        std::string name = "type" + std::to_string((int) ty);
+        if (ty == cudaGraphNodeTypeKernel) {
+            cudaKernelNodeParams kp{};
+            if (cudaGraphKernelNodeGetParams(nd, &kp) == cudaSuccess && kp.func != nullptr) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+                const char* fn = nullptr;
+                if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn != nullptr) name = fn;
+#endif
+            }
+        } else if (ty == cudaGraphNodeTypeMemcpy) {
+            name = "memcpy";
+        } else if (ty == cudaGraphNodeTypeMemset) {
+            name = "memset";
+        }
+        bool found = false;
+        for (auto& k : kinds)
+            if (k.first == name) { ++k.second; found = true; break; }
+        if (!found) kinds.push_back({name, 1});
+    }
+    std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
+    for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
+    std::fprintf(stderr, "\n");
+#else
+    (void) graph;
+    (void) what;
+#endif
 }
 
 bool mtp_qfuse_hc_on() {
     // Only STRATA_QFUSE_HC (evaluated dynamically): gfx1101 keeps separate quantize unless explicitly enabled.
     if (const char* v = std::getenv("STRATA_QFUSE_HC")) return std::atoi(v) != 0;
+#if defined(STRATA_USE_HIP)
     static std::atomic<int> per_dev[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -109,6 +156,9 @@ bool mtp_qfuse_hc_on() {
         per_dev[dev].store(st, std::memory_order_relaxed);
     }
     return st == 2;
+#else
+    return false;
+#endif
 }
 
 bool mtp_head_mix_multi_on() {
@@ -127,6 +177,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
 
 bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
+    if (g_ == nullptr || wt_ == nullptr || T < 1 || T > kFusedGrMaxT || row0 < 0) {
+        err = "mtp: record_front arguments out of range";
+        return false;
+    }
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
@@ -146,6 +200,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
             ne->gather_dev(tok_, T, emb_, cs);
         } else {
+            if (we->code_bits <= 0 || we->code_bits > 8 || (8 / we->code_bits) == 0 || we->group_elems <= 0) {
+                err = "mtp: invalid token_embd quantization parameters";
+                return false;
+            }
             const auto* codes = (const uint8_t*) we->data;
             const auto* scales = (const float*) (codes + we->codes_bytes);
             const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
@@ -171,15 +229,19 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
+            const float* w_attn_norm = f32("attn_hyper_connection.hc_norm.weight");
+            const uint16_t* w_attn_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+            const uint16_t* w_attn_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+            const uint16_t* w_attn_inj = bf16("attn_hyper_connection.block_inject_weight.weight");
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
-                fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
-                fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
-                fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
-                fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+                fa[t].w_norm = w_attn_norm;
+                fa[t].w_down = w_attn_down;
+                fa[t].w_up = w_attn_up;
+                fa[t].w_inject = w_attn_inj;
+                fa[t].eps = EPS; fa[t].lo = lo_ + (size_t) t * (size_t) g.hc_lr; fa[t].rs = rs_ + (size_t) t * (size_t) HC;
+                fa[t].inject_out = inj_ + (size_t) t * (size_t) HC; fa[t].mixed = mixed_ + (size_t) t * (size_t) N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
@@ -203,7 +265,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         } else {
             native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
             for (int t = 0; t < T; ++t) {
-                float* kc = kcur_ + t * NKV * HD;
+                float* kc = kcur_ + (size_t) t * (size_t) NKV * (size_t) HD;
                 if (native_rope_enabled()) native_rope_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, rope_scaling(), pos + t * NH, cs);
                 else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
             }
@@ -248,6 +310,10 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
 
 bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
+    if (g_ == nullptr || ss_ == nullptr || wt_ == nullptr || step_row < 0) {
+        err = "mtp: record_rest arguments out of range";
+        return false;
+    }
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -447,6 +513,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         g_mp.stamp(13, cs);
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
+        if (!sub && head_ == nullptr) { err = "mtp: head weights missing"; return false; }
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);

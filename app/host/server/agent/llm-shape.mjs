@@ -21,6 +21,7 @@ const NATIVE_AGENT_COMPLETION_FLOOR = 1024;
 const MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024;
 /** The offered budget nearest to what a chat asks for (0 stays 0). */
 export function nearestBudget(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return 0;
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return 0;
   return BUDGETS.reduce((best, b) => (Math.abs(b - n) < Math.abs(best - n) ? b : best), BUDGETS[0]);
@@ -151,7 +152,8 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
       out.chat_template_kwargs = ctk;
     }
   }
-  for (const [field, value] of Object.entries(sampling ?? {})) {
+  const safeSampling = sampling && typeof sampling === 'object' && !Array.isArray(sampling) ? sampling : null;
+  for (const [field, value] of Object.entries(safeSampling ?? {})) {
     if (field === 'max_tokens' || field === 'max_completion_tokens') continue;
     if (out[field] === undefined) out[field] = value;
   }
@@ -242,7 +244,7 @@ export function requestFacts(body) {
  */
 export class MarkerTap {
   constructor({ found, sse = true, limit = 8 << 20 }) {
-    this.found = found; this.sse = sse; this.limit = limit;
+    this.found = found; this.sse = sse; this.limit = Number.isFinite(limit) && limit > 0 ? limit : (8 << 20);
     this.decoder = new TextDecoder('utf-8'); this.line = ''; this.body = ''; this.done = false; this.overflow = false;
   }
   #take(text) {
@@ -253,7 +255,7 @@ export class MarkerTap {
     if (m) { this.done = true; this.found(m); }
   }
   push(chunk) {
-    if (this.done) return;
+    if (this.done || !chunk) return;
     const text = this.decoder.decode(chunk, { stream: true });
     if (!this.sse) { if (!this.overflow) { this.body += text; if (this.body.length > this.limit) { this.overflow = true; this.body = ''; } } return; }
     this.line += text;
@@ -301,16 +303,17 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
       }
       chunks.push(c);
     });
-    req.on('error', () => res.destroy());
+    req.on('error', () => { chunks.length = 0; res.destroy(); });
     req.on('end', () => {
-      if (tooLarge) return;
+      if (tooLarge || res.destroyed || res.writableEnded) { chunks.length = 0; return; }
       let body = Buffer.concat(chunks);
+      chunks.length = 0;
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+      if (req.method === 'POST' && /\/chat\/completions\/?(?:\?|$)/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
         try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
@@ -321,15 +324,18 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
         if (suffix && !suffix.startsWith('/') && !suffix.startsWith('?')) throw new Error('bad suffix');
         if (suffix.startsWith('//')) throw new Error('protocol-relative suffix');
         const baseUrl = new URL(base);
+        if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') throw new Error('bad protocol');
         target = new URL(base.replace(/\/+$/, '') + suffix);
         if (target.origin !== baseUrl.origin) throw new Error('origin mismatch');
       }
-      catch { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Invalid model route address.' })); return; }
+      catch { if (!res.headersSent && !res.destroyed) { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Invalid model route address.' })); } return; }
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k) && !k.startsWith('x-strata-')) headers[k] = v;
       headers['content-length'] = String(body.length);
       const lib = target.protocol === 'https:' ? https : http;
+      const onResClose = () => { if (!res.writableEnded) upstream.destroy(); };
       const upstream = lib.request(target, { method: req.method, headers }, reply => {
+        if (res.destroyed || res.writableEnded) { reply.destroy(); return; }
         const out = { ...reply.headers }; delete out['transfer-encoding']; delete out.connection;
         res.writeHead(reply.statusCode ?? 502, out);
         // Read the reply for the two markers as it passes (this listener runs before pipe's own, so a marker is known before the assistant
@@ -342,12 +348,17 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
           reply.on('data', c => tap.push(c));
           reply.on('end', () => tap.end());
         }
+        reply.on('end', () => res.off('close', onResClose));
         reply.pipe(res);
-        reply.on('error', () => res.destroy());
+        reply.on('error', () => { res.off('close', onResClose); res.destroy(); });
       });
-      upstream.on('error', e => { if (!res.headersSent) { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: `The model server could not be reached: ${e.message}` })); } else res.destroy(); });
+      upstream.on('error', e => {
+        res.off('close', onResClose);
+        if (!res.headersSent && !res.destroyed) { res.writeHead(502, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: `The model server could not be reached: ${e.message}` })); }
+        else res.destroy();
+      });
       // The assistant stopped waiting (Stop): stop the model too.
-      res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
+      res.on('close', onResClose);
       upstream.end(body);
     });
   };

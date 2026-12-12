@@ -60,6 +60,10 @@ class _Nvml:
             h = ctypes.c_void_p()
             get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
             if get(ctypes.c_uint(index), ctypes.byref(h)) != 0:
+                try:
+                    self.lib.nvmlShutdown()
+                except (AttributeError, OSError):
+                    pass
                 self.lib = None
                 return
             self.dev = h
@@ -80,7 +84,7 @@ class _Nvml:
         buf = ctypes.create_string_buffer(96)
         try:
             if self.lib.nvmlDeviceGetName(self.dev, buf, ctypes.c_uint(96)) == 0:
-                return buf.value.decode(errors="replace")
+                return buf.value.decode("utf-8", errors="replace")
         except (AttributeError, OSError):
             pass
         return None
@@ -128,26 +132,48 @@ SYSFS = "/sys"
 def amd_device_dir(index, sysfs=None):
     """The amdgpu sysfs folder (/sys/class/drm/renderD<N>/device) of the AMD GPU that HIP numbers `index`: the KFD
     topology's GPU nodes in order, the CPU nodes skipped, linked to their render node by drm_render_minor - the
-    numbering setup's amd_gpus() and HIP_VISIBLE_DEVICES use.  None when there is no such card (or no amdgpu)."""
-    base = os.path.join(sysfs or SYSFS, "class", "kfd", "kfd", "topology", "nodes")
+    numbering setup's amd_gpus() and HIP_VISIBLE_DEVICES use.  Falls back to /sys/class/drm/card*/device when KFD
+    topology is unavailable (e.g. containers).  None when there is no such card (or no amdgpu)."""
+    root = sysfs or SYSFS
+    base = os.path.join(root, "class", "kfd", "kfd", "topology", "nodes")
+    gpus = []
     try:
         nodes = sorted((n for n in os.listdir(base) if n.isdigit()), key=int)
     except OSError:
-        return None
-    gpus = []
+        nodes = []
     for n in nodes:
         try:
-            with open(os.path.join(base, n, "properties"), encoding="utf-8") as f:
+            with open(os.path.join(base, n, "properties"), encoding="utf-8", errors="replace") as f:
                 props = dict(line.strip().partition(" ")[::2] for line in f if line.strip())
             if int(props.get("gfx_target_version") or 0) == 0 or int(props.get("simd_count") or 0) == 0:
                 continue
             gpus.append(props)
         except (OSError, ValueError):
             continue
-    if not 0 <= index < len(gpus) or not gpus[index].get("drm_render_minor"):
+    if gpus:
+        if not 0 <= index < len(gpus) or not gpus[index].get("drm_render_minor"):
+            return None
+        dev = os.path.join(root, "class", "drm", "renderD" + gpus[index]["drm_render_minor"].strip(), "device")
+        return dev if os.path.isdir(dev) else None
+    drm = os.path.join(root, "class", "drm")
+    try:
+        entries = sorted(
+            (e for e in os.listdir(drm) if e.startswith("card") and e[4:].isdigit()),
+            key=lambda e: int(e[4:]),
+        )
+    except OSError:
         return None
-    dev = os.path.join(sysfs or SYSFS, "class", "drm", "renderD" + gpus[index]["drm_render_minor"].strip(), "device")
-    return dev if os.path.isdir(dev) else None
+    drm_devs = []
+    for entry in entries:
+        dev = os.path.join(drm, entry, "device")
+        try:
+            with open(os.path.join(dev, "vendor"), encoding="utf-8", errors="replace") as f:
+                vendor = f.read().strip().lower()
+        except OSError:
+            continue
+        if vendor == "0x1002" and os.path.isfile(os.path.join(dev, "mem_info_vram_total")):
+            drm_devs.append(dev)
+    return drm_devs[index] if 0 <= index < len(drm_devs) else None
 
 
 class _Amd:
@@ -171,14 +197,14 @@ class _Amd:
     @staticmethod
     def _int(path):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", errors="replace") as f:
                 return int(f.read().strip())
         except (OSError, ValueError, TypeError):
             return None
 
     def name(self):
         try:
-            with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
+            with open(os.path.join(self.dev, "product_name"), encoding="utf-8", errors="replace") as f:
                 return f.read().strip() or "AMD Radeon"
         except (OSError, TypeError):
             return "AMD Radeon"
@@ -200,7 +226,7 @@ class _Amd:
     @staticmethod
     def _read(d, name):
         try:
-            with open(os.path.join(d, name), encoding="utf-8") as f:
+            with open(os.path.join(d, name), encoding="utf-8", errors="replace") as f:
                 return f.read().strip()
         except (OSError, TypeError):
             return None
@@ -338,7 +364,7 @@ def _dm_link_query():
           "Write-Output ('DEV_' + $dev + ' ' + ($v -join ' ')) }")
     try:
         done = subprocess.run(["powershell", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
-                              text=True, timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                              text=True, encoding="utf-8", errors="replace", timeout=20, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         _DM_LINK_RETRY = time.monotonic() + 60
         _DM_LINK_STARTED = False
@@ -408,41 +434,40 @@ def windows_display_adapters(vendor=None) -> list:
     "intel" keeps that vendor's cards.  [] off Windows or when nothing can be read."""
     if os.name != "nt":
         return []
+    out = []
     try:
         import winreg
-        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS)
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS) as root:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        def val(name, k=k):
+                            try:
+                                return winreg.QueryValueEx(k, name)[0]
+                            except OSError:
+                                return None
+                        name = val("DriverDesc")
+                        if not isinstance(name, str) or not name.strip():
+                            continue
+                        mem = val("HardwareInformation.qwMemorySize")
+                        if mem is None:
+                            mem = val("HardwareInformation.MemorySize")
+                        if isinstance(mem, (bytes, bytearray)):
+                            mem = int.from_bytes(bytes(mem[:8]), "little") if mem else None
+                        out.append({"name": name.strip(), "provider": str(val("ProviderName") or ""), "driver": val("DriverVersion"),
+                                    "vram_bytes": mem if isinstance(mem, int) and mem > 0 else None})
+                except OSError:
+                    continue
     except OSError:
         return []
-    out = []
-    i = 0
-    while True:
-        try:
-            sub = winreg.EnumKey(root, i)
-        except OSError:
-            break
-        i += 1
-        if not sub.isdigit():
-            continue
-        try:
-            k = winreg.OpenKey(root, sub)
-        except OSError:
-            continue
-
-        def val(name, k=k):
-            try:
-                return winreg.QueryValueEx(k, name)[0]
-            except OSError:
-                return None
-        name = val("DriverDesc")
-        if not isinstance(name, str) or not name.strip():
-            continue
-        mem = val("HardwareInformation.qwMemorySize")
-        if mem is None:
-            mem = val("HardwareInformation.MemorySize")
-        if isinstance(mem, (bytes, bytearray)):
-            mem = int.from_bytes(bytes(mem[:8]), "little") if mem else None
-        out.append({"name": name.strip(), "provider": str(val("ProviderName") or ""), "driver": val("DriverVersion"),
-                    "vram_bytes": mem if isinstance(mem, int) and mem > 0 else None})
     if vendor:
         keys = {"amd": ("advanced micro devices", "amd", "radeon"), "nvidia": ("nvidia",), "intel": ("intel",)}[vendor]
         out = [a for a in out if any(s in (a["provider"] + " " + a["name"]).lower() for s in keys)]
@@ -464,30 +489,30 @@ def _dx_amd_absent() -> set:
     list does not know at all is never filtered."""
     if os.name != "nt":
         return set()
+    live, gone = set(), set()
     try:
         import winreg
-        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DX_ADAPTERS)
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DX_ADAPTERS) as root:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        desc = str(winreg.QueryValueEx(k, "Description")[0] or "")
+                        vid = int(winreg.QueryValueEx(k, "VendorId")[0])
+                        luid = winreg.QueryValueEx(k, "AdapterLuid")[0]
+                except (OSError, TypeError, ValueError):
+                    continue
+                if isinstance(luid, (bytes, bytearray)):        # REG_QWORD or REG_BINARY; a Luid of 0 means the card is not there
+                    luid = int.from_bytes(bytes(luid[:8]), "little")
+                if vid == 0x1002:
+                    (live if luid else gone).add(_norm_card(desc))
     except OSError:
         return set()
-    live, gone = set(), set()
-    i = 0
-    while True:
-        try:
-            sub = winreg.EnumKey(root, i)
-        except OSError:
-            break
-        i += 1
-        try:
-            k = winreg.OpenKey(root, sub)
-            desc = str(winreg.QueryValueEx(k, "Description")[0] or "")
-            vid = int(winreg.QueryValueEx(k, "VendorId")[0])
-            luid = winreg.QueryValueEx(k, "AdapterLuid")[0]
-        except (OSError, TypeError, ValueError):
-            continue
-        if isinstance(luid, (bytes, bytearray)):        # REG_QWORD or REG_BINARY; a Luid of 0 means the card is not there
-            luid = int.from_bytes(bytes(luid[:8]), "little")
-        if vid == 0x1002:
-            (live if luid else gone).add(_norm_card(desc))
     return gone - live
 
 
@@ -517,7 +542,89 @@ def free_vram_mib(index=0, amd=False):
     r = g.read()
     if r.get("mem_total") is None or r.get("mem_used") is None:
         return None
-    return int((r["mem_total"] - r["mem_used"]) >> 20)
+    return max(0, int(r["mem_total"] - r["mem_used"])) >> 20
+
+
+def detect_all_gpus(sysfs=None) -> list[dict]:
+    """Discover both AMD ROCm (sysfs) and NVIDIA CUDA (NVML or nvidia-smi fallback) GPUs without crashing on missing tools."""
+    found: list[dict] = []
+    if sys.platform.startswith("linux"):
+        for i in range(16):
+            g = _Amd(i, sysfs=sysfs)
+            if not g.ok():
+                break
+            r = g.read()
+            found.append({
+                "backend": "hip", "vendor": "amd", "index": i, "name": g.name(),
+                "mem_used": r.get("mem_used"), "mem_total": r.get("mem_total"),
+            })
+    nv_found = False
+    for i in range(16):
+        g = _Nvml(i)
+        if not g.ok():
+            break
+        nv_found = True
+        try:
+            r = g.read()
+            found.append({
+                "backend": "cuda", "vendor": "nvidia", "index": i, "name": g.name(),
+                "mem_used": r.get("mem_used"), "mem_total": r.get("mem_total"),
+            })
+        finally:
+            try:
+                if g.lib is not None:
+                    g.lib.nvmlShutdown()
+            except (AttributeError, OSError):
+                pass
+    if not nv_found:
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=5,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) < 4:
+                        continue
+                    try:
+                        idx = int(parts[0])
+                        total_f = float(parts[2])
+                        used_f = float(parts[3])
+                        if not (math.isfinite(total_f) and math.isfinite(used_f)):
+                            continue
+                        total_b = int(total_f) * (1024 * 1024)
+                        used_b = int(used_f) * (1024 * 1024)
+                    except (ValueError, OverflowError):
+                        continue
+                    found.append({
+                        "backend": "cuda", "vendor": "nvidia", "index": idx, "name": parts[1] or "NVIDIA GPU",
+                        "mem_used": max(0, used_b), "mem_total": max(0, total_b),
+                    })
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return found
+
+
+def aggregate_vram_mib(devices: list[dict] | None = None, sysfs=None) -> dict[str, int]:
+    """Aggregate total, used, and free VRAM (MiB) across heterogeneous AMD + NVIDIA GPUs."""
+    devs = detect_all_gpus(sysfs=sysfs) if devices is None else devices
+    total_b = 0
+    used_b = 0
+    for d in devs:
+        if not isinstance(d, dict):
+            continue
+        mt = d.get("mem_total")
+        mu = d.get("mem_used")
+        if isinstance(mt, (int, float)) and not isinstance(mt, bool) and math.isfinite(float(mt)) and mt > 0:
+            total_b += int(mt)
+        if isinstance(mu, (int, float)) and not isinstance(mu, bool) and math.isfinite(float(mu)) and mu > 0:
+            used_b += int(mu)
+    return {
+        "total_mib": total_b >> 20,
+        "used_mib": used_b >> 20,
+        "free_mib": max(0, total_b - used_b) >> 20,
+    }
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
@@ -547,7 +654,7 @@ def _cpu_topology(root: str = "/sys/devices/system"):
             return (sockets or None), numa
         if sys.platform == "darwin":
             import subprocess
-            out = subprocess.run(["sysctl", "-n", "hw.packages"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+            out = subprocess.run(["sysctl", "-n", "hw.packages"], capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=5).stdout.strip()
             return (int(out) if out.isdigit() else 1), None
         import glob
         packages = set()
@@ -567,8 +674,8 @@ def _cpu_name():
     if os.name == "nt":
         try:
             import winreg
-            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
-            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
         except OSError:
             pass
     elif os.path.exists("/proc/cpuinfo"):
@@ -606,7 +713,7 @@ class _CpuRamFallback:
     def cpu(self):
         cur = self._times()
         prev, self.prev = self.prev, cur
-        if not cur or not prev or cur[1] == prev[1]:
+        if not cur or not prev or cur[1] <= prev[1]:
             return None
         return max(0.0, min(100.0, 100.0 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1]))))
 
@@ -675,8 +782,18 @@ class Telemetry:
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
-        idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
+        idx = list(gpu_indices) if gpu_indices else [gpu_index]
+        readers = []
+        for entry in idx:
+            if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], str):
+                entry_amd = entry[0].lower() in ("amd", "hip", "rocm")
+                readers.append((entry[1], monitor_reader(entry[1], entry_amd)))
+            elif isinstance(entry, dict) and "index" in entry:
+                entry_amd = str(entry.get("backend") or entry.get("vendor") or "").lower() in ("amd", "hip", "rocm")
+                readers.append((entry["index"], monitor_reader(entry["index"], entry_amd)))
+            else:
+                readers.append((entry, monitor_reader(entry, amd)))
+        self.gpus = readers
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
         try:
@@ -691,7 +808,8 @@ class Telemetry:
             # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
             # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
             cards = windows_amd_cards()
-            win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
+            amd_idxs = [i for i, _ in readers if isinstance(i, int) and not isinstance(i, bool)]
+            win_amd = [cards[i] for i in amd_idxs if 0 <= i < len(cards)] or cards[:1]
             gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
         # the macOS reader knows the device's working set (the VRAM budget of the unified memory); None elsewhere
         vram_total = None
@@ -711,8 +829,8 @@ class Telemetry:
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
-            "sockets": _cpu_topology()[0],
-            "numa_nodes": _cpu_topology()[1],
+            "sockets": (topo := _cpu_topology())[0],
+            "numa_nodes": topo[1],
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
@@ -732,12 +850,12 @@ class Telemetry:
             return None, None
         if c is None:   # psutil found no disk (a gVisor container, Windows with its disk counters off)
             return None, None
-        t = time.time()
+        t = time.monotonic()
         prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
         if prev is None or t <= prev[0]:
             return None, None
         dt = t - prev[0]
-        return (c.read_bytes - prev[1]) / dt / 2**20, (c.write_bytes - prev[2]) / dt / 2**20
+        return max(0, c.read_bytes - prev[1]) / dt / 2**20, max(0, c.write_bytes - prev[2]) / dt / 2**20
 
     def sample(self):
         s = {}
@@ -746,7 +864,8 @@ class Telemetry:
             g = dict(reads[0][1])
             if len(reads) > 1:
                 def vals(k):
-                    return [r[k] for _, r in reads if r.get(k) is not None]
+                    return [r[k] for _, r in reads
+                            if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) and math.isfinite(float(r[k]))]
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
@@ -756,7 +875,10 @@ class Telemetry:
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
-                s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
+                s["gpus"] = [{"index": i, "name": reader.name(),
+                              "vendor": ("amd" if isinstance(reader, _Amd) else "nvidia" if isinstance(reader, _Nvml) else "apple" if isinstance(reader, _Metal) else None),
+                              "backend": ("hip" if isinstance(reader, _Amd) else "cuda" if isinstance(reader, _Nvml) else "metal" if isinstance(reader, _Metal) else None),
+                              "util": r.get("util"), "mem_used": r.get("mem_used"),
                               "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"),
                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
@@ -789,6 +911,8 @@ class Telemetry:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
 
     def _wait_next(self) -> None:
         with self._wake:

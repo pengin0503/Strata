@@ -216,7 +216,7 @@ def start_failure_hint(log: str | None, offset: int) -> str:
         return ""
     try:
         with open(log, "rb") as f:
-            f.seek(offset)
+            f.seek(max(0, offset))
             text = f.read().decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
@@ -309,7 +309,7 @@ def cpu_isa_words() -> tuple:
     """(text, missing): the CPU's model and which of AVX / AVX2 / FMA / F16C it reports (Linux: /proc/cpuinfo), and the
     ones of those it lacks.  ("", []) where it cannot be read."""
     try:
-        text = Path("/proc/cpuinfo").read_text(errors="replace")
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "", []
     model = next((x.split(":", 1)[1].strip() for x in text.splitlines() if ":" in x and x.lower().startswith("model name")), "")
@@ -356,7 +356,7 @@ def start_log_marks(log: str | None, offset: int) -> list:
         return []
     try:
         with open(log, "rb") as f:
-            f.seek(offset)
+            f.seek(max(0, offset))
             text = f.read(64 * 1024).decode("utf-8", "replace")
     except (OSError, ValueError):
         return []
@@ -445,7 +445,7 @@ def parse_engine_stage_line(line: str) -> list[dict] | None:
         return None
     stages, next_layer = [], 0
     for i, part in enumerate(parts):
-        match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5}) \(CUDA([0-9]{1,2})\)", part)
+        match = re.fullmatch(r"([0-9]{1,5})-([0-9]{1,5}) \((?:CUDA|HIP|ROCm|SYCL|GPU)([0-9]{1,2})\)", part, re.IGNORECASE)
         if match is None:
             return None
         first, last, ordinal = map(int, match.groups())
@@ -671,7 +671,8 @@ def _run_cmd_reaped(
         stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL,
         text=True,
-        errors=errors,
+        encoding="utf-8",
+        errors=errors or "replace",
         env=env,
     )
     try:
@@ -686,4 +687,11 @@ def _run_cmd_reaped(
     except BaseException:
         terminate_process_reap(proc)
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)

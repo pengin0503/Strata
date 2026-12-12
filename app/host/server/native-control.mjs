@@ -53,9 +53,14 @@ export function drafterDownloadStart(job, drafts) {
 }
 export function drafterProgress(job, emit) {
   return event => {
-    if (event.event === 'progress' && job.state === 'running') {
-      job.summary = /^downloading/i.test(String(event.step ?? '')) ? DRAFTER_DOWNLOAD_SUMMARY : event.step;
-      job.details = event.total > 1 && event.done < event.total ? `${(event.done / 1e9).toFixed(2)} of ${(event.total / 1e9).toFixed(2)} GB` : undefined;
+    if (event?.event === 'progress' && job?.state === 'running') {
+      const stepText = String(event.step ?? '');
+      job.summary = /^downloading/i.test(stepText) ? DRAFTER_DOWNLOAD_SUMMARY : (event.step ?? job.summary);
+      const total = Number(event.total);
+      const done = Number(event.done);
+      job.details = Number.isFinite(total) && total > 1 && Number.isFinite(done) && done >= 0 && done < total
+        ? `${(done / 1e9).toFixed(2)} of ${(total / 1e9).toFixed(2)} GB`
+        : undefined;
       emit();
     }
   };
@@ -63,7 +68,7 @@ export function drafterProgress(job, emit) {
 const SPLIT_FELL_BACK = 'The all-cards split engine could not start, so the normal layer split runs.';
 export const ENGINE_NOT_RECOGNISED = 'Strata didn’t recognise an engine for this computer. The model is downloaded, but it can’t run until the right engine is installed. Open Settings → About.';
 
-export function createNativeControl({ directory, requests = () => [], changed = () => {}, spawnProcess = spawn, fetcher = fetch, modelsDirectory, nativeDataDirectory = value => value, beforeUpdate = async () => {}, afterUpdate = async () => {}, beforeLoad = async () => {}, hardwareProbe = () => [], control = null, ready = null, appUpdater = null, lockWaitMs = 60000, lockPollMs = 2000, mcpIdleMs = Number(process.env.STRATA_MCP_IDLE_MS ?? 60000), statfsImpl = statfsSync, defaultRepo = process.env.STRATA_NATIVE_REPO ?? resolve(ROOT, '../../Strata') } = {}) {
+export function createNativeControl({ directory, requests = () => [], changed = () => {}, spawnProcess = spawn, fetcher = fetch, modelsDirectory, nativeDataDirectory = value => value, beforeUpdate = async () => {}, afterUpdate = async () => {}, beforeLoad = async () => {}, hardwareProbe = () => [], control = null, ready = null, appUpdater = null, lockWaitMs = 60000, lockPollMs = 2000, mcpIdleMs = (() => { const raw = process.env.STRATA_MCP_IDLE_MS; if (raw === undefined || String(raw).trim() === '') return 60000; const n = Number(raw); return Number.isFinite(n) && n >= 0 ? n : 60000; })(), statfsImpl = statfsSync, defaultRepo = process.env.STRATA_NATIVE_REPO ?? resolve(ROOT, '../../Strata') } = {}) {
   mkdirSync(directory, { recursive: true });
   const settingsPath = join(directory, 'native-host.json');
   const resumePath = join(directory, 'update-resume.json');
@@ -306,7 +311,7 @@ export function createNativeControl({ directory, requests = () => [], changed = 
           const note=engineStep?.summaryNote(),finalResult=engineStep?job.result:result;
           if(note)return {...finalResult,summary:note};
           if(args.contextChosen===true){try{const id=customId??((result.install.family??args.family??'qwen')==='qwen'?String(args.model).toLowerCase():`${args.family}-${String(args.model).toLowerCase()}`);rememberSetting(record(id).path,'ui_context_chosen',true);}catch{}}
-          if(args.loadAfter){const model=customId??((result.install.family??args.family??'qwen')==='qwen'?String(args.model).toLowerCase():`${args.family}-${String(args.model).toLowerCase()}`);const gpusArr=Array.isArray(args.gpus)?args.gpus:typeof args.gpus==='string'?args.gpus.split(',').map(Number).filter(Number.isInteger):args.gpu!==undefined&&Number.isInteger(Number(args.gpu))?[Number(args.gpu)]:undefined;return loadEngine(job,{model,firstLoad:true,multiple:!!args.multiple,resourceProfile:args.resourceProfile,vision:args.loadVision,...(args.visionUnavailable===true?{visionUnavailable:true}:{}),...(args.gpuRoles!==undefined?{gpuRoles:args.gpuRoles}:gpusArr?.length?{gpus:gpusArr}:{}),...(typeof args.drafting==='string'?{values:{drafting:args.drafting}}:{})});}
+          if(args.loadAfter){const model=customId??((result.install.family??args.family??'qwen')==='qwen'?String(args.model).toLowerCase():`${args.family}-${String(args.model).toLowerCase()}`);const gpusArr=Array.isArray(args.gpus)?args.gpus:typeof args.gpus==='string'?args.gpus.split(',').map(s=>s.trim()).filter(Boolean).map(Number).filter(Number.isInteger):args.gpu!==undefined&&args.gpu!==''&&Number.isInteger(Number(args.gpu))?[Number(args.gpu)]:undefined;return loadEngine(job,{model,firstLoad:true,multiple:!!args.multiple,resourceProfile:args.resourceProfile,vision:args.loadVision,...(args.visionUnavailable===true?{visionUnavailable:true}:{}),...(args.gpuRoles!==undefined?{gpuRoles:args.gpuRoles}:gpusArr?.length?{gpus:gpusArr}:{}),...(typeof args.drafting==='string'?{values:{drafting:args.drafting}}:{})});}
           return finalResult;
         }
       }
@@ -433,7 +438,9 @@ export function createNativeControl({ directory, requests = () => [], changed = 
     const { id, apiModelId, fingerprint, wasDefault, key, work, configPath, py } = slot;
     const instance={id,apiModelId,fingerprint,loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':(cfg.arch??null),vision:isHy4(cfg)?!!hy4VisionShard(cfg):isInkling(cfg)?!!inklingVisionShard(cfg):!!cfg.vision,resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
     const sharedWith = instance.gpus.length ? [...instances.values()].find(i => i.id !== id && i.status !== 'error' && i.model !== args.model && i.gpus.some(g => instance.gpus.includes(g))) : null;
-    const sharedSentence = sharedWith ? `GPU ${instance.gpus.find(g => sharedWith.gpus.includes(g)) + 1} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.` : null;
+    const sharedGpu = sharedWith ? instance.gpus.find(g => sharedWith.gpus.includes(g)) : null;
+    const sharedGpuLabel = Number.isFinite(Number(sharedGpu)) ? Number(sharedGpu) + 1 : sharedGpu;
+    const sharedSentence = sharedWith ? `GPU ${sharedGpuLabel} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.` : null;
     let proc = null, retried = null, startWait = null, adopted = false;
     if (packaged) {
       const res = await startPackagedInstance({

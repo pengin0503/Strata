@@ -83,14 +83,14 @@ def classify_60cu_tail_effect(
       - Recommends halving `rows_per_block` (if > 1) or using `split_k=2`
         (or bumping split_k) to lift workgroups toward `120` or `180` WG.
     """
-    if grid_x <= 0:
-        raise ValueError(f"grid_x must be positive, got {grid_x}")
-    if cu_count <= 0:
-        raise ValueError(f"cu_count must be positive, got {cu_count}")
-    if rows_per_block <= 0:
-        raise ValueError(f"rows_per_block must be positive, got {rows_per_block}")
-    if split_k <= 0:
-        raise ValueError(f"split_k must be positive, got {split_k}")
+    for _name, _val in (
+        ("grid_x", grid_x),
+        ("cu_count", cu_count),
+        ("rows_per_block", rows_per_block),
+        ("split_k", split_k),
+    ):
+        if isinstance(_val, bool) or not isinstance(_val, int) or _val <= 0:
+            raise ValueError(f"{_name} must be positive, got {_val!r}")
 
     total_wg = grid_x * split_k
     wg_per_cu = round(total_wg / cu_count, 4)
@@ -189,13 +189,31 @@ def generate_candidate_space(
     filter_tail_effect: bool = False,
 ) -> list[CandidateConfig]:
     """Generate and rank kernel-anvil launch candidates for a matrix shape (N, K)."""
-    if n <= 0 or k <= 0:
-        raise ValueError(f"Matrix dimensions must be positive, got n={n}, k={k}")
+    if (
+        isinstance(n, bool)
+        or isinstance(k, bool)
+        or not isinstance(n, int)
+        or not isinstance(k, int)
+        or n <= 0
+        or k <= 0
+    ):
+        raise ValueError(f"Matrix dimensions must be positive, got n={n!r}, k={k!r}")
+    if isinstance(cu_count, bool) or not isinstance(cu_count, int) or cu_count <= 0:
+        raise ValueError(f"cu_count must be positive, got {cu_count!r}")
 
     candidates: list[CandidateConfig] = []
     for nwarps, rows_per_block, split_k in itertools.product(
         nwarps_space, rows_per_block_space, split_k_space
     ):
+        if (
+            isinstance(nwarps, bool) or not isinstance(nwarps, int) or nwarps <= 0
+            or isinstance(rows_per_block, bool) or not isinstance(rows_per_block, int) or rows_per_block <= 0
+            or isinstance(split_k, bool) or not isinstance(split_k, int) or split_k <= 0
+        ):
+            raise ValueError(
+                f"Candidate parameters must be positive integers, got "
+                f"nwarps={nwarps!r}, rows_per_block={rows_per_block!r}, split_k={split_k!r}"
+            )
         grid_x = math.ceil(n / rows_per_block)
         report = classify_60cu_tail_effect(
             grid_x=grid_x,
@@ -284,16 +302,27 @@ class RuntimeLUTResult:
                 continue
             m_range = entry.get("m_range")
             if isinstance(m_range, list) and len(m_range) == 2:
-                if not (m_range[0] <= m <= m_range[1]):
+                lo, hi = m_range
+                if (
+                    isinstance(lo, bool) or isinstance(hi, bool)
+                    or not isinstance(lo, (int, float)) or not isinstance(hi, (int, float))
+                    or not (math.isfinite(lo) and math.isfinite(hi))
+                    or not (lo <= m <= hi)
+                ):
                     continue
             launch = entry.get("launch")
-            if isinstance(launch, dict):
-                return {
-                    "nwarps": int(launch["nwarps"]),
-                    "rows_per_block": int(launch["rows_per_block"]),
-                    "split_k": int(launch["split_k"]),
-                    "waves_per_eu": int(launch.get("waves_per_eu", 0)),
-                }
+            if isinstance(launch, dict) and all(
+                k_req in launch for k_req in ("nwarps", "rows_per_block", "split_k")
+            ):
+                try:
+                    return {
+                        "nwarps": int(launch["nwarps"]),
+                        "rows_per_block": int(launch["rows_per_block"]),
+                        "split_k": int(launch["split_k"]),
+                        "waves_per_eu": int(launch.get("waves_per_eu", 0)),
+                    }
+                except (TypeError, ValueError):
+                    continue
         return dict(self.defaults)
 
 
@@ -433,7 +462,7 @@ def load_runtime_lut(
     try:
         raw = path_obj.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return _fallback(f"parse_error: {exc}")
 
     is_valid, errors = validate_lut_data(
@@ -826,28 +855,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             rows_per_block=args.rows_per_block,
             split_k=args.split_k,
         )
-        print(json.dumps(report.to_dict(), indent=2))
+        print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
         return 0
 
     if args.command == "candidates":
         cands = generate_candidate_space(
             n=args.n, k=args.k, filter_tail_effect=args.filter_tail
         )
-        print(json.dumps([c.to_dict() for c in cands[: args.top]], indent=2))
+        top_n = max(0, args.top)
+        print(json.dumps([c.to_dict() for c in cands[:top_n]], indent=2, allow_nan=False))
         return 0
 
     if args.command == "validate":
         res = load_runtime_lut(
             lut_path=args.lut, expected_arch=args.arch, expected_cu_count=args.cu_count
         )
-        print(json.dumps(asdict(res), indent=2))
+        print(json.dumps(asdict(res), indent=2, allow_nan=False))
         return 0 if res.loaded else 1
 
     if args.command == "budget":
         plans = build_full_budget_matrix()
         if args.os != "all":
             plans = [p for p in plans if p.os_profile == args.os]
-        print(json.dumps([p.to_dict() for p in plans], indent=2))
+        print(json.dumps([p.to_dict() for p in plans], indent=2, allow_nan=False))
         return 0
 
     return 2

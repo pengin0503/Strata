@@ -31,6 +31,11 @@ static inline long long load_sign64_q2xs(uint32_t idx) {
 }
 
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const block_q8_0* STRATA_RESTRICT x = (const block_q8_0*) vx;
@@ -72,6 +77,11 @@ void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -143,6 +153,11 @@ void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_q5_K* STRATA_RESTRICT x = (const block_q5_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -213,6 +228,11 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q6_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_q6_K* STRATA_RESTRICT x = (const block_q6_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -292,14 +312,19 @@ void dot_q6_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
     const block_q8_K*   STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
 
     // Unsigned |kvalues_iq4nl[k]| LUT + bit-3 sign mask eliminates both vpsignb(x,x) and dual 128-bit shuffles.
-    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
-    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
+    alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) kAbsIq4nl));
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i bit3 = _mm256_set1_epi8(0x08);
 
@@ -349,6 +374,11 @@ void dot_iq4_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
 }
 
 void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
+        *s = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const block_iq3_xxs* STRATA_RESTRICT x = (const block_iq3_xxs*) vx;
     const block_q8_K*    STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -404,6 +434,11 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
 // ---- 4-row shared-activation AVX2 kernels (zero EVEX/ZMM instructions; Alder/Raptor Lake safe) ----
 
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
@@ -424,7 +459,11 @@ void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* pr = (const char*) &rows[r][i + 2];
+                _mm_prefetch(pr,      _MM_HINT_T0);
+                _mm_prefetch(pr + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m128i q8s = load_q8k_bsums_pair_avx2(y[i].bsums);
@@ -479,6 +518,11 @@ void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
 }
 
 void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
@@ -490,15 +534,19 @@ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_
     };
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
 
-    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
-    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
+    alignas(16) static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*) kAbsIq4nl));
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i bit3 = _mm256_set1_epi8(0x08);
 
     __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int ibl = 0; ibl < nb; ++ibl) {
         if (ibl + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ibl + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                const char* pr = (const char*) &rows[r][ibl + 2];
+                _mm_prefetch(pr,      _MM_HINT_T0);
+                _mm_prefetch(pr + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[ibl].d;
         const __m256i q8v[8] = {
@@ -543,6 +591,11 @@ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_
 }
 
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        return;
+    }
     assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const uint8_t* wb = (const uint8_t*) w_base;

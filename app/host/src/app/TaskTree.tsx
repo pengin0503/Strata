@@ -43,7 +43,7 @@ export function TaskTree({ collapsed }: {
                 tasks: TaskLeaf[];
             }>('/api/tasks', next.signal).then(r => {
                 if (alive && mountedRef.current && !next.signal.aborted && !leavingRef.current) {
-                    setTasks(Array.isArray(r?.tasks) ? r.tasks.filter(t => !t.archived) : []);
+                    setTasks(Array.isArray(r?.tasks) ? r.tasks.filter(t => t && !t.archived) : []);
                     setError('');
                 }
             }).catch(e => {
@@ -58,6 +58,7 @@ export function TaskTree({ collapsed }: {
         return () => {
             alive = false;
             mountedRef.current = false;
+            leavingRef.current = null;
             controller?.abort();
             clearInterval(timer);
             if (animationTimer.current) {
@@ -74,7 +75,7 @@ export function TaskTree({ collapsed }: {
         setBusy(true);
         setError('');
         try {
-            await api.patch(`/api/tasks/${task.id}`, { archived: true, enabled: false });
+            await api.patch(`/api/tasks/${encodeURIComponent(task.id)}`, { archived: true, enabled: false });
             if (!mountedRef.current)
                 return;
             leavingRef.current = task.id;
@@ -107,14 +108,14 @@ export function TaskTree({ collapsed }: {
     // A dialog opened from the narrow-window menu closes the menu first (QA F03: the form opened behind it and the keyboard stayed there). The dialogs
     // live here, so they stay mounted while the menu is closed.
     const dialogs = <>
-    {tr(editor ? <TaskEditor task={editor} onClose={() => setEditor(null)}/> : null)}
-    <Dialog open={!!remove} compact title={tr("Remove this task?")} onClose={() => !busy && setRemove(null)} actions={<><Btn disabled={busy} onClick={() => setRemove(null)}>{tr("Keep task")}</Btn><Btn variant="danger" disabled={busy} onClick={() => void deleteTask()}>{tr(busy ? 'Removing…' : 'Remove task')}</Btn></>}><div className="stack stack--sm"><p><strong>“{remove?.title}”</strong>{tr(" will stop running and be removed.")}</p></div>{tr(error ? <p className="inline-error" role="alert">{tr(error)}</p> : null)}</Dialog>
+    {editor ? <TaskEditor task={editor} onClose={() => setEditor(null)}/> : null}
+    <Dialog open={!!remove} compact title={tr("Remove this task?")} onClose={() => !busy && setRemove(null)} actions={<><Btn disabled={busy} onClick={() => setRemove(null)}>{tr("Keep task")}</Btn><Btn variant="danger" disabled={busy} onClick={() => void deleteTask()}>{tr(busy ? 'Removing…' : 'Remove task')}</Btn></>}><div className="stack stack--sm"><p><strong>“{remove?.title}”</strong>{tr(" will stop running and be removed.")}</p></div>{error ? <p className="inline-error" role="alert">{tr(error)}</p> : null}</Dialog>
   </>;
     if (collapsed)
         return dialogs;
     return <section className="task-tree" aria-label={tr("Scheduled tasks")}>
-    <div className="ws__head"><button className="navgroup__label task-tree__heading" aria-expanded={open} onClick={() => { const next = !open; setStoredOpen(String(next)); try { localStorage.setItem('strata.tasks-open', String(next)); } catch { /* ignore storage errors */ } }}>{tr("Tasks")}{tr(board?.need ? <span className="navcount" title={tr("{0} need your attention", [board.need])}><span className="sr-only">{tr("{0} need your attention", [board.need])}</span><span aria-hidden="true">{board.need}</span></span> : null)}<Icon name="chevron" size={12} className={`ws__chev ${open ? 'is-open' : ''}`}/></button><div className="ws__tools"><IconBtn name="plus" title={tr("Add a task")} onClick={() => { setNavOpen(false); setEditor(blankTask()); }}/></div></div>
-    {tr(open ? <div className="navsessions"><div className="ws__session row task-tree-row"><a className="navsession" href={href('tasks')} aria-current={location.route === 'tasks' && !location.param && location.query.get('view') !== 'board' ? 'page' : undefined} onClick={() => setNavOpen(false)}><Icon name="clock" size={15}/><span className="navsession__title">{tr("Scheduled tasks")}</span></a></div><div className="ws__session row task-tree-row"><a className="navsession" href="#/tasks?view=board" aria-current={location.route === 'tasks' && !location.param && location.query.get('view') === 'board' ? 'page' : undefined} onClick={() => setNavOpen(false)}><Icon name="panel" size={15}/><span className="navsession__title">{tr("Task board")}</span></a></div>{tr(tasks.map(t => <div className="ws__session row task-tree-row" data-leaving={leaving === t.id || undefined} key={t.id}><a className="navsession" href={href('tasks', t.id)} aria-current={location.route === 'tasks' && location.param === t.id ? 'page' : undefined} title={t.title}><span className="navsession__title">{t.title}</span>{tr(board?.problemTasks?.includes(t.id) ? <span className="navsession__dot navsession__dot--warn" role="img" aria-label={tr("Needs attention")} title={tr("Needs attention")}/> : null)}{tr(!t.enabled ? <Icon name="clock" size={12}/> : null)}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Edit task {0}", [t.title])} title={tr("Edit {0}", [t.title])} disabled={t.status === 'running'} onClick={() => { setNavOpen(false); setEditor({ ...t }); }}><Icon name="pencil" size={15}/></button><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Delete task {0}", [t.title])} disabled={t.status === 'running'} title={tr(t.status === 'running' ? 'Stop this task before deleting' : `Delete ${t.title}`)} onClick={() => { setNavOpen(false); setRemove(t); setError(''); }}><Icon name="trash" size={15}/></button></div>))}{tr(!tasks.length ? <p className="small muted ws__empty">{tr("No tasks yet")}</p> : null)}{tr(error && !remove ? <p className="xs inline-error">{tr("Couldn\u2019t load tasks.")}</p> : null)}</div> : null)}
+    <div className="ws__head"><button className="navgroup__label task-tree__heading" aria-expanded={open} onClick={() => { const next = !open; setStoredOpen(String(next)); try { localStorage.setItem('strata.tasks-open', String(next)); } catch { /* ignore storage errors */ } }}>{tr("Tasks")}{board?.need ? <span className="navcount" title={tr("{0} need your attention", [board.need])}><span className="sr-only">{tr("{0} need your attention", [board.need])}</span><span aria-hidden="true">{board.need}</span></span> : null}<Icon name="chevron" size={12} className={`ws__chev ${open ? 'is-open' : ''}`}/></button><div className="ws__tools"><IconBtn name="plus" title={tr("Add a task")} onClick={() => { setNavOpen(false); setEditor(blankTask()); }}/></div></div>
+    {open ? <div className="navsessions"><div className="ws__session row task-tree-row"><a className="navsession" href={href('tasks')} aria-current={location.route === 'tasks' && !location.param && location.query.get('view') !== 'board' ? 'page' : undefined} onClick={() => setNavOpen(false)}><Icon name="clock" size={15}/><span className="navsession__title">{tr("Scheduled tasks")}</span></a></div><div className="ws__session row task-tree-row"><a className="navsession" href="#/tasks?view=board" aria-current={location.route === 'tasks' && !location.param && location.query.get('view') === 'board' ? 'page' : undefined} onClick={() => setNavOpen(false)}><Icon name="panel" size={15}/><span className="navsession__title">{tr("Task board")}</span></a></div>{tasks.map(t => <div className="ws__session row task-tree-row" data-leaving={leaving === t.id || undefined} key={t.id}><a className="navsession" href={href('tasks', t.id)} aria-current={location.route === 'tasks' && location.param === t.id ? 'page' : undefined} title={t.title}><span className="navsession__title">{t.title}</span>{board?.problemTasks?.includes(t.id) ? <span className="navsession__dot navsession__dot--warn" role="img" aria-label={tr("Needs attention")} title={tr("Needs attention")}/> : null}{!t.enabled ? <Icon name="clock" size={12}/> : null}</a><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Edit task {0}", [t.title])} title={tr("Edit {0}", [t.title])} disabled={t.status === 'running'} onClick={() => { setNavOpen(false); setEditor({ ...t }); }}><Icon name="pencil" size={15}/></button><button className="st-btn st-btn--icon session-overflow" aria-label={tr("Delete task {0}", [t.title])} disabled={t.status === 'running'} title={tr(t.status === 'running' ? 'Stop this task before deleting' : `Delete ${t.title}`)} onClick={() => { setNavOpen(false); setRemove(t); setError(''); }}><Icon name="trash" size={15}/></button></div>)}{!tasks.length ? <p className="small muted ws__empty">{tr("No tasks yet")}</p> : null}{error && !remove ? <p className="xs inline-error">{tr("Couldn\u2019t load tasks.")}</p> : null}</div> : null}
     {dialogs}
   </section>;
 }

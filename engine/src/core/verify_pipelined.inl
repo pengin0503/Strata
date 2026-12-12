@@ -10,6 +10,8 @@ double now_ms() { return std::chrono::duration<double, std::milli>(Clock::now().
 }  // namespace
 
 void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
+    if (f == nullptr) return;
+    const char* label = name != nullptr ? name : "(null)";
     auto rd = [](const uint32_t* p) { return p ? *(const volatile uint32_t*) p : 0u; };
     auto ev = [](cudaEvent_t e) {
         if (e == nullptr) return "none";
@@ -17,14 +19,14 @@ void Verifier::diag_pipelined(std::FILE* f, const char* name) const {
         return q == cudaSuccess ? "done" : q == cudaErrorNotReady ? "PENDING" : "error";
     };
     std::fprintf(f, "  %s: %s T=%d pos %lld served %lld/%lld; GPU rang %u, flags served %u A %u B %u; window event %s, "
-                    "commit event %s (commit launched %d)\n", name, fl_active_ ? "IN FLIGHT" : "idle", last_t_,
+                    "commit event %s (commit launched %d)\n", label, fl_active_ ? "IN FLIGHT" : "idle", last_t_,
                  (long long) last_pos0_, (long long) fl_k_, (long long) fl_total_, rd(h_seq_), rd(h_flag_), rd(h_flagA_),
                  rd(h_flagB_), ev(ev_done_), ev(ev_commit_), (int) commit_live_);
 }
 
 bool Verifier::capture_all(std::string& err) {
     const OnDevice on_device(device_);
-    if (g_ == nullptr) { err = "verify: capture_all before init"; return false; }
+    if (g_ == nullptr || ss_ == nullptr) { err = "verify: capture_all before init"; return false; }
     if (remote_opt_ != nullptr) { err = "verify: pipelined windows do not serve --remote-expert-opt"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     struct NoEvict {   // every size is wanted at once here: a capture must not free another size's graph
@@ -46,7 +48,7 @@ bool Verifier::capture_all(std::string& err) {
         err = "verify: event create failed";
         return false;
     }
-    if (prof_on_ && prof_pin_ == nullptr &&
+    if (prof_on_ && prof_pin_ == nullptr && !prof_h_.empty() &&
         cudaHostAlloc((void**) &prof_pin_, prof_h_.size() * 8, cudaHostAllocDefault) != cudaSuccess) {
         prof_pin_ = nullptr;   // the pipelined windows go unprofiled
         cudaGetLastError();
@@ -78,7 +80,8 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
 
 bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err) {
     if (fl_active_) { err = "verify: a window is in flight on this verifier"; return false; }
-    if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
+    if (ss_ == nullptr || tokens == nullptr || ple_prev == nullptr) { err = "verify: invalid prestage input"; return false; }
+    if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     if (pl_ple_rows_.empty()) { err = "verify: pipelined window not prepared (capture_all)"; return false; }
     const Clock::time_point t0 = Clock::now();
     pl_stage(T, tokens, pos0, ple_prev);
@@ -91,9 +94,15 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
+    if (g_ == nullptr || ss_ == nullptr || tokens == nullptr) { err = "verify: invalid launch input"; return false; }
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
-    if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    const int64_t primary = ss.qsa_primary();
+    if (pos0 < 0 || primary < 0 || (size_t) primary >= ss.qsa_states.size() ||
+        pos0 > ss.qsa_states[(size_t) primary].max_cells - T) {
+        err = "verify: the window runs past the context";
+        return false;
+    }
     const int sl = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant this window's context pays off with
     if (exec_[sl][T] == nullptr || commit_exec_ == nullptr || ev_done_ == nullptr || pl_ple_rows_.empty()) {
         err = "verify: pipelined window not prepared (capture_all)";
@@ -122,7 +131,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-    if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
+    if (fl_prof_ && !prof_h_.empty()) (void) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
@@ -137,6 +146,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // and the device switch (OnDevice: cudaGetDevice and two cudaSetDevice) made that a few driver calls each time:
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
+    if (g_ == nullptr || ss_ == nullptr || h_flag_ == nullptr || (!ar_on() && h_seq_ == nullptr)) {
+        err = "verify: pipelined service state is uninitialized";
+        return -1;
+    }
     if (!ar_on() && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
         const double now = now_ms();
         if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
@@ -159,11 +172,14 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = 1;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        strata_store_fence();
+#endif
         fl_k_ = fl_total_;
         progress_tick();
         return 1;
     }
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = groups_[T] == 2 ? 2 : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     while (fl_k_ < fl_total_) {
         const int64_t l = lb_ + fl_k_ / G;
@@ -187,6 +203,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             }
             return 0;
         }
+        strata_load_fence();
         const Clock::time_point b = Clock::now();
         ms_wait += now_ms() - fl_since_ms_;
         const int grp = (int) (fl_k_ % G);
@@ -214,6 +231,9 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         }
         if (fl_k_ == 0 && !gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = want;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        strata_store_fence();
+#endif
         ++fl_k_;
         ms_pool += ms_since(b);
         fl_since_ms_ = fl_flush_ms_ = now_ms();
@@ -235,8 +255,13 @@ bool Verifier::done(std::string& err) {
     }
     if (q != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(q); return false; }
     if (copy_used_) {   // no host function of this window may raise flag B in the next one
-        if (cudaStreamQuery(copy_) == cudaErrorNotReady) return false;
+        const cudaError_t cq = cudaStreamQuery(copy_);
+        if (cq == cudaErrorNotReady) return false;
         copy_used_ = false;
+        if (cq != cudaSuccess) {
+            err = std::string("verify: copy stream: ") + cudaGetErrorString(cq);
+            return false;
+        }
     }
     return true;
 }
@@ -280,7 +305,10 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
 bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
-    if (commit_exec_ == nullptr || ev_commit_ == nullptr) { err = "verify: pipelined commit not prepared"; return false; }
+    if (commit_exec_ == nullptr || ev_commit_ == nullptr || h_commit_ == nullptr || ss_ == nullptr) {
+        err = "verify: pipelined commit not prepared";
+        return false;
+    }
     const Clock::time_point t0 = Clock::now();
     if (commit_live_) {   // its graph reads the words below when it starts: the previous one has (a window ago)
         cudaError_t q;
@@ -291,6 +319,9 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+    strata_store_fence();
+#endif
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }

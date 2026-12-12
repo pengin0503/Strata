@@ -14,6 +14,7 @@ import { savedContextOptimizer } from './agent/context-optimizer.mjs';
 import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
+import { helperLimitMin } from './agent/children.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
 import { shouldUseVisualBrowser } from './visual-browser-tools.mjs';
@@ -94,7 +95,8 @@ const DIST = process.env.STRATA_DIST
   : distFlag >= 0
     ? resolve(argv[distFlag + 1] ?? join(ROOT, 'dist'))
     : join(ROOT, 'dist');
-const PORT = Number(process.env.STRATA_PORT ?? 8791);
+const _rawPort = Number(process.env.STRATA_PORT ?? 8791);
+const PORT = Number.isInteger(_rawPort) && _rawPort >= 0 && _rawPort <= 65535 ? _rawPort : 8791;
 const HOST = process.env.STRATA_BIND ?? '127.0.0.1';
 /* The folder chats work in when nothing else is chosen. It is never the app's own folder (the host is started inside its install
    directory, so `process.cwd()` was "host" in the sidebar and the agent could read and write the app): the person's own
@@ -274,6 +276,7 @@ function compactionModelLine() {
   const context = inst?.metrics?.engine?.max_context ?? inst?.context ?? 0;
   if (!inst || !(context > 0)) return null;
   const thresholdTokens = compactionThreshold(context, localOutputBudget(context));
+  if (!Number.isFinite(thresholdTokens)) return null;
   return { name: inst.label || inst.apiModelId, context, thresholdTokens, percent: Math.round((thresholdTokens / context) * 100) };
 }
 /** What Settings -> Chat shows about the summarising point: the saved choice, what answers now, and where it came from. */
@@ -364,9 +367,12 @@ function loadWorkspaces() {
   try {
     const parsed = JSON.parse(readFileSync(WORKSPACES_FILE, 'utf8'));
     if (Array.isArray(parsed) && parsed.length) {
-      // An earlier version saved the app's own folder as the first workspace. The first entry keeps its id (chats point at it) and moves to the default folder.
-      if (parsed[0]?.id === 'root' && typeof parsed[0].path === 'string' && insideApp(parsed[0].path)) parsed[0] = { ...parsed[0], aliases: [...new Set([...(parsed[0].aliases ?? []), parsed[0].path])], path: WORKSPACE, name: WORKSPACE_NAME };
-      return parsed;
+      const valid = parsed.filter(w => w && typeof w === 'object' && typeof w.id === 'string' && typeof w.path === 'string');
+      if (valid.length) {
+        // An earlier version saved the app's own folder as the first workspace. The first entry keeps its id (chats point at it) and moves to the default folder.
+        if (valid[0]?.id === 'root' && insideApp(valid[0].path)) valid[0] = { ...valid[0], aliases: [...new Set([...(Array.isArray(valid[0].aliases) ? valid[0].aliases : []), valid[0].path])], path: WORKSPACE, name: WORKSPACE_NAME };
+        return valid;
+      }
     }
   } catch {
     /* first run */
@@ -412,8 +418,10 @@ const turnSub = createTurnSubsystem({
   store,
   hub,
   models,
+  monitor,
   serving,
   native,
+  agentTools,
   modelProviders,
   visionProbe,
   cognitiveMemoryStore,
@@ -437,7 +445,9 @@ const {
   INTERNAL_SECRET,
   timeskipChoices,
   TIMESKIP_CHOICE_CAP,
+  trials,
   trialByChat,
+  trialActivity,
   executeCognitiveMemoryTool,
   skills,
   syncAgentSkills,
@@ -494,9 +504,11 @@ taskTimer.unref();
 // The share and tunnel listeners take a free port (the next ones above the host's own) instead of a fixed PORT+1 / PORT+2 that Docker, WSL or Hyper-V may hold or reserve.
 // The probe listens on the loopback address only: a probe on 0.0.0.0 made Windows Defender Firewall ask "Allow Node.js to communicate on these networks?" on the
 // first start of every new install path (QA 0213). Reserved or taken ports are caught on any address; the share listener itself binds 0.0.0.0 only when the person turns sharing on.
-const sharePort = await findFreePort(Number(process.env.STRATA_SHARE_PORT ?? PORT + 1), '127.0.0.1', { skip: [PORT] });
+const _rawSharePort = Number(process.env.STRATA_SHARE_PORT ?? PORT + 1);
+const sharePort = await findFreePort(Number.isInteger(_rawSharePort) && _rawSharePort > 0 && _rawSharePort <= 65535 ? _rawSharePort : PORT + 1, '127.0.0.1', { skip: [PORT] });
 const localShare = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'share'), hasKey: () => !!store.get().serving?.apiKey, port: sharePort, allowResponses: true, changed: () => serving.setSharing(localShare.state()) });
-const tunnelPort = await findFreePort(Number(process.env.STRATA_TUNNEL_PORT ?? PORT + 2), '127.0.0.1', { skip: [PORT, sharePort] });
+const _rawTunnelPort = Number(process.env.STRATA_TUNNEL_PORT ?? PORT + 2);
+const tunnelPort = await findFreePort(Number.isInteger(_rawTunnelPort) && _rawTunnelPort > 0 && _rawTunnelPort <= 65535 ? _rawTunnelPort : PORT + 2, '127.0.0.1', { skip: [PORT, sharePort] });
 const tunnelOrigin = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'tunnel'), hasKey: () => !!store.get().serving?.apiKey, host: '127.0.0.1', port: tunnelPort });
 const connector = createConnectorInstaller({ directory: join(store.HOME, 'engine', 'cloudflare'), componentDirectory: join(componentsDirectory(), 'cloudflared') });
 const cloudflare = createCloudflare({ origin: tunnelOrigin, originUrl: `http://127.0.0.1:${tunnelPort}`, hasKey: () => !!store.get().serving?.apiKey, changed: serving.setTunnel, locate: connector.locate, prepareConnector: connector.ensure, connectorInfo: connector.connector, findRunning: findRunningConnector });
@@ -565,20 +577,21 @@ const staticFile = createStaticHandler({ distDir: DIST, guard });
 
 const handleCoreApi = createCoreApiRoutes({
   HERE, ROOT, DIST, PORT, HOST, WORKSPACE,
-  hub, store, chatStore, trackChatSave, modelProviders, withPictureAnswers, imageModels,
-  control, appUi, appVersion, appUpdater, shellNotifier, shellState, native, agent,
+  hub, store, chatStore, trackChatSave, helperRecords, modelProviders, withPictureAnswers, imageModels,
+  control, appUi, appVersion, appUpdater, shellNotifier, shellState, native, agent, agentTools,
   visualBrowser, visualBrowserToken, activeVisualTurns, cognitiveMemoryToken, cognitiveMemoryStore,
   workspaceIndexManager, executeCognitiveMemoryTool, hardware, models, engine, monitor, serving,
   supervisor, runtimeModels, runtimeState, setupState, currentBackend, detectBackend,
-  localShare, cloudflare, connector, chatFolders, state,
+  localShare, cloudflare, connector, chatFolders, nativeDrops, shutdown: () => shutdown(), state,
 });
 
 const handleWorkspaceApi = createWorkspaceApiRoutes({
-  ROOT, PORT, WORKSPACE, insideApp, hub, store, models, native, agent,
-  tuning, forkTs, timeskip, tasks, chatFolders, chatRoot, uploads, nativeDrops, userRules,
+  ROOT, PORT, WORKSPACE, insideApp, hub, store, models, native, agent, supervisor,
+  modelProviders, visionProbe, tuning, forkTs, timeskip, tasks, chatFolders, chatRoot,
+  chatAttachments, uploads, nativeDrops, userRules, workspaceIndexManager, cognitiveMemoryStore,
   runTurn, skills, syncAgentSkills, workspaceListing, saveWorkspaces,
   CREATED_SKILLS, TIMESKIP_REVISE, INTERNAL_SECRET, timeskipChoices, TIMESKIP_CHOICE_CAP,
-  trialByChat, watchTrial, stopTrial, state,
+  trials, trialByChat, trialActivity, watchTrial, stopTrial, state,
 });
 
 const { handleAgentApi, openai } = createAgentAndOpenAiRoutes({
@@ -643,7 +656,7 @@ async function api(req, res, path, method, url) {
         } finally {
           activeVisualTurns.delete(chatId);
         }
-        res.end();
+        safeResEnd(res);
         return undefined;
       }
       let priorArtifactHtml = null;
@@ -769,20 +782,26 @@ async function api(req, res, path, method, url) {
 
     // A plain chat turn says what it is doing too (reading the message, thinking with a token count, writing).
     const plain = withPlainStatus(frame => { safeSseWrite(res, `${JSON.stringify(frame)}\n`); });
-    res.on('close', () => plain.dispose());
-    await runTurn({
-      message,
-      history: Array.isArray(body.history) ? body.history : [],
-      onFrame: plain,
-      signal: controller.signal,
-      req,
-      client: 'Strata chat',
-      workspaceId,
-      sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
-      remoteModel: body.remoteModel ?? null,
-      nativeModelId:body.nativeModelId,
-      images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,
-    });
+    const onPlainClose = () => plain.dispose();
+    res.on('close', onPlainClose);
+    try {
+      await runTurn({
+        message,
+        history: Array.isArray(body.history) ? body.history : [],
+        onFrame: plain,
+        signal: controller.signal,
+        req,
+        client: 'Strata chat',
+        workspaceId,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+        remoteModel: body.remoteModel ?? null,
+        nativeModelId:body.nativeModelId,
+        images,useTools:body.useTools===true,thinking:body.thinking??'high',thinkingBudget:Number.isInteger(body.thinkingBudget)&&body.thinkingBudget>0?Math.min(body.thinkingBudget,262144):0,
+      });
+    } finally {
+      res.off('close', onPlainClose);
+      plain.dispose();
+    }
     safeResEnd(res);
     return undefined;
   }
@@ -811,10 +830,11 @@ server.listen(PORT, HOST, () => {
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
 let stopping=false;
+let parentWatchTimer=null;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
   clearInterval(housekeepingTimer);
-  clearInterval(taskTimer);tasks.close();
+  clearInterval(taskTimer);if(parentWatchTimer)clearInterval(parentWatchTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
@@ -836,7 +856,8 @@ if (process.env.STRATA_EXIT_WITH_PARENT === '1') {
     if (process.ppid !== parent) return true;
     try { process.kill(parent, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
   };
-  setInterval(() => { if (gone()) void shutdown().catch(err => { console.error('[strata] shutdown:', err); process.exit(1); }); }, 1000).unref();
+  parentWatchTimer = setInterval(() => { if (gone()) void shutdown().catch(err => { console.error('[strata] shutdown:', err); process.exit(1); }); }, 1000);
+  parentWatchTimer.unref?.();
 }
 
 process.on('unhandledRejection', err => {

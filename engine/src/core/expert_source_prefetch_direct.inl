@@ -9,7 +9,7 @@ public:
     struct Batch {
         std::function<void()> fn;
         size_t to_claim = 0;
-        std::atomic<size_t> remaining{0};
+        alignas(64) std::atomic<size_t> remaining{0};
         std::mutex done_mu;
         std::condition_variable done_cv;
     };
@@ -26,6 +26,7 @@ public:
     }
 
     std::shared_ptr<Batch> submit(size_t count, std::function<void()> fn) {
+        if (count == 0) return nullptr;
         auto b = std::make_shared<Batch>();
         b->fn = std::move(fn);
         b->to_claim = count;
@@ -94,11 +95,16 @@ private:
                 b = queue_.front();
                 if (--b->to_claim == 0) queue_.pop_front();
             }
+            struct DoneGuard {
+                Batch* b;
+                ~DoneGuard() {
+                    if (b->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        std::lock_guard<std::mutex> lk(b->done_mu);
+                        b->done_cv.notify_all();
+                    }
+                }
+            } done_guard{b.get()};
             b->fn();
-            if (b->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> lk(b->done_mu);
-                b->done_cv.notify_all();
-            }
         }
     }
 
@@ -369,9 +375,11 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
                 const uint64_t len = layer_blob_bytes_[(size_t) l];
                 if (len > 0) {
                     const uintptr_t p = (uintptr_t) b;
-                    const uintptr_t a0 = p & ~(pg - 1);
-                    const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                    if (a1 > a0) spans.emplace_back(a0, a1);
+                    if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
+                        const uintptr_t a0 = p & ~(pg - 1);
+                        const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+                        if (a1 > a0) spans.emplace_back(a0, a1);
+                    }
                 }
             }
             continue;
@@ -381,9 +389,11 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
             const uint64_t len = role_bytes_[k];
             if (len == 0) continue;
             const uintptr_t p = (uintptr_t) (role_ptr_[k] + (size_t) ((uint64_t) e * len));
-            const uintptr_t a0 = p & ~(pg - 1);
-            const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-            if (a1 > a0) spans.emplace_back(a0, a1);
+            if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
+                const uintptr_t a0 = p & ~(pg - 1);
+                const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+                if (a1 > a0) spans.emplace_back(a0, a1);
+            }
         }
     }
     if (!spans.empty()) {
@@ -391,7 +401,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         uintptr_t cur_a0 = spans[0].first;
         uintptr_t cur_a1 = spans[0].second;
         for (size_t i = 1; i < spans.size(); ++i) {
-            if (spans[i].first <= cur_a1 + kMergeGap) {
+            if (spans[i].first <= cur_a1 || spans[i].first - cur_a1 <= kMergeGap) {
                 if (spans[i].second > cur_a1) cur_a1 = spans[i].second;
             } else {
                 (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
@@ -497,9 +507,11 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
                         const uint64_t len = role_bytes_[i];
                         if (len == 0) continue;
                         const uintptr_t p = (uintptr_t) (role_ptr_[i] + (size_t) ((uint64_t) f.e * len));
-                        const uintptr_t a0 = p & ~(pg - 1);
-                        const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                        if (a1 > a0) slices.emplace_back(a0, a1);
+                        if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
+                            const uintptr_t a0 = p & ~(pg - 1);
+                            const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+                            if (a1 > a0) slices.emplace_back(a0, a1);
+                        }
                     }
                 }
             } else if (base_ != nullptr) {
@@ -510,9 +522,11 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
                     const uint64_t len = layer_blob_bytes_[(size_t) f.layer];
                     if (len == 0) continue;
                     const uintptr_t p = (uintptr_t) ptr;
-                    const uintptr_t a0 = p & ~(pg - 1);
-                    const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
-                    if (a1 > a0) slices.emplace_back(a0, a1);
+                    if (p <= std::numeric_limits<uintptr_t>::max() - (pg - 1) && len <= (uint64_t) (std::numeric_limits<uintptr_t>::max() - (pg - 1) - p)) {
+                        const uintptr_t a0 = p & ~(pg - 1);
+                        const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+                        if (a1 > a0) slices.emplace_back(a0, a1);
+                    }
                 }
             }
             if (!slices.empty()) {
@@ -521,7 +535,7 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
                 uintptr_t cur_a0 = slices[0].first;
                 uintptr_t cur_a1 = slices[0].second;
                 for (size_t i = 1; i < slices.size(); ++i) {
-                    if (slices[i].first <= cur_a1 + kMergeGap) {
+                    if (slices[i].first <= cur_a1 || slices[i].first - cur_a1 <= kMergeGap) {
                         if (slices[i].second > cur_a1) cur_a1 = slices[i].second;
                     } else {
                         (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
@@ -768,7 +782,8 @@ bool FileExpertSource::drop_mapping(std::string& why) {
 uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, int64_t)>& keep) {
 #if defined(__linux__)
     if (unmapped_) return 0;
-    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uint64_t page = ps > 0 ? (uint64_t) ps : 4096ull;
     struct DropSpan {
         int fd;
         uint64_t a;
@@ -779,10 +794,14 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
     spans.clear();
     // the whole pages of [p, p + n): a page that also holds a neighbouring blob stays (that neighbour may be kept)
     auto enqueue = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
-        const uint64_t a = ((uint64_t) (uintptr_t) p + page - 1) & ~(page - 1);
-        const uint64_t b = ((uint64_t) (uintptr_t) p + n) & ~(page - 1);
-        if (p == nullptr || b <= a) return;
-        spans.push_back({fd, a, b, off + (a - (uint64_t) (uintptr_t) p)});
+        if (p == nullptr || n == 0) return;
+        const uint64_t base_addr = (uint64_t) (uintptr_t) p;
+        if (base_addr > std::numeric_limits<uint64_t>::max() - (page - 1) ||
+            n > std::numeric_limits<uint64_t>::max() - base_addr) return;
+        const uint64_t a = (base_addr + page - 1) & ~(page - 1);
+        const uint64_t b = (base_addr + n) & ~(page - 1);
+        if (b <= a) return;
+        spans.push_back({fd, a, b, off + (a - base_addr)});
     };
     for (int64_t l = 0; l < n_layers_; ++l)
         for (int64_t e = 0; e < n_expert_; ++e) {
@@ -814,7 +833,8 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
     DropSpan cur = spans[0];
     for (size_t i = 1; i < spans.size(); ++i) {
         const DropSpan& nxt = spans[i];
-        if (nxt.fd == cur.fd && nxt.a <= cur.b && (nxt.a - cur.a) == (nxt.foff - cur.foff)) {
+        if (nxt.fd == cur.fd && nxt.a <= cur.b && nxt.foff >= cur.foff &&
+            (nxt.a - cur.a) == (nxt.foff - cur.foff)) {
             if (nxt.b > cur.b) cur.b = nxt.b;
         } else {
             flush_span(cur);

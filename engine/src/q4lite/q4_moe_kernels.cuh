@@ -7,15 +7,39 @@ namespace {
 
 namespace dk = strata::ling32::gpu::dev;
 
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
 #define Q4_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // data of other blocks, read after their fence
 #else
 #define Q4_LDCG(p) __ldcg(p)
 #endif
 #if defined(STRATA_HIP_LDS_BARRIER)
 #define Q4_MOE_LDS_BARRIER() STRATA_HIP_LDS_BARRIER()
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+#define Q4_MOE_LDS_BARRIER() asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory")
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+#define Q4_MOE_LDS_BARRIER() do { \
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10)); \
+    __builtin_amdgcn_s_barrier(); \
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+} while (0)
 #else
 #define Q4_MOE_LDS_BARRIER() __syncthreads()
+#endif
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+// RX 7800 XT (gfx1101, RDNA3 Wave32): 6 blocks/CU on memory-bound k_gemv (24 waves/CU, 128 VGPR cap);
+// keep 2 blocks/CU on register-heavy k_fused / k_grouped / k_tc to prevent VGPR spilling.
+#define Q4_MOE_LB_GEMV      __launch_bounds__(128, 6)
+#define Q4_MOE_LB_FUSED     __launch_bounds__(256, 2)
+#define Q4_MOE_LB_GROUPED   __launch_bounds__(128, 2)
+#define Q4_MOE_LB_SPLIT_ACT __launch_bounds__(256, 4)
+#define Q4_MOE_LB_TC        __launch_bounds__(128, 2)
+#else
+#define Q4_MOE_LB_GEMV      __launch_bounds__(128, 4)
+#define Q4_MOE_LB_FUSED     __launch_bounds__(256, 2)
+#define Q4_MOE_LB_GROUPED   __launch_bounds__(128, 2)
+#define Q4_MOE_LB_SPLIT_ACT __launch_bounds__(256, 4)
+#define Q4_MOE_LB_TC        __launch_bounds__(128, 2)
 #endif
 constexpr unsigned kFull = 0xFFFFFFFFu;
 #ifndef Q4_RB
@@ -39,7 +63,7 @@ constexpr int kGNT = 16;     // pairs per tile in the grouped kernels
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- small helpers
 __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
-#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
     return __dp4a(a, b, c);
 #else
     int r = c;   // sm_60 and the host pass: four signed byte products in plain integer arithmetic (no asm)
@@ -53,11 +77,15 @@ __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
 
 template <int M>
 __device__ __forceinline__ float moe_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    static_assert(M == 1 || M == 2 || M == 4 || M == 8 || M == 16, "moe_shfl_xor_f32 mask must be power of two in 1..16");
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && \
+    (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
     return __shfl_xor(v, M, 32);
 #else
     return __shfl_xor_sync(kFull, v, M);
@@ -252,7 +280,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 // ---------------------------------------------------------------------------------------------------------------------------------------------- per-pair gate/up and down
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
 template <bool DN, bool Q8>
-__global__ void __launch_bounds__(128, 4) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
+__global__ void Q4_MOE_LB_GEMV k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
                                               const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -327,7 +355,7 @@ __device__ __forceinline__ void ensure_tab(int& kind, uint32_t* s_tab, const uin
     }
 }
 
-__global__ void __launch_bounds__(256, 2) k_fused(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int D, int I,
+__global__ void Q4_MOE_LB_FUSED k_fused(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int D, int I,
                                                const float* __restrict__ act_in, float lim, int post_silu, float* gu, float* __restrict__ ye, int* ctr, const uint8_t* const* __restrict__ slab_ptrs,
                                                const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) float act_s[1024];
@@ -398,7 +426,7 @@ __global__ void __launch_bounds__(256, 2) k_fused(const uint8_t* __restrict__ se
                     dk::fwht128_warp(vv, lane);
                     *reinterpret_cast<float4*>(act_s + warp * 128 + lane * 4) = make_float4(vv[0], vv[1], vv[2], vv[3]);
                 }
-                __syncthreads();
+                Q4_MOE_LDS_BARRIER();
                 cur = p;
             }
             dispatch_code(d.dn_code, [&](auto cc) {
@@ -464,7 +492,7 @@ __global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, 
 
 // grid (row blocks, max_tiles), block 128 = 4 warps x kGRB rows.  DN = false: gu[pp][r] = W_gu(r) . x[pp / top_k]; DN = true: ye[pp][r] = W_dn(r) . act[pp]
 template <bool DN>
-__global__ void __launch_bounds__(128, 2) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
+__global__ void Q4_MOE_LB_GROUPED k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const float* __restrict__ act,
                                                  float* __restrict__ out, const uint32_t* __restrict__ e8p) {
@@ -552,7 +580,7 @@ constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
 
 // x [n_groups * 64] floats -> hi / lo / mid fp16 [n_groups * 64] and isc [n_groups] (the inverse of the group's power-of-two scale).  One warp per 64-group.
 template <int MODE>
-__global__ void __launch_bounds__(256, 4) k_split_act(const float* __restrict__ x, size_t n_groups, __half* __restrict__ xh, __half* __restrict__ xl, __half* __restrict__ xm, float* __restrict__ isc_out) {
+__global__ void Q4_MOE_LB_SPLIT_ACT k_split_act(const float* __restrict__ x, size_t n_groups, __half* __restrict__ xh, __half* __restrict__ xl, __half* __restrict__ xm, float* __restrict__ isc_out) {
     const size_t gi = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (gi >= n_groups) return;
     const int lane = threadIdx.x & 31;
@@ -863,7 +891,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 
 // the expert kernel: one tile of one expert per blockIdx.y; only the tiles whose expert has code C work
 template <int C, bool DN, int MODE, int TN>
-__global__ void __launch_bounds__(128, 2) k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
+__global__ void Q4_MOE_LB_TC k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
                                             const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
@@ -886,7 +914,7 @@ __global__ void __launch_bounds__(128, 2) k_tc(const uint8_t* __restrict__ sec4,
 // dense GEMM: out[t][r] = W_row(r) . x[t] for tokens t < N (x pre-split like the experts' activations), tile (row block blockIdx.x, token tile blockIdx.y, K slice blockIdx.z of nz): the slice's
 // partial sums go to out + z * zstride (the caller sums the slices)
 template <int C, int MODE, int TN>
-__global__ void __launch_bounds__(128, 2) k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
+__global__ void Q4_MOE_LB_TC k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
                                                   const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     return;

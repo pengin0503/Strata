@@ -58,6 +58,22 @@ bool env_head_host() {
     static const bool v = std::getenv("STRATA_HEAD_HOST") != nullptr;
     return v;
 }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+bool env_peer_head_split() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_PEER_HEAD_SPLIT");
+        return s != nullptr && std::atoi(s) != 0;
+    }();
+    return v;
+}
+bool env_peer_no_p2p() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_PEER_NO_P2P");
+        return s != nullptr && std::atoi(s) != 0;
+    }();
+    return v;
+}
+#endif
 bool env_q8_sm60() {
     static const bool v = std::getenv("STRATA_Q8_SM60") != nullptr;
     return v;
@@ -159,7 +175,6 @@ void NativeHead::unload() {
 
 bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err,
                       int peer_device) {
-    (void) peer_device;   // Single-GPU RX 7800 XT (gfx1101) HIP build; CUDA P2P head split stripped
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
         err = "native head requires positive int32 dimensions and whole 256-value rows";
@@ -187,7 +202,94 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         void* weights = nullptr;
         void* scratch = nullptr;
         void* host = nullptr;
+        int dev0 = -1;
+        if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
         const bool ask_host = env_head_host();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+        if (env_peer_head_split() && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+            !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && env_q8_sm60()) &&
+            n_out >= 2 && !env_peer_no_p2p()) {
+            int p01 = 0, p10 = 0;
+            cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
+            cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
+            if (p01 && p10) {
+                cudaError_t e0 = cudaDeviceEnablePeerAccess(peer_device, 0);
+                if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e0 = cudaSuccess; }
+                cudaError_t e1 = cudaSuccess;
+                {
+                    ScopedDev on1(peer_device);
+                    e1 = cudaDeviceEnablePeerAccess(dev0, 0);
+                    if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e1 = cudaSuccess; }
+                }
+                if (e0 == cudaSuccess && e1 == cudaSuccess) {
+                    const int rows0 = (int) (n_out / 2), rows1 = (int) (n_out - rows0);
+                    const uint64_t row_b = bytes / (uint64_t) n_out;
+                    const uint64_t bytes0 = (uint64_t) rows0 * row_b, bytes1 = (uint64_t) rows1 * row_b;
+                    const int qcols = (int) strata::kernels::kVerifyMaxT;
+                    const int max_st = std::max((int) strata::kernels::kVerifyLongT, qcols);
+                    bool ok0 = false, ok1 = false;
+                    cudaEvent_t ein = nullptr, edone = nullptr;
+                    cudaStream_t ps = nullptr;
+                    device_ = dev0;
+                    peer_device_ = peer_device;
+                    ok0 = cudaMalloc(&weights_, bytes0) == cudaSuccess &&
+                          cudaMalloc(&scratch_, strata::kernels::native_q8_1_bytes((int) n_in, 1)) == cudaSuccess &&
+                          cudaEventCreateWithFlags(&ein, cudaEventDisableTiming) == cudaSuccess &&
+                          cudaMalloc((void**) &max_val0_, (size_t) max_st * sizeof(float)) == cudaSuccess &&
+                          cudaMalloc((void**) &max_idx0_, (size_t) max_st * sizeof(int32_t)) == cudaSuccess &&
+                          cudaMalloc((void**) &max_val1_, (size_t) max_st * sizeof(float)) == cudaSuccess &&
+                          cudaMalloc((void**) &max_idx1_, (size_t) max_st * sizeof(int32_t)) == cudaSuccess &&
+                          cudaMalloc((void**) &nf1_, (size_t) max_st * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t)) == cudaSuccess;
+                    ev_in_ = ein;
+                    if (ok0) {
+                        ScopedDev on1(peer_device);
+                        ok1 = cudaMalloc(&peer_weights_, bytes1) == cudaSuccess &&
+                              cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) == cudaSuccess &&
+                              cudaEventCreateWithFlags(&edone, cudaEventDisableTiming) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_xq_, strata::kernels::native_q8_1_bytes((int) n_in, qcols)) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_xil_, strata::kernels::native_q8_1_il_bytes((int) n_in, std::max(4, qcols))) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_logits_, (size_t) max_st * (size_t) rows1 * sizeof(float)) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_arg_scratch_, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_max_val_, (size_t) max_st * sizeof(float)) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_max_idx_, (size_t) max_st * sizeof(int32_t)) == cudaSuccess &&
+                              cudaMalloc((void**) &peer_nf_, (size_t) max_st * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t)) == cudaSuccess;
+                        peer_stream_ = ps;
+                        ev_done_ = edone;
+                        if (ok1) ok1 = cudaMemset(peer_arg_scratch_, 0, strata::kernels::argmax_rows_scratch_bytes(max_st)) == cudaSuccess;
+                    }
+                    if (ok0 && ok1) {
+                        const auto* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
+                        strata::platform::advise_willneed(raw, bytes);
+                        ok0 = cudaMemcpy(weights_, raw, bytes0, cudaMemcpyHostToDevice) == cudaSuccess;
+                        if (ok0) {
+                            ScopedDev on1(peer_device);
+                            ok1 = cudaMemcpy(peer_weights_, raw + bytes0, bytes1, cudaMemcpyHostToDevice) == cudaSuccess;
+                        }
+                    }
+                    if (ok0 && ok1) {
+                        split_rows0_ = rows0;
+                        split_rows1_ = rows1;
+                        max_split_t_ = max_st;
+                        bytes_ = bytes;
+                        n_in_ = (int) n_in;
+                        n_out_ = (int) n_out;
+                        type_ = (int) tensor->type;
+                        std::fprintf(stderr,
+                                     "strata generate: STRATA_PEER_HEAD_SPLIT=1: split output head (%s) across GPU %d (%d rows, %.1f MiB) "
+                                     "and peer GPU %d (%d rows, %.1f MiB) over P2P\n",
+                                     strata::ggml_type_name(tensor->type), dev0, rows0, (double) bytes0 / 1048576.0,
+                                     peer_device, rows1, (double) bytes1 / 1048576.0);
+                        return true;
+                    }
+                    (void) cudaGetLastError();
+                    unload();
+                    std::fprintf(stderr, "strata generate: STRATA_PEER_HEAD_SPLIT=1 fell back to single-GPU output head (P2P allocation failed)\n");
+                }
+            }
+        }
+#else
+        (void) peer_device;
+#endif
         // SHORT OF VRAM: the head in mapped pinned host memory. Taken only when the allocation in VRAM fails
         // (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.
         cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
@@ -579,7 +681,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         } else {
             std::memcpy(host_, gguf.tensor_data(*t), bytes_);
             void* d = nullptr;
-            // HIP: if the driver refuses a device alias for the mapped allocation, fall back cleanly to VRAM.
+#if defined(STRATA_USE_HIP)
+            // #325: the Windows HIP stack can refuse the device alias of a mapped allocation; fall back cleanly to VRAM.
             if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess || d == nullptr) {
                 (void) cudaGetLastError();
                 d = nullptr;
@@ -592,6 +695,15 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                 host_ = nullptr;
                 std::fprintf(stderr, "strata: native embedding: no device alias for the mapped table, kept in VRAM\n");
             }
+#else
+            if (cudaHostGetDevicePointer(&d, host_, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFreeHost(host_);
+                host_ = nullptr;
+                err = "native embedding: no device alias for the mapped table";
+                return false;
+            }
+#endif
             dev_ = d;
         }
         type_ = (int) t->type;

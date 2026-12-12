@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
@@ -57,7 +58,9 @@ STALE_PARTIAL_SECONDS = 24 * 3600
 def megabytes(n) -> int:
     """Decimal megabytes (1 MB = 1,000,000 bytes), rounded half up, at least 1: the one figure for an engine's size in the Terminal, the app
     (app/host/src/lib/format.ts megabytes) and the release page. Both sides are tested on the same numbers."""
-    return max(1, int((n or 0) / 1_000_000 + 0.5))
+    if isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(float(n)):
+        return 1
+    return max(1, int(max(0.0, float(n)) / 1_000_000 + 0.5))
 
 
 class UpdateError(RuntimeError):
@@ -263,6 +266,12 @@ def _run_reaped(cmd: list[str], *, timeout: float, env: dict | None = None, cwd:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
         raise
 
 
@@ -335,13 +344,23 @@ class State:
         self.data["schema_version"] = 1
         descriptor, temp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=self.path.parent)
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            try:
+                stream = os.fdopen(descriptor, "w", encoding="utf-8")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
             _atomic_mod.replace(temp, self.path)
         finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+            try:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------------------------- hardware
@@ -589,7 +608,9 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             elif m.isfile():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 source = tar.extractfile(m)
-                with target.open("wb") as out:
+                if source is None:
+                    continue
+                with source, target.open("wb") as out:
                     shutil.copyfileobj(source, out)
                 if m.mode & 0o111:
                     target.chmod(0o755)
@@ -1227,7 +1248,23 @@ def _same_failure_again(ctx: "Context | None", component: ec.EngineComponent, re
         before = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(now), encoding="utf-8")
+        descriptor, temp = tempfile.mkstemp(prefix=".last-fail-", suffix=".tmp", dir=path.parent)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "w", encoding="utf-8")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
+                json.dump(now, stream)
+                stream.flush()
+            _atomic_mod.replace(temp, path)
+        finally:
+            try:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            except OSError:
+                pass
     except OSError:
         pass
     return isinstance(before, dict) and before.get("version") == now["version"] and before.get("reason") == now["reason"]
@@ -1499,9 +1536,10 @@ _LOW_RAM_FLAGS = ("--mmap-experts", "--resident-experts")
 def _flag_number(args: list[str], flag: str) -> float | None:
     if flag in args[:-1]:
         try:
-            return float(args[args.index(flag) + 1])
-        except ValueError:
+            val = float(args[args.index(flag) + 1])
+        except (ValueError, TypeError):
             return None
+        return val if math.isfinite(val) and val >= 0 else None
     return None
 
 
@@ -2285,9 +2323,25 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         section = state.section("control")
         section["previous"] = previous
         pointer = control_dir(root) / "active.json"
-        temp = pointer.with_suffix(".tmp")
-        temp.write_text(json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256}), encoding="utf-8")
-        _atomic_mod.replace(temp, pointer)
+        payload = json.dumps({"version": pkg.version, "folder": pkg.version, "sha256": pkg.sha256})
+        descriptor, temp = tempfile.mkstemp(prefix=".active-", suffix=".tmp", dir=pointer.parent)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "w", encoding="utf-8")
+            except BaseException:
+                os.close(descriptor)
+                raise
+            with stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _atomic_mod.replace(temp, pointer)
+        finally:
+            try:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            except OSError:
+                pass
         keep = {pkg.version} | ({previous["folder"]} if previous and previous.get("folder") else set())
         for entry_dir in control_dir(root).iterdir():
             if entry_dir.is_dir() and entry_dir.name not in keep and not folder_use.in_use(entry_dir):      # (never the Control a running server runs from)

@@ -63,9 +63,11 @@ export function createBridgeControls(ctx) {
       }
     };
     syncLast();
+    let stream = null;
     const handleItem = (item, replay = false) => {
+      if (!item || typeof item !== 'object') return;
       if (item.type === 'snapshot') {
-        for (const r of item.records ?? []) if (r.type === 'event') handleItem({ type: 'event', event: r.event }, true);
+        for (const r of Array.isArray(item.records) ? item.records : []) if (r?.type === 'event' && r.event) handleItem({ type: 'event', event: r.event }, true);
         return;
       }
       if (!replay && (item.type === 'assistant-stream' || (item.type === 'event' && ['turn/start', 'step/start', 'tool/call'].includes(item.event?.type)))) {
@@ -75,8 +77,8 @@ export function createBridgeControls(ctx) {
       syncLast();
       if (!replay && entry.sawLiveEvent && cp.finished) { entry.done = true; stream?.close?.(); scheduleIdleReap(); }
     };
-    const finishIdle = () => { entry.done = true; scheduleIdleReap(); };
-    const stream = typeof runtime.gw.openStream === 'function'
+    const finishIdle = () => { if (entry.done) return; entry.done = true; scheduleIdleReap(); };
+    stream = typeof runtime.gw.openStream === 'function'
       ? runtime.gw.openStream('session/follow', {
           request: { address: { kind: 'subagent', parentSessionId, childSessionId: helperId, mode: 'continuable' }, assistantStream: true },
         }, {
@@ -213,11 +215,12 @@ export function createBridgeControls(ctx) {
   async function approve({ chatId, callId, decision }) {
     allowWork();
     const sessionId = sessionMap[chatId]?.sessionId;
-    const [maybeChild] = String(callId).split(':');
-    const ownHelper = callId.includes(':') && chats.get(chatId)?.turn?.children.has(maybeChild);
-    const key = ownHelper ? callId : `${sessionId}:${callId}`;
+    const callStr = String(callId ?? '');
+    const [maybeChild] = callStr.split(':');
+    const ownHelper = callStr.includes(':') && chats.get(chatId)?.turn?.children?.has(maybeChild);
+    const key = ownHelper ? callStr : `${sessionId}:${callStr}`;
     let entry = sessionId ? pending.get(key) : null;
-    for (let i = 0; !entry && sessionId && i < 40 && getRt()?.hp.running; i++) {
+    for (let i = 0; !entry && sessionId && i < 40 && getRt()?.hp?.running; i++) {
       await new Promise(r => after(50, r));
       entry = pending.get(key);
     }
@@ -241,20 +244,27 @@ export function createBridgeControls(ctx) {
       if (r?.result?.kind !== 'success') return null;
       const v = safeParseJsonObject(r.result.text, null);
       if (!v) return null;
-      return Number.isFinite(v.tokens) ? { tokens: Math.round(v.tokens), window: Number(v.window) > 0 ? Math.round(v.window) : 0 } : null;
+      const rawTok = typeof v.tokens === 'boolean' ? NaN : Number(v.tokens);
+      const rawWin = typeof v.window === 'boolean' ? NaN : Number(v.window);
+      return Number.isFinite(rawTok) && rawTok >= 0
+        ? { tokens: Math.round(rawTok), window: Number.isFinite(rawWin) && rawWin > 0 ? Math.round(rawWin) : 0 }
+        : null;
     } catch { return null; }
   }
 
   async function fitCheck({ runtime, route, sessionId, fresh, history, message }) {
+    if (!route || typeof route !== 'object') return null;
     const inst = localInstances().find(i => i.id === route.instanceId);
-    if (!inst || !(route.contextWindow > 0)) return null;
-    const carried = fresh && history.length ? withEarlierConversation(history, message) : message;
+    if (!inst || !Number.isFinite(route.contextWindow) || !(route.contextWindow > 0)) return null;
+    const hist = Array.isArray(history) ? history : [];
+    const msg = String(message ?? '');
+    const carried = fresh && hist.length ? withEarlierConversation(hist, msg) : msg;
     if (carried.length < COUNT_ABOVE_CHARS) return null;
     const count = text => countTokens({ baseUrl: inst.baseUrl, key: inst.key, model: inst.modelId, text });
     let tokens = await count(carried);
     if (tokens == null) return null;
     const now = fresh ? null : await contextOf(runtime, sessionId);
-    const window = now?.window || route.contextWindow;
+    const window = Number.isFinite(now?.window) && now.window > 0 ? now.window : route.contextWindow;
     const pressure = now?.tokens ?? 0;
     const reply = localOutputBudget(window);
     const threshold = compactionThreshold(window, reply);
@@ -281,8 +291,11 @@ export function createBridgeControls(ctx) {
   }
 
   function summarizedNote(before, after, window) {
-    const w = after?.window || before?.window || window || 0;
-    const pct = v => Math.max(0, Math.min(100, Math.round(100 * (Number(v.tokens) || 0) / w)));
+    const w = [after?.window, before?.window, window].find(n => Number.isFinite(n) && n > 0) ?? 0;
+    const pct = v => {
+      const t = typeof v?.tokens === 'boolean' ? NaN : Number(v?.tokens);
+      return w > 0 && Number.isFinite(t) ? Math.max(0, Math.min(100, Math.round(100 * t / w))) : 0;
+    };
     const known = w > 0 && before && after;
     const template = known ? FIT_TEXT.summarized : FIT_TEXT.summarizedShort;
     const values = known ? [pct(before), pct(after)] : [];
@@ -310,8 +323,9 @@ export function createBridgeControls(ctx) {
     }
     if (done.reason === 'busy') return say(FIT_TEXT.compactBusy);
     if (done.reason === 'nothing') {
-      const w = done.before?.window || 0;
-      const pct = w > 0 && done.before ? Math.round(100 * done.before.tokens / w) : 0;
+      const w = Number.isFinite(done.before?.window) && done.before.window > 0 ? done.before.window : 0;
+      const t = Number.isFinite(done.before?.tokens) ? done.before.tokens : 0;
+      const pct = w > 0 ? Math.max(0, Math.min(100, Math.round(100 * t / w))) : 0;
       return say(pct >= 60 ? FIT_TEXT.nothingFull : FIT_TEXT.nothingToSummarize, pct >= 60 ? [pct] : []);
     }
     return say(FIT_TEXT.compactFailed);
@@ -327,7 +341,7 @@ export function createBridgeControls(ctx) {
   function prepareForUpdate() {
     const existing = getPreparation();
     if (existing) return existing.then(report => {
-      if (!existsSync(report.checkpoint)) throw new Error('The saved update checkpoint is missing.');
+      if (!report?.checkpoint || !existsSync(report.checkpoint)) throw new Error('The saved update checkpoint is missing.');
       return report;
     });
     setUpdatePaused(true);
@@ -360,8 +374,9 @@ export function createBridgeControls(ctx) {
     const receipts = [];
     const gitState = () => Promise.all(folders.map(workspaceState));
 
+    const safeTimeoutMs = (ms, fallback) => (Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : fallback);
     const until = async (check, ms, reason) => {
-      const end = Date.now() + ms;
+      const end = Date.now() + safeTimeoutMs(ms, 10_000);
       while (!check()) {
         if (Date.now() >= end) throw new Error(reason);
         await new Promise(resolve => after(25, resolve));
@@ -377,13 +392,13 @@ export function createBridgeControls(ctx) {
         const results = await Promise.allSettled(helpers.map(async ({ c, turn, child }) => {
           const receipt = { chatId: c.id, helperId: child.id, confirmed: false };
           receipts.push(receipt);
-          if (!child.done) await beforeAbort(() => turn.stopChild(child), AbortSignal.timeout(helperStopMs));
+          if (!child.done) await beforeAbort(() => turn.stopChild(child), AbortSignal.timeout(safeTimeoutMs(helperStopMs, 10_000)));
           await until(() => child.confirmedEnd, helperStopMs, 'Helper did not confirm its stop: ' + child.id);
           receipt.confirmed = true;
           acknowledged.add(child);
         }));
         const refused = results.filter(result => result.status === 'rejected');
-        if (refused.length) throw new Error(refused.map(result => result.reason.message).join(', '));
+        if (refused.length) throw new Error(refused.map(result => result.reason?.message ?? String(result.reason)).join(', '));
       }
       const parentStops = await Promise.allSettled(turns.map(async ({ c, turn, starting: wasStarting }) => {
         if (!turn && !wasStarting) return;
@@ -398,9 +413,9 @@ export function createBridgeControls(ctx) {
         receipt.confirmed = true;
       }));
       const failedParents = parentStops.filter(result => result.status === 'rejected');
-      if (failedParents.length) throw new Error(failedParents.map(result => result.reason.message).join(', '));
+      if (failedParents.length) throw new Error(failedParents.map(result => result.reason?.message ?? String(result.reason)).join(', '));
       const starting = getStarting();
-      if (starting) await beforeAbort(() => starting, AbortSignal.timeout(startTimeoutMs));
+      if (starting) await beforeAbort(() => starting, AbortSignal.timeout(safeTimeoutMs(startTimeoutMs, 20_000)));
       await until(() => targets.every(c => !c.turn && !c.starting && !c.holding), controlRpcMs, 'An agent session is still busy.');
       for (const { turn } of turns) {
         if (turn && [...turn.children.values()].some(child => !acknowledged.has(child) || !child.confirmedEnd)) throw new Error('A helper has no confirmed end event.');
@@ -411,7 +426,7 @@ export function createBridgeControls(ctx) {
       const checkpoint = await saveCheckpoint(checkpointDir, 'ready', { at: new Date().toISOString(), chats: snapshot(), workspaces: await gitState(), receipts });
       return { checkpoint, receipts };
     } catch (error) {
-      const report = await saveCheckpoint(checkpointDir, 'incomplete', { receipts, error: error.message, chats: snapshot() });
+      const report = await saveCheckpoint(checkpointDir, 'incomplete', { receipts, error: error?.message ?? String(error), chats: snapshot() }).catch(() => 'checkpoint-failed');
       throw new Error(error.message + ' · ' + report);
     }
   }

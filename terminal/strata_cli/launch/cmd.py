@@ -543,6 +543,16 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def _card_index(card: dict, default: int) -> int:
+    raw = card.get("index") if isinstance(card, dict) else None
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     """Cards of another make than the engine drives: never offered, never mixed into a split. Said in plain words: a named card of the other
     make is refused with the reason, and a better card of the other make is mentioned once (recommend, never force)."""
@@ -550,12 +560,12 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
     out: list[S.Notice] = []
     vendor = comp.engine_vendor
     if s.gpus and vendor:
-        mine = {int(g.get("index", -1)) for g in comp.usable_gpus}
+        mine = {_card_index(g, -1) for g in comp.usable_gpus}
         others = [g for g in gpu_fit.for_vendor(comp.gpus, vendor)[1] if gpu_fit.usable_cards([g])[0]]
         for idx in s.gpus:
             if int(idx) in mine:
                 continue
-            other = next((g for g in others if int(g.get("index", -2)) == int(idx)), None)
+            other = next((g for g in others if _card_index(g, -2) == int(idx)), None)
             make = gpu_fit.VENDOR_NAME.get(vendor, vendor)
             if other is not None:
                 omake = gpu_fit.VENDOR_NAME.get(str(other.get("vendor")), str(other.get("vendor")))
@@ -565,7 +575,7 @@ def gpu_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
                                     "build of Strata to use that card."))
     if s.gpu_roles and vendor:
         from strata_control import gpu_roles
-        have = {int(c.get("index", -1)): c for c in gpu_roles.rows(comp.gpus, vendor)}
+        have = {_card_index(c, -1): c for c in gpu_roles.rows(comp.gpus, vendor)}
         for k in s.gpu_roles:
             if int(k) not in have:
                 out.append(S.Notice("error", f"There is no card {k} that this build of Strata can use.",
@@ -633,10 +643,10 @@ def _printer(quiet: bool = False):
         if quiet:
             return
         text = ev.text
-        if ev.pct is not None and ev.stage in ("model", "engine", "tune"):
+        if (isinstance(ev.pct, (int, float)) and not isinstance(ev.pct, bool)
+                and math.isfinite(ev.pct) and ev.stage in ("model", "engine", "tune")):
             if isatty:
-                sys.stdout.write(f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
-                sys.stdout.flush()
+                _safe_write(sys.stdout, f"\r  {text}  {ev.pct:.0f}%   " + ("\n" if ev.pct >= 100 else ""))
                 return
             key = text.rsplit(":", 1)[0]                     # the sentence without its figure: a new sentence is always shown
             if ev.pct < 100 and ev.pct < state["pct"] + 10 and state["stage"] == ev.stage and key == state["key"]:
@@ -1141,7 +1151,7 @@ def _connect_write(harness, out, a, machine: bool):
         return [], 0, "Nothing to write for this app."
     dry_run = bool(getattr(a, "dry_run", False))
     if not a.yes and not dry_run:
-        if not sys.stdin.isatty():
+        if sys.stdin is None or not sys.stdin.isatty():
             return [], 2, "--write asks first; run it in a terminal or add --yes."
         ask = "\nWrite these files now? A file that exists is copied to a backup first. [y/N] "
         if machine:                                   # stdout stays one JSON object

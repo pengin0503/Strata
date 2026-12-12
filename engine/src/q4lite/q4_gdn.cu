@@ -20,15 +20,24 @@ constexpr int S = 128;       // head dim == the kernels' compile-time state size
 constexpr int kWarp = 32;    // reduction width (the kernels below only need a power of two <= 32)
 constexpr float kEps = 1e-6f;
 
-// RX 7800 XT (gfx1101, Wave32): native RDNA3 DPP / permlanex16 warp shuffle
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_Q4_GDN_DPP_W32 1
+#else
+#define STRATA_Q4_GDN_DPP_W32 0
+#endif
+
 template <int M>
 __device__ __forceinline__ float gdn_shfl_xor_f32(float v) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if STRATA_Q4_GDN_DPP_W32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
-    return v;
+    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
 }
 
@@ -250,6 +259,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         K::fused_gdn_step_norm(st.S, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
         return launch_ok(err, "gdn_run(decode)");
     }
+#if defined(STRATA_USE_HIP)
     // Wave 18 (Muse #5 GDN conv-fold, opt-in default OFF): STRATA_Q4_GDN_CONV_FOLD=1 (or STRATA_GDN_FUSE_GFX11=1)
     // folds conv+SiLU+L2 into compact FP16 hbuf (2x lower h VRAM bandwidth) + H16 WMMA prep/scan for full 64-token chunks.
     static const bool conv_fold = [] {
@@ -257,14 +267,15 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         if (v >= 0) return v != 0;
         return env_int("STRATA_GDN_FUSE_GFX11", 0) != 0;
     }();
-    static const bool no_chunk = env_set("STRATA_Q4_HIP_NO_CHUNK");
-    static const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
-    if (conv_fold && tc_scan && !no_chunk && N >= 64 && (N % 64) == 0) {
+    static const bool hip_no_chunk_cf = env_set("STRATA_Q4_HIP_NO_CHUNK");
+    static const bool hip_tc_scan_cf = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
+    if (conv_fold && hip_tc_scan_cf && !hip_no_chunk_cf && N >= 64 && (N % 64) == 0) {
         if (gdn_wmma_conv_scan(st.hist, qkv, w.conv, sc.h, st.S, sc.gate, sc.beta, z, w.norm, kEps, kEps, sc.oc, N, y, stream)) {
             conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
             return launch_ok(err, "gdn_run(wmma conv-fold)");
         }
     }
+#endif
     static const int conv_tile = env_int("STRATA_Q4_CONV_TILE", 0);  // opt-in (default 0=OFF); valid: 8, 16, 32, 64
     if (conv_tile == 64) {
         conv_l2_temporal_tiled_kernel<64><<<dim3((N + 63) / 64, C / S), S, 0, stream>>>(st.hist, qkv, w.conv, sc.h, N, C, qk_heads, kEps);
@@ -279,9 +290,27 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     }
     conv_hist_kernel<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, C);
     if (!launch_ok(err, "gdn_run(conv)")) return false;
-    // RX 7800 XT (gfx1101): WMMA chunk scan with fused norm (q4_gdn_wmma.cu), STRATA_Q4_PF_GDN_TC=0 kill switch, STRATA_Q4_HIP_NO_CHUNK=1 bypass
+    // the 64-token chunks (FP32 chunk-parallel scan, prefill/gdn_chunk.cu) then the remainder through the window kernels in groups of <= 16
+#if defined(STRATA_USE_HIP)
+    // HIP (gfx11 / gfx12): WMMA chunk scan with fused norm (q4_gdn_wmma.cu); STRATA_Q4_HIP_NO_CHUNK=1 sends every token through the window kernels (A/B)
+    static const bool no_chunk = env_set("STRATA_Q4_HIP_NO_CHUNK");
     const int T64 = no_chunk ? 0 : (N & ~63);
+#else
+    // Pascal (sm_60 / sm_61) cannot give prefill/gdn_chunk.cu its dynamic shared memory (> 48 KB per block: "gdn_chunk kkt: invalid argument"): below compute capability 7 every token goes through the
+    // window kernels, as on HIP.  STRATA_Q4_NO_CHUNK=1 forces that path on any card (A/B)
+    static const bool no_chunk = [] {
+        if (env_set("STRATA_Q4_NO_CHUNK")) return true;
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) return major < 7;
+        return false;
+    }();
+    const int T64 = no_chunk ? 0 : (N & ~63);
+#endif
     if (T64 > 0) {
+        // STRATA_Q4_PF_GDN_TC (0.2.27): the scan on the tensor cores (q4_gdn_tc.cu, sm_80+, f16x3 products); 0 = the FP32 chunk scan below
+#if defined(STRATA_USE_HIP)
+        // HIP (gfx11 / gfx12): the WMMA chunk scan with the norm fused (q4_gdn_wmma.cu), default ON (gdn_wmma_scan itself declines on other targets); STRATA_Q4_PF_GDN_TC=0 is the kill switch
+        static const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;
         if (tc_scan && gdn_wmma_scan(st.S, sc.h, sc.gate, sc.beta, z, w.norm, kEps, sc.oc, T64, y, stream)) {
             if (!launch_ok(err, "gdn_run(wmma chunk)")) return false;
         } else {
@@ -289,6 +318,13 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
             out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
             if (!launch_ok(err, "gdn_run(chunk)")) return false;
         }
+#else
+        static const bool tc_scan = env_int("STRATA_Q4_PF_GDN_TC", 1) != 0;   // default ON (gdn_tc_scan itself declines below sm_80); STRATA_Q4_PF_GDN_TC=0 is the kill switch
+        if (!(tc_scan && gdn_tc_scan(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream)))
+            strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
+        out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);
+        if (!launch_ok(err, "gdn_run(chunk)")) return false;
+#endif
     }
     // Single-pass tail recurrence: gdn_step_norm_multi(..., sc.keep, stream, /*t_out_begin=*/0)
     // computes identical y outputs AND commits st.S in 1 pass (eliminates 2x duplicate 60 MB GDN state read).

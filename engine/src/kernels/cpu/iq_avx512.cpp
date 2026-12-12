@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <type_traits>
 #include <vector>
 
@@ -131,13 +132,31 @@ inline __m512i scales2(int sa, int sb) {
     return _mm512_mask_set1_epi16(_mm512_set1_epi16((short) sa), 0xFFFF0000u, (short) sb);
 }
 
+// 64-byte aligned grow-only thread-local scratch buffer for Zen 5 512-bit aligned loads/stores.
+template <typename T>
+struct AlignedScratch512 {
+    T* ptr = nullptr;
+    size_t cap = 0;
+    ~AlignedScratch512() {
+        if (ptr) ::operator delete[](ptr, std::align_val_t{64});
+    }
+    T* ensure(size_t n) {
+        if (n > cap) {
+            const size_t new_cap = (n + 63u) & ~size_t(63u);
+            if (ptr) ::operator delete[](ptr, std::align_val_t{64});
+            ptr = static_cast<T*>(::operator new[](new_cap * sizeof(T), std::align_val_t{64}));
+            cap = new_cap;
+        }
+        return ptr;
+    }
+};
+
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
+// Zen 5 fast 4-scale broadcast: two independent 256-bit masked broadcasts + vinserti64x4 (avoids vpermw + GPR pack)
 inline __m512i scales4(int s0, int s1, int s2, int s3) {
-    const __m512i idx = _mm512_set_epi16(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
-                                         0, 0, 0, 0, 0, 0, 0, 0);
-    const uint64_t packed = (uint64_t) (uint16_t) s0 | ((uint64_t) (uint16_t) s1 << 16) |
-                            ((uint64_t) (uint16_t) s2 << 32) | ((uint64_t) (uint16_t) s3 << 48);
-    return _mm512_permutexvar_epi16(idx, _mm512_set1_epi64((long long) packed));
+    const __m256i lo = _mm256_mask_set1_epi16(_mm256_set1_epi16((short) s0), 0xFF00u, (short) s1);
+    const __m256i hi = _mm256_mask_set1_epi16(_mm256_set1_epi16((short) s2), 0xFF00u, (short) s3);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
 }
 
 // ---- per format: 64 values (chunk j of a 256-value block) -> grid magnitudes, sign mask, scales
@@ -254,11 +273,12 @@ template <> struct Fmt<23> {
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
-        const __m128i b0 = _mm_loadu_si128((const __m128i*) (b + 8 + 32 * j));
-        const __m128i b1 = _mm_loadu_si128((const __m128i*) (b + 24 + 32 * j));
-        const __m128i m4 = _mm_set1_epi8(0x0f);
-        const __m256i n0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b0, m4)), _mm_and_si128(_mm_srli_epi16(b0, 4), m4), 1);
-        const __m256i n1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(b1, m4)), _mm_and_si128(_mm_srli_epi16(b1, 4), m4), 1);
+        const __m256i b01 = _mm256_loadu_si256((const __m256i*) (b + 8 + 32 * j));
+        const __m256i m4 = _mm256_set1_epi8(0x0f);
+        const __m256i lo = _mm256_and_si256(b01, m4);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(b01, 4), m4);
+        const __m256i n0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+        const __m256i n1 = _mm256_permute2x128_si256(lo, hi, 0x31);
         const __m512i nib = _mm512_inserti64x4(_mm512_castsi256_si512(n0), n1, 1);
         const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
         const __m512i q4 = _mm512_shuffle_epi8(lut, nib);
@@ -292,6 +312,9 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         // blocks ahead (the next row's start included) before the decode needs them
         if (prefetch_ahead > 0) {
             iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
+        }
+        if (i + 1 < nblocks) {
+            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
         }
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
@@ -377,6 +400,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 template <int TY, bool Singleton = false, typename Dec = Fmt<TY>>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: gu_rows<TY, 1, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -385,13 +409,18 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
         case 5: gu_rows<TY, 5, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 6: gu_rows<TY, 6, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 7: gu_rows<TY, 7, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 8: gu_rows<TY, 8, Singleton, Dec>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int k = nt - t0 < 8 ? nt - t0 : 8;
+            gu_rows_nt<TY, Singleton, Dec>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
+        } break;
     }
 }
 
 template <int TY, typename Dec = Fmt<TY>>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: dot_rows<TY, 1, Dec>(w, row_bytes, n, act, out, r0, r1); break;
         case 2: dot_rows<TY, 2, Dec>(w, row_bytes, n, act, out, r0, r1); break;
@@ -480,6 +509,9 @@ inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* 
         if (prefetch_ahead > 0) {
             iq_prefetch_2lines(blk + (size_t) prefetch_ahead);
         }
+        if (i + 1 < nblocks) {
+            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+        }
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
         for (int j = 0; j < 4; ++j) {
@@ -511,6 +543,9 @@ inline void row_dot_x2(const uint8_t* row0, const uint8_t* row1, int nblocks, co
         if (prefetch_ahead > 0) {
             iq_prefetch_1line(blk0 + (size_t) prefetch_ahead);
             iq_prefetch_1line(blk1 + (size_t) prefetch_ahead);
+        }
+        if (i + 1 < nblocks) {
+            for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
         }
         __m512i acci0[NT], acci1[NT];
         for (int t = 0; t < NT; ++t) { acci0[t] = _mm512_setzero_si512(); acci1[t] = _mm512_setzero_si512(); }
@@ -575,26 +610,28 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
 // groups of 8 so the tile's slice of a block and the group's accumulators stay in L1 (the AVX2 form's layout)
 template <int TY>
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    if (T <= 0 || r0 >= r1 || n < 0) return;
     constexpr int kTile = 16, kRows = 8;
     const int nb = n / QK_K;
-    static thread_local std::vector<uint8_t> ubuf;
+    const size_t u_stride = (size_t) nb * 256u;
+    static thread_local AlignedScratch512<uint8_t> ubuf;
     alignas(64) float accb[kRows * kTile * 8];
-    ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
+    uint8_t* uptr = u_stride > 0 ? ubuf.ensure((size_t) (T < kTile ? T : kTile) * u_stride) : nullptr;
     const __m512i zero = _mm512_setzero_si512(), one8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8((char) 0x80);
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
         const block_q8_K* y[kTile];
         for (int t = 0; t < tt; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            uint8_t* u = ubuf.data() + (size_t) t * n;
+            uint8_t* u = uptr + (size_t) t * u_stride;
             for (int i = 0; i < nb; ++i)
                 for (int j = 0; j < 4; ++j)
-                    _mm512_storeu_si512((void*) (u + (size_t) i * 256 + 64 * j),
-                                        _mm512_xor_si512(_mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j)), flip));
+                    _mm512_store_si512((void*) (u + (size_t) i * 256 + 64 * j),
+                                       _mm512_xor_si512(_mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j)), flip));
         }
         for (int rg = r0; rg < r1; rg += kRows) {
             const int rr = r1 - rg < kRows ? r1 - rg : kRows;
-            for (int k = 0; k < rr * tt; ++k) _mm256_storeu_ps(&accb[(size_t) k * 8], _mm256_setzero_ps());
+            for (int k = 0; k < rr * tt; ++k) _mm256_store_ps(&accb[(size_t) k * 8], _mm256_setzero_ps());
             for (int i = 0; i < nb; ++i)
                 for (int q = 0; q < rr; ++q) {
                     const uint8_t* blk = w + (size_t) (rg + q) * row_bytes + (size_t) i * FmtX<TY>::bytes;
@@ -615,24 +652,26 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                     const float dx = h2f(u16(blk));
                     float* accq = &accb[(size_t) q * tt * 8];
                     for (int t = 0; t < tt; ++t) {
-                        const uint8_t* u = ubuf.data() + (size_t) t * n + (size_t) i * 256;
+                        const uint8_t* u = uptr + (size_t) t * u_stride + (size_t) i * 256;
+                        if (t + 1 < tt) _mm_prefetch((const char*) (u + u_stride), _MM_HINT_T0);
                         __m512i a = zero;
                         for (int j = 0; j < 4; ++j)
-                            a = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(_mm512_loadu_si512((const void*) (u + 64 * j)), w8[j]), sc[j]);
+                            a = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(_mm512_load_si512((const void*) (u + 64 * j)), w8[j]), sc[j]);
                         const __m256i s = _mm256_sub_epi32(fold256(a), corr128);
                         float* ap = accq + (size_t) t * 8;
-                        _mm256_storeu_ps(ap, _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(s), _mm256_loadu_ps(ap)));
+                        _mm256_store_ps(ap, _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(s), _mm256_load_ps(ap)));
                     }
                 }
             for (int q = 0; q < rr; ++q)
                 for (int t = 0; t < tt; ++t)
-                    out[t0 + t][rg + q] = FmtX<TY>::K * hsum8_ggml(_mm256_loadu_ps(&accb[((size_t) q * tt + t) * 8]));
+                    out[t0 + t][rg + q] = FmtX<TY>::K * hsum8_ggml(_mm256_load_ps(&accb[((size_t) q * tt + t) * 8]));
         }
     }
 }
 
 template <int TY>
 void dot_rows_x_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: dot_rows_x<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
         case 2: dot_rows_x<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
@@ -666,6 +705,7 @@ static bool has_vpopcnt() {
 
 void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
+    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
     const bool vp = has_vpopcnt();
     switch (type) {
         case 16: vp ? gu_rows_nt<16, false, FmtX<16>>(nt, blob, gu_row, up_off, n, act, ff, r0, r1)
@@ -683,6 +723,7 @@ void iq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 // The linked ggml AVX2 singleton order, for the formats validated against its production dot.
 void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
     const bool vp = has_vpopcnt();
     switch (type) {
         case 18: vp ? gu_rows_nt<18, true, FmtX<18>>(nt, blob, gu_row, up_off, n, act, ff, r0, r1)
@@ -695,6 +736,7 @@ void iq512_reference_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_
 
 void iq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    if (!w || !act || !out || nt <= 0 || r0 >= r1 || n < 0) return;
     const bool vp = has_vpopcnt();
     switch (type) {
         case 16: vp ? dot_rows_nt<16, FmtX<16>>(nt, w, row_bytes, n, act, out, r0, r1)
@@ -718,6 +760,7 @@ bool iq512x_supported(int type) noexcept {
 
 void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
+    if (!w || !act || !out || nt <= 0 || r0 >= r1 || n < 0) return;
     switch (type) {
         case 16: dot_rows_x_nt<16>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_x_nt<17>(nt, w, row_bytes, n, act, out, r0, r1); break;
@@ -763,6 +806,9 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
                 iq_prefetch_2lines(gb + (size_t) prefetch_ahead);
                 iq_prefetch_2lines(ub + (size_t) prefetch_ahead);
             }
+            if (i + 1 < nb) {
+                for (int t = 0; t < NT; ++t) _mm_prefetch((const char*) (y[t][i + 1].qs), _MM_HINT_T0);
+            }
             __m512i ig[NT], iu[NT];
             for (int t = 0; t < NT; ++t) ig[t] = iu[t] = zero;
             for (int j = 0; j < 4; ++j) {
@@ -793,6 +839,7 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
 
 template <int TY>
 void gu_fused_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
     switch (nt) {
         case 1: gu_fused<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_fused<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -817,6 +864,7 @@ bool iq512f_supported(int type) noexcept {
 
 void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                          float* const* ff, int r0, int r1) {
+    if (!blob || !act || !ff || nt <= 0 || r0 >= r1 || n < 0) return;
     switch (type) {
         case 16: gu_fused_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_fused_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -831,6 +879,7 @@ void iq512_fused_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up
 
 
 void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+    if (!w || !hq || !out || nt <= 0 || r0 >= r1 || n < 0) return;
     qd_rows_nt(nt, w, row_bytes, n, hq, out, r0, r1);
 }
 

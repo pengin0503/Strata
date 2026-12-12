@@ -40,6 +40,25 @@ export {
   evaluateHostRamKpi,
 };
 
+const MAX_DATE_MS = 8.64e15;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseBoundedIntOption(value, fallback, min, max) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean' || typeof value === 'symbol') {
+    return fallback;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? clamp(Math.floor(num), min, max) : fallback;
+}
+
+function finiteOrZero(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
 function buildUnifiedPayload({ timestampMs, kpis, sanitization, windowMeta = null, maxAlerts = INPUT_LIMITS.MAX_ALERTS }) {
   const kpiList = [
     kpis.context,
@@ -54,14 +73,10 @@ function buildUnifiedPayload({ timestampMs, kpis, sanitization, windowMeta = nul
   const achievedCount = kpiList.filter((k) => k.achieved).length;
   const scorePct =
     activeKpis.length > 0
-      ? round2(activeKpis.reduce((sum, k) => sum + k.achievementPct, 0) / activeKpis.length)
+      ? round2(activeKpis.reduce((sum, k) => sum + finiteOrZero(k.achievementPct), 0) / activeKpis.length)
       : 0;
 
-  const alertCap = clamp(
-    Number.isFinite(maxAlerts) ? Math.floor(maxAlerts) : INPUT_LIMITS.MAX_ALERTS,
-    1,
-    INPUT_LIMITS.MAX_ALERTS,
-  );
+  const alertCap = parseBoundedIntOption(maxAlerts, INPUT_LIMITS.MAX_ALERTS, 1, INPUT_LIMITS.MAX_ALERTS);
 
   const alerts = kpiList
     .map((k) => k.alert)
@@ -72,7 +87,10 @@ function buildUnifiedPayload({ timestampMs, kpis, sanitization, windowMeta = nul
   const criticalCount = alerts.filter((a) => a.severity === 'RED').length;
   const warningCount = alerts.filter((a) => a.severity === 'YELLOW').length;
 
-  const safeTimestampMs = Number.isFinite(timestampMs) && timestampMs >= 0 ? Math.floor(timestampMs) : Date.now();
+  const safeTimestampMs =
+    Number.isFinite(timestampMs) && timestampMs >= 0 && timestampMs <= MAX_DATE_MS
+      ? Math.floor(timestampMs)
+      : Date.now();
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -121,22 +139,20 @@ function buildUnifiedPayload({ timestampMs, kpis, sanitization, windowMeta = nul
  */
 export function evaluateUltraTelemetry(sample = {}, options = {}) {
   const stats = createSanitizeStats();
-  const root = sample && typeof sample === 'object' ? sample : {};
-  const safeOptions = options && typeof options === 'object' ? options : {};
+  const root = isPlainObject(sample) ? sample : {};
+  const safeOptions = isPlainObject(options) ? options : {};
   const timestampMs =
     sanitizeFiniteNumber(root.timestampMs ?? safeOptions.timestampMs, {
       min: 0,
-      max: 8.64e15,
+      max: MAX_DATE_MS,
       stats,
     }) ?? Date.now();
 
-  const contextInput = root.context && typeof root.context === 'object' ? root.context : root;
-  const cacheHitInput = root.cacheHit && typeof root.cacheHit === 'object' ? root.cacheHit : root;
-  const thinkingInput =
-    root.thinkingReduction && typeof root.thinkingReduction === 'object' ? root.thinkingReduction : root;
-  const vramInput = root.vramPacking && typeof root.vramPacking === 'object' ? root.vramPacking : root;
-  const ramInput =
-    root.hostRamHeadroom && typeof root.hostRamHeadroom === 'object' ? root.hostRamHeadroom : root;
+  const contextInput = isPlainObject(root.context) ? root.context : root;
+  const cacheHitInput = isPlainObject(root.cacheHit) ? root.cacheHit : root;
+  const thinkingInput = isPlainObject(root.thinkingReduction) ? root.thinkingReduction : root;
+  const vramInput = isPlainObject(root.vramPacking) ? root.vramPacking : root;
+  const ramInput = isPlainObject(root.hostRamHeadroom) ? root.hostRamHeadroom : root;
 
   const kpis = {
     context: evaluateContextKpi(contextInput, stats),
@@ -167,27 +183,26 @@ export function createUltraTelemetryAggregator(options = {}) {
     maxAlerts = INPUT_LIMITS.MAX_ALERTS,
     maxBatchSize = INPUT_LIMITS.MAX_BATCH_SIZE,
     now = () => Date.now(),
-  } = options && typeof options === 'object' ? options : {};
-  const safeWindowSize = clamp(
-    Number.isFinite(Number(windowSize)) ? Math.floor(Number(windowSize)) : INPUT_LIMITS.DEFAULT_WINDOW_SIZE,
+  } = isPlainObject(options) ? options : {};
+  const safeWindowSize = parseBoundedIntOption(
+    windowSize,
+    INPUT_LIMITS.DEFAULT_WINDOW_SIZE,
     1,
     INPUT_LIMITS.MAX_WINDOW_SIZE,
   );
   const safeMaxWindowMs =
     maxWindowMs === null || maxWindowMs === undefined
       ? null
-      : clamp(
-          Number.isFinite(Number(maxWindowMs)) ? Math.floor(Number(maxWindowMs)) : INPUT_LIMITS.MAX_WINDOW_MS,
-          1,
-          INPUT_LIMITS.MAX_WINDOW_MS,
-        );
-  const safeMaxBatchSize = clamp(
-    Number.isFinite(Number(maxBatchSize)) ? Math.floor(Number(maxBatchSize)) : INPUT_LIMITS.MAX_BATCH_SIZE,
+      : parseBoundedIntOption(maxWindowMs, INPUT_LIMITS.MAX_WINDOW_MS, 1, INPUT_LIMITS.MAX_WINDOW_MS);
+  const safeMaxBatchSize = parseBoundedIntOption(
+    maxBatchSize,
+    INPUT_LIMITS.MAX_BATCH_SIZE,
     1,
     INPUT_LIMITS.MAX_BATCH_SIZE,
   );
-  const safeMaxAlerts = clamp(
-    Number.isFinite(Number(maxAlerts)) ? Math.floor(Number(maxAlerts)) : INPUT_LIMITS.MAX_ALERTS,
+  const safeMaxAlerts = parseBoundedIntOption(
+    maxAlerts,
+    INPUT_LIMITS.MAX_ALERTS,
     1,
     INPUT_LIMITS.MAX_ALERTS,
   );
@@ -195,7 +210,7 @@ export function createUltraTelemetryAggregator(options = {}) {
   const clock = () => {
     try {
       const ts = Number(rawClock());
-      if (Number.isFinite(ts) && ts >= 0) return Math.floor(ts);
+      if (Number.isFinite(ts) && ts >= 0 && ts <= MAX_DATE_MS) return Math.floor(ts);
     } catch { /* fall back to Date.now */ }
     return Date.now();
   };
@@ -209,9 +224,11 @@ export function createUltraTelemetryAggregator(options = {}) {
   function pruneExpired(referenceNowMs) {
     if (safeMaxWindowMs === null || entries.length === 0) return;
     const cutoff = referenceNowMs - safeMaxWindowMs;
-    while (entries.length > 0 && entries[0].timestampMs < cutoff) {
-      entries.shift();
+    let firstValid = 0;
+    while (firstValid < entries.length && entries[firstValid].timestampMs < cutoff) {
+      firstValid += 1;
     }
+    if (firstValid > 0) entries.splice(0, firstValid);
   }
 
   function push(sample) {
@@ -296,7 +313,7 @@ export function createUltraTelemetryAggregator(options = {}) {
 
     let sumLcpMatched = 0;
     let sumTotalPrompt = 0;
-    const aggMissReasons = {};
+    const aggMissReasons = Object.create(null);
 
     let sumBaselineThinking = 0;
     let sumActualThinking = 0;
@@ -321,58 +338,76 @@ export function createUltraTelemetryAggregator(options = {}) {
       const { context, cacheHit, thinkingReduction, vramPacking, hostRamHeadroom } = evaluated.kpis;
 
       // 1. Context
-      if (context.effectiveCtxTokens !== null) {
+      if (context.effectiveCtxTokens !== null && Number.isFinite(context.effectiveCtxTokens)) {
         ctxSamples += 1;
         sumEffectiveCtx += context.effectiveCtxTokens;
         if (context.effectiveCtxTokens < minEffectiveCtx) minEffectiveCtx = context.effectiveCtxTokens;
       }
-      if (context.activeCtxTokens !== null) {
+      if (context.activeCtxTokens !== null && Number.isFinite(context.activeCtxTokens)) {
         latestActiveCtx = context.activeCtxTokens;
       }
-      totalSsdWriteBytes += context.ssdWriteBytes;
-      totalSsdSpillEvents += context.ssdSpillEvents;
-      if (context.pagefileSpillMib > maxPagefileSpillMib) {
+      totalSsdWriteBytes += finiteOrZero(context.ssdWriteBytes);
+      totalSsdSpillEvents += finiteOrZero(context.ssdSpillEvents);
+      if (Number.isFinite(context.pagefileSpillMib) && context.pagefileSpillMib > maxPagefileSpillMib) {
         maxPagefileSpillMib = context.pagefileSpillMib;
       }
       if (!context.zeroSsdMaintained) anyZeroSsdViolation = true;
 
       // 2. Cache hit (token-weighted)
-      if (cacheHit.totalPromptTokens !== null && cacheHit.totalPromptTokens > 0 && cacheHit.lcpMatchedTokens !== null) {
+      if (
+        cacheHit.totalPromptTokens !== null &&
+        Number.isFinite(cacheHit.totalPromptTokens) &&
+        cacheHit.totalPromptTokens > 0 &&
+        cacheHit.lcpMatchedTokens !== null &&
+        Number.isFinite(cacheHit.lcpMatchedTokens)
+      ) {
         sumLcpMatched += cacheHit.lcpMatchedTokens;
         sumTotalPrompt += cacheHit.totalPromptTokens;
       }
-      for (const [reason, count] of Object.entries(cacheHit.missReasonCounts)) {
-        aggMissReasons[reason] = (aggMissReasons[reason] || 0) + count;
+      if (cacheHit.missReasonCounts && typeof cacheHit.missReasonCounts === 'object') {
+        for (const [reason, count] of Object.entries(cacheHit.missReasonCounts)) {
+          if (UNSAFE_KEYS.has(reason)) continue;
+          const n = finiteOrZero(count);
+          if (n > 0) aggMissReasons[reason] = (aggMissReasons[reason] || 0) + n;
+        }
       }
 
       // 3. Thinking reduction (token-weighted)
-      if (thinkingReduction.baselineThinkingTokens !== null && thinkingReduction.baselineThinkingTokens > 0) {
+      if (
+        thinkingReduction.baselineThinkingTokens !== null &&
+        Number.isFinite(thinkingReduction.baselineThinkingTokens) &&
+        thinkingReduction.baselineThinkingTokens > 0
+      ) {
         sumBaselineThinking += thinkingReduction.baselineThinkingTokens;
-        sumActualThinking += thinkingReduction.actualThinkingTokens ?? 0;
-        sumNrpSaved += thinkingReduction.nrpSavedTokens ?? 0;
+        sumActualThinking += finiteOrZero(thinkingReduction.actualThinkingTokens);
+        sumNrpSaved += finiteOrZero(thinkingReduction.nrpSavedTokens);
       }
-      sumEarlyExits += thinkingReduction.earlyExitCount;
-      sumQualityAlerts += thinkingReduction.qualityAlerts;
+      sumEarlyExits += finiteOrZero(thinkingReduction.earlyExitCount);
+      sumQualityAlerts += finiteOrZero(thinkingReduction.qualityAlerts);
 
       // 4. VRAM packing
-      if (vramPacking.vramUsedMib !== null) {
+      if (vramPacking.vramUsedMib !== null && Number.isFinite(vramPacking.vramUsedMib)) {
         vramSamples += 1;
         sumVramUsedMib += vramPacking.vramUsedMib;
         if (vramPacking.vramUsedMib > maxVramUsedMib) maxVramUsedMib = vramPacking.vramUsedMib;
-        if (vramPacking.vramCapMib < minCapMib) minCapMib = vramPacking.vramCapMib;
+        if (Number.isFinite(vramPacking.vramCapMib) && vramPacking.vramCapMib > 0 && vramPacking.vramCapMib < minCapMib) {
+          minCapMib = vramPacking.vramCapMib;
+        }
       }
-      if (vramPacking.expertResidencyPct !== null) {
+      if (vramPacking.expertResidencyPct !== null && Number.isFinite(vramPacking.expertResidencyPct)) {
         residencySamples += 1;
         sumResidencyPct += vramPacking.expertResidencyPct;
       }
 
       // 5. Host RAM headroom
-      if (hostRamHeadroom.freeRamGib !== null) {
+      if (hostRamHeadroom.freeRamGib !== null && Number.isFinite(hostRamHeadroom.freeRamGib)) {
         ramSamples += 1;
         sumFreeRamGib += hostRamHeadroom.freeRamGib;
         if (hostRamHeadroom.freeRamGib < minFreeRamGib) minFreeRamGib = hostRamHeadroom.freeRamGib;
         if (hostRamHeadroom.freeRamGib > maxFreeRamGib) maxFreeRamGib = hostRamHeadroom.freeRamGib;
-        latestTotalRamGib = hostRamHeadroom.totalRamGib;
+        if (Number.isFinite(hostRamHeadroom.totalRamGib) && hostRamHeadroom.totalRamGib > 0) {
+          latestTotalRamGib = hostRamHeadroom.totalRamGib;
+        }
       }
     }
 
@@ -392,7 +427,7 @@ export function createUltraTelemetryAggregator(options = {}) {
     const aggCacheHit = evaluateCacheHitKpi({
       lcpMatchedTokens: sumTotalPrompt > 0 ? sumLcpMatched : undefined,
       totalPromptTokens: sumTotalPrompt > 0 ? sumTotalPrompt : undefined,
-      missReasons: aggMissReasons,
+      missReasons: { ...aggMissReasons },
     });
 
     const aggThinking = evaluateThinkingReductionKpi({

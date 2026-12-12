@@ -1,5 +1,5 @@
 // Split module from engine/src/prefill/kernels.cu: GDN gates, conv/L2, and base recurrence kernels.
-// Optimized strictly for AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 KiB LDS/CU, 64 MiB MALL, ROCm 10.2 / HIP).
+// Optimized for AMD RX 7800 XT (gfx1101, 60 CUs, Wave32, 64 KiB LDS/CU, 64 MiB MALL, ROCm 10.2 / HIP) with NVIDIA CUDA paths preserved.
 #pragma once
 
 static_assert(S == 128, "kernels_gdn_base.cuh: expected S == 128 for RX 7800 XT Wave32 layout");
@@ -184,6 +184,53 @@ __global__ void __launch_bounds__(S, 4) gdn_l2_kernel(float* __restrict__ h, flo
 
 constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;  // value columns per block kernel / blocks per head
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+// v100/gdn-chunk: warp-local reductions (Volta sm_70, bit-exact vs gdn_rec_cols_pipe_kernel).
+__global__ void __launch_bounds__(S) gdn_rec_cols_warp_kernel(float* __restrict__ state, const float* __restrict__ h,
+                                                             const float* __restrict__ gate,
+                                                             const float* __restrict__ beta,
+                                                             float* __restrict__ oc_out, int64_t T) {
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int col = cb * CB + w * 8 + (l & 7);
+    const int rg = l >> 3;
+    const int qh = head % HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    const unsigned full = 0xffffffffu;
+    for (int64_t t = 0; t < T; ++t) {
+        const float* ht = h + t * C;
+        const float* krow = ht + HK * S + qh * S + rg * RPG;
+        const float* qrow = ht + qh * S + rg * RPG;
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], krow[r], kv);
+        float p0 = __shfl_sync(full, kv, (l & 7));
+        float p1 = __shfl_sync(full, kv, (l & 7) + 8);
+        float p2 = __shfl_sync(full, kv, (l & 7) + 16);
+        float p3 = __shfl_sync(full, kv, (l & 7) + 24);
+        const float kv_col = ((p0 + p1) + p2) + p3;
+        const float g = __expf(gate[t * HV + head]);
+        const float delta = (ht[2 * HK * S + head * S + col] - g * kv_col) * beta[t * HV + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], krow[r] * delta);
+            o = fmaf(s[r], qrow[r], o);
+        }
+        float q0 = __shfl_sync(full, o, (l & 7));
+        float q1 = __shfl_sync(full, o, (l & 7) + 8);
+        float q2 = __shfl_sync(full, o, (l & 7) + 16);
+        float q3 = __shfl_sync(full, o, (l & 7) + 24);
+        oc_out[t * HV * S + head * S + col] = (((q0 + q1) + q2) + q3) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+#endif
 
 __global__ void __launch_bounds__(S * RG, 2) gdn_rec_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                             const float* __restrict__ gate,
@@ -345,3 +392,63 @@ __global__ void __launch_bounds__(CB * RG, 4) gdn_rec_cols_pipe_kernel(float* __
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+// v100/gdn-chunk: 4-accumulator chain-split recurrence (opt-in STRATA_GDN_REC_WARP=2 on Volta sm_70).
+__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_fast_kernel(float* __restrict__ state,
+                                                                        const float* __restrict__ h,
+                                                                        const float* __restrict__ gate,
+                                                                        const float* __restrict__ beta,
+                                                                        float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = CB * RG, LPT = S / NT;
+    __shared__ float sk[S], sq[S], red[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
+        nv = ht[2 * HK * S + head * S + col];
+        ng = gate[t * HV + head];
+        nb = beta[t * HV + head];
+    };
+    if (T > 0) fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        float cq[LPT], ck[LPT];
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
+        const float cv = nv, cg = ng, cbt = nb;
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv[r & 3] = fmaf(s[r], sk[rg * RPG + r], kv[r & 3]);
+        red[rg][c] = (kv[0] + kv[1]) + (kv[2] + kv[3]);
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o[r & 3] = fmaf(s[r], sq[rg * RPG + r], o[r & 3]);
+        }
+        __syncthreads();
+        red[rg][c] = (o[0] + o[1]) + (o[2] + o[3]);
+        __syncthreads();
+        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+#endif

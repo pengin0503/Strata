@@ -42,14 +42,16 @@ function readRun(root, id) {
 }
 
 function listRuns(root) {
-  if (!existsSync(root)) return [];
+  if (!root || !existsSync(root)) return [];
+  let entries;
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return []; }
   const out = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const run = readRun(root, entry.name);
     if (run) out.push(summarise(run));
   }
-  return out.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+  return out.sort((a, b) => (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0));
 }
 
 /**
@@ -59,8 +61,8 @@ function listRuns(root) {
  * job's answers; `phase` is its current state. There is deliberately no derived `percent`.
  */
 function summarise(run) {
-  const attempts = run.attempts ?? [];
-  const checkpoints = run.checkpoints ?? [];
+  const attempts = Array.isArray(run.attempts) ? run.attempts.filter(a => a && typeof a === 'object') : [];
+  const checkpoints = Array.isArray(run.checkpoints) ? run.checkpoints.filter(c => c && typeof c === 'object') : [];
   return {
     id: run.id,
     phase: run.state,
@@ -72,13 +74,13 @@ function summarise(run) {
       index: a.index,
       decision: a.decision ?? null,
       reason: a.reason ?? '',
-      checks: (a.checks ?? []).map((c) => ({ id: c.id, outcome: c.outcome, kind: c.kind })),
+      checks: (Array.isArray(a.checks) ? a.checks : []).filter(c => c && typeof c === 'object').map((c) => ({ id: c.id, outcome: c.outcome, kind: c.kind })),
     })),
     checkpoints: checkpoints.map((c) => ({
       id: c.id,
       label: c.label,
       digest: c.digest,
-      checks: (c.checks ?? []).map((x) => ({ id: x.id, outcome: x.outcome, kind: x.kind })),
+      checks: (Array.isArray(c.checks) ? c.checks : []).filter(x => x && typeof x === 'object').map((x) => ({ id: x.id, outcome: x.outcome, kind: x.kind })),
     })),
     selectedCheckpoint: run.selected_checkpoint ?? null,
     decision: run.decision ?? null,
@@ -100,7 +102,9 @@ function walkFiles(root) {
   const out = [];
   if (!root || !existsSync(root)) return out;
   const walk = dir => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
       if (out.length > 5000) return;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) { if (!SKIP_DIRS.has(entry.name)) walk(full); }
@@ -152,7 +156,9 @@ export function timeskipRevisionMessage(request) {
  * Stop went to the assistant and the running trial went on (#4611).
  * @param {{trials: Map<string, {chatId?: string|null}>, trialByChat: Map<string, string>, choices?: Map<string, unknown>}} maps
  */
-export function forgetTrial({ trials, trialByChat, choices }, id) {
+export function forgetTrial(maps, id) {
+  if (!maps || !maps.trials) return;
+  const { trials, trialByChat, choices } = maps;
   const trial = trials.get(id);
   trials.delete(id);
   choices?.delete(id);
@@ -197,9 +203,10 @@ export const imageTypeOf = path => IMAGE_TYPES[String(path).split('.').pop().toL
 
 /** The two folders a run compares: the saved original and the revision (or the last attempt when the checks kept nothing). */
 export function runRoots(record) {
-  const baseline = (record.checkpoints ?? []).find(c => c.label === 'baseline');
-  const selected = (record.checkpoints ?? []).find(c => c.id === record.selected_checkpoint);
-  const attempts = record.attempts ?? [];
+  const checkpoints = Array.isArray(record?.checkpoints) ? record.checkpoints : [];
+  const baseline = checkpoints.find(c => c?.label === 'baseline');
+  const selected = checkpoints.find(c => c?.id === record?.selected_checkpoint);
+  const attempts = Array.isArray(record?.attempts) ? record.attempts : [];
   const last = attempts[attempts.length - 1] ?? null;
   const useAttempt = !selected || selected.id === baseline?.id;
   return { baseRoot: baseline?.path ?? null, updatedRoot: (useAttempt ? last?.path : selected?.path) ?? null, useAttempt, last };
@@ -257,7 +264,7 @@ export function diffRun(record) {
       const A = join(baseRoot, path), B = join(updatedRoot, path);
       const inA = existsSync(A), inB = existsSync(B);
       let differs = !inA || !inB;
-      if (!differs) { try { differs = statSync(A).size !== statSync(B).size || !readFileSync(A).equals(readFileSync(B)); } catch { differs = true; } }
+      if (!differs) { differs = !sameBytes(A, B); }
       if (differs) found.push({ path, status: !inA ? 'added' : !inB ? 'removed' : 'changed', unreadable: true, noise: true });
       continue;
     }
@@ -270,14 +277,14 @@ export function diffRun(record) {
     if (imageTypeOf(path)) {
       // A picture is compared as bytes and shown from the file itself, never read as text.
       let differs = true;
-      try { differs = a.missing || b.missing || !readFileSync(join(baseRoot, path)).equals(readFileSync(join(updatedRoot, path))); } catch { /* treat as changed */ }
+      differs = a.missing || b.missing || !sameBytes(join(baseRoot, path), join(updatedRoot, path));
       if (!differs) continue;
       found.push({ path, status: status ?? 'changed', image: true });
       continue;
     }
     if (!status && !a.text && !b.text && !a.big && !b.big) {
       // Both binary: compare sizes only.
-      try { if (statSync(join(baseRoot, path)).size === statSync(join(updatedRoot, path)).size && readFileSync(join(baseRoot, path)).equals(readFileSync(join(updatedRoot, path)))) continue; } catch { /* treat as changed */ }
+      if (sameBytes(join(baseRoot, path), join(updatedRoot, path))) continue;
     }
     const entry = { path, status: status ?? 'changed' };
     const textual = (a.text !== undefined || a.missing) && (b.text !== undefined || b.missing);
@@ -310,6 +317,10 @@ export function diffRun(record) {
  */
 export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 30 * 60 * 1000, env = process.env } = {}) {
   const cli = join(repoRoot, 'strata.py');
+  const safeTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30 * 60 * 1000;
+  const MAX_CLI_STDOUT_CHARS = 2 * 1024 * 1024;
+  const MAX_CLI_STDERR_CHARS = 256 * 1024;
+  const MAX_STOPPED_IDS = 500;
 
   /** Runs this host started and is still driving. A run that is not terminal and not in here died with its host. */
   const live = new Map();
@@ -319,8 +330,24 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
   const stopped = new Set();
   const withLive = summary => (summary && !TERMINAL.has(summary.phase) && !live.has(summary.id) ? { ...summary, phase: 'interrupted' } : summary);
 
+  function appendBoundedTail(current, chunk, maxChars) {
+    const next = current + chunk;
+    return next.length > maxChars ? next.slice(next.length - maxChars) : next;
+  }
+
   function runCli(args, { signal } = {}) {
+    if (signal?.aborted) {
+      return Promise.resolve({ ok: false, code: null, error: 'the Time-skip command was cancelled' });
+    }
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onAbort);
+        resolve(result);
+      };
       const root = stateDir(env);
       const child = spawn(python, [...pythonArgs, cli, ...args, '--output', 'json'], {
         cwd: repoRoot,
@@ -335,29 +362,25 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       const timer = setTimeout(() => {
         timedOut = true;
         killTree(child);
-      }, timeoutMs);
+      }, safeTimeoutMs);
       timer.unref?.();
       const onAbort = () => {
         killTree(child);
       };
-      signal?.addEventListener('abort', onAbort, { once: true });
+      signal?.addEventListener?.('abort', onAbort, { once: true });
 
       child.stdout.on('data', (b) => {
-        stdout += b.toString();
+        stdout = appendBoundedTail(stdout, b.toString(), MAX_CLI_STDOUT_CHARS);
       });
       child.stderr.on('data', (b) => {
-        stderr += b.toString();
+        stderr = appendBoundedTail(stderr, b.toString(), MAX_CLI_STDERR_CHARS);
       });
       child.on('error', (e) => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        resolve({ ok: false, code: null, error: `could not start the Time-skip command: ${e.message}` });
+        finish({ ok: false, code: null, error: `could not start the Time-skip command: ${e.message}` });
       });
       child.on('close', (code) => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
         if (timedOut) {
-          resolve({ ok: false, code, error: `the Time-skip command did not finish within ${Math.round(timeoutMs / 1000)}s` });
+          finish({ ok: false, code, error: `the Time-skip command did not finish within ${Math.round(safeTimeoutMs / 1000)}s` });
           return;
         }
         // The CLI's machine envelope is one JSON object on stdout; anything else is a defect worth
@@ -369,10 +392,10 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
           parsed = null;
         }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          resolve({ ok: false, code, error: stderr.trim() || stdout.trim() || `the command exited ${code} with no JSON` });
+          finish({ ok: false, code, error: stderr.trim() || stdout.trim() || `the command exited ${code} with no JSON` });
           return;
         }
-        resolve({ ok: Boolean(parsed.ok), code, envelope: parsed, stderr: stderr.trim() });
+        finish({ ok: Boolean(parsed.ok), code, envelope: parsed, stderr: stderr.trim() });
       });
     });
   }
@@ -418,10 +441,22 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       if (!/^[0-9a-f]{8,64}$/.test(String(id ?? ''))) return false;
       const folder = join(stateDir(env), id);
       if (!live.has(id) && !existsSync(folder) && !stopped.has(id)) return false;
+      if (stopped.size >= MAX_STOPPED_IDS) {
+        const oldest = stopped.values().next().value;
+        if (oldest !== undefined) stopped.delete(oldest);
+      }
       stopped.add(id);
       const child = live.get(id);
       if (child) killTree(child);
-      await Promise.race([endedOf.get(id) ?? Promise.resolve(), new Promise(r => setTimeout(r, 8000))]);
+      let waitTimer = null;
+      try {
+        await Promise.race([
+          endedOf.get(id) ?? Promise.resolve(),
+          new Promise(r => { waitTimer = setTimeout(r, 8000); waitTimer.unref?.(); }),
+        ]);
+      } finally {
+        if (waitTimer !== null) clearTimeout(waitTimer);
+      }
       for (let i = 0; i < 6 && existsSync(folder); i++) {
         try { rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { await new Promise(r => setTimeout(r, 400)); }
       }
@@ -468,9 +503,9 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       const child = spawn(python, [...pythonArgs, cli, ...args], {
         cwd: repoRoot, windowsHide: true, detached: ownGroup(), env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', ...extraEnv, STRATA_TIMESKIP_DIR: root }, stdio: ['ignore', 'pipe', 'pipe'],
       });
-      let out = '', err = '', closed = null;
-      child.stdout.on('data', b => { out += b.toString(); });
-      child.stderr.on('data', b => { err += b.toString(); });
+      let out = '', err = '', closed = null, capturing = true;
+      child.stdout.on('data', b => { if (capturing) out = appendBoundedTail(out, b.toString(), MAX_CLI_STDERR_CHARS); });
+      child.stderr.on('data', b => { if (capturing) err = appendBoundedTail(err, b.toString(), MAX_CLI_STDERR_CHARS); });
       const ended = new Promise(resolve => {
         child.on('error', e => { closed = { code: null, error: `could not start the Time-skip command: ${e.message}` }; resolve(); });
         child.on('close', code => { closed = { code }; resolve(); });
@@ -479,7 +514,9 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       let id = null;
       while (!id && Date.now() < deadline) {
         if (existsSync(root)) {
-          for (const name of readdirSync(root)) {
+          let names = [];
+          try { names = readdirSync(root); } catch { names = []; }
+          for (const name of names) {
             if (before.has(name)) continue;
             const run = readRun(root, name);
             if (run && run.prompt === prompt) { id = name; break; }
@@ -488,12 +525,15 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
         if (id || closed) break;
         await new Promise(r => setTimeout(r, 100));
       }
+      capturing = false;
       if (!id) {
         if (!closed) { killTree(child); return { ok: false, code: 6, error: 'the Time-skip job did not start in time' }; }
         let message = closed.error ?? '';
         try { const parsed = JSON.parse(out.trim().split('\n').filter(Boolean).pop() ?? ''); message = message || parsed?.error?.message || parsed?.error || ''; } catch { /* not JSON */ }
         return { ok: false, code: closed.code ?? 6, error: String(message || err.trim() || out.trim() || 'the Time-skip command ended without a run').slice(0, 600) };
       }
+      out = '';
+      err = '';
       live.set(id, child);
       endedOf.set(id, ended);
       // Both maps are keyed by the run id and nothing waits on them once the job has ended: `stop` took the promise

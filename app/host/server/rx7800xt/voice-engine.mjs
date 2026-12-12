@@ -33,10 +33,7 @@ function splitLongSegment(segment, minChars, maxChars) {
   const result = [];
   const chars = Array.from(segment.trim());
   let start = 0;
-  let end = chars.length;
-
-  while (start < end && (chars[start] === ' ' || chars[start] === '　')) start += 1;
-  while (end > start && (chars[end - 1] === ' ' || chars[end - 1] === '　')) end -= 1;
+  const end = chars.length;
 
   while (end - start > maxChars) {
     let splitIdx = -1;
@@ -74,11 +71,13 @@ export function splitJapaneseUtteranceChunks(text, options = {}) {
   const { minChars = 12, maxChars = 48 } = options && typeof options === 'object' ? options : {};
   const normalized = text.replace(/\r\n?/g, '\n').replace(/[ \t\f\v]+/g, ' ').trim();
   if (normalized.length === 0) return [];
-  const boundedChars = Array.from(normalized);
-  const bounded =
-    boundedChars.length > MAX_VOICE_TEXT_CHARS
-      ? boundedChars.slice(0, MAX_VOICE_TEXT_CHARS).join('')
-      : normalized;
+  let bounded = normalized;
+  if (normalized.length > MAX_VOICE_TEXT_CHARS) {
+    const boundedChars = Array.from(normalized);
+    if (boundedChars.length > MAX_VOICE_TEXT_CHARS) {
+      bounded = boundedChars.slice(0, MAX_VOICE_TEXT_CHARS).join('');
+    }
+  }
 
   const safeMax = Number.isFinite(maxChars) && maxChars >= 1 ? Math.min(MAX_CHUNK_CHARS, Math.floor(maxChars)) : 48;
   const safeMin = Number.isFinite(minChars) && minChars >= 1 ? Math.min(Math.floor(minChars), safeMax) : Math.min(12, safeMax);
@@ -92,26 +91,40 @@ export function splitJapaneseUtteranceChunks(text, options = {}) {
     for (const seg of matches) {
       const cleaned = seg.trim();
       if (!cleaned) continue;
-      if (charLength(cleaned) > safeMax) rawSegments.push(...splitLongSegment(cleaned, safeMin, safeMax));
-      else rawSegments.push(cleaned);
+      if (cleaned.length > safeMax && charLength(cleaned) > safeMax) {
+        rawSegments.push(...splitLongSegment(cleaned, safeMin, safeMax));
+      } else {
+        rawSegments.push(cleaned);
+      }
     }
   }
   if (rawSegments.length <= 1) return rawSegments;
 
   const merged = [];
+  const mergedLens = [];
   let buffer = '';
+  let bufferLen = 0;
   for (const seg of rawSegments) {
-    if (!buffer) { buffer = seg; continue; }
-    if (charLength(buffer) < safeMin && charLength(buffer) + charLength(seg) <= safeMax) {
+    const segLen = charLength(seg);
+    if (!buffer) {
+      buffer = seg;
+      bufferLen = segLen;
+      continue;
+    }
+    if (bufferLen < safeMin && bufferLen + segLen <= safeMax) {
       buffer += seg;
+      bufferLen += segLen;
     } else {
       merged.push(buffer);
+      mergedLens.push(bufferLen);
       buffer = seg;
+      bufferLen = segLen;
     }
   }
   if (buffer) {
-    if (merged.length > 0 && charLength(buffer) < safeMin && charLength(merged[merged.length - 1]) + charLength(buffer) <= safeMax) {
-      merged[merged.length - 1] += buffer;
+    const lastIdx = merged.length - 1;
+    if (lastIdx >= 0 && bufferLen < safeMin && mergedLens[lastIdx] + bufferLen <= safeMax) {
+      merged[lastIdx] += buffer;
     } else {
       merged.push(buffer);
     }
@@ -211,7 +224,7 @@ export function createVoiceEngine(options = {}) {
   function startSpeaking(text, chunkOptions) {
     const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, reason: 'engine_unloaded', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
-    if (typeof text === 'string' && charLength(text) > MAX_VOICE_TEXT_CHARS) {
+    if (typeof text === 'string' && (text.length > MAX_VOICE_TEXT_CHARS * 2 || (text.length > MAX_VOICE_TEXT_CHARS && charLength(text) > MAX_VOICE_TEXT_CHARS))) {
       return { ok: false, state, reason: 'utterance_too_long', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
     }
     const chunks = splitJapaneseUtteranceChunks(text, chunkOptions);

@@ -34,7 +34,8 @@ function TasksInfoPopover({ label, text }: { label: string; text: string }) {
     const show = () => {
         const r = btnRef.current?.getBoundingClientRect();
         if (r) {
-            const left = Math.max(12, Math.min(r.left, window.innerWidth - 332));
+            const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 800;
+            const left = Math.max(12, Math.min(r.left, viewportWidth - 332));
             setPos({ top: r.bottom + 8, left });
         }
         setOpen(true);
@@ -76,7 +77,7 @@ export function TasksScreen() {
     const native = nativeReady ? nativeState() : null;
     const loaded = library?.variants?.find(v => v.id === library.loaded);
     // #5383: a model is ready in the native app (its instances), or in the older runtime (library.loaded): Run now needs one of them
-    const canRun = !!loaded || !!native?.instances.some(i => i.status === 'ready');
+    const canRun = !!loaded || !!native?.instances?.some(i => i.status === 'ready');
     const [tasks, setTasks] = useState<Task[]>([]), [query, setQuery] = useState(''), [sort, setSort] = useState('next'), archived = false;
     const [editor, setEditor] = useState<Task | null>(null), [assistant, setAssistant] = useState(false), [pending, setPending] = useState(false), [error, setError] = useState(''), [ready, setReady] = useState(false), [result, setResult] = useState<string | null>(null), [deletingTask, setDeletingTask] = useState<Task | null>(null);
     const mountedRef = useRef(true);
@@ -130,6 +131,8 @@ export function TasksScreen() {
         setError('');
         try {
             await fn();
+            if (!mountedRef.current)
+                return true;
             await refresh();
             window.dispatchEvent(new Event('strata:tasks'));
             return true;
@@ -169,7 +172,18 @@ export function TasksScreen() {
       <Btn variant="primary" icon={currentTask.status === 'running' ? 'stop' : 'bolt'} disabled={pending || !canRun && currentTask.status !== 'running'} onClick={() => void action(() => api.post(`/api/tasks/${currentTask.id}/${currentTask.status === 'running' ? 'stop' : 'run'}`))}>{tr(currentTask.status === 'running' ? 'Stop' : 'Run now')}</Btn>
     </div> : null;
     const scheduleInfoText = `${library?.mode === 'simulated' && !nativeReady ? tr('Example model · sample answers. ') : ''}${tr("Runs while Strata’s host is open. Runs saved instructions using the loaded model.")}`;
-    return <Screen width={view === 'board' && !currentTask ? 'full' : 'normal'} title={currentTask ? <span className="sr-only">{currentTask.title}</span> : "Tasks"} titleDetail={currentTask ? undefined : view === 'board' ? <TasksInfoPopover label={tr("How the board works")} text={tr('Cards move on their own as things happen. A card in Needs attention stays there until you deal with it or dismiss it.')}/> : <TasksInfoPopover label={tr("How scheduled tasks work")} text={scheduleInfoText}/>} actions={currentTask ? taskHeader : <div className="tasks-actions"><Seg ariaLabel="View" value={view} onChange={setView} options={[{ value: 'board', label: 'Board', icon: 'panel' }, { value: 'schedule', label: 'Schedule', icon: 'clock' }]}/><input className="st-input tasks-search" type="search" aria-label={tr("Search tasks")} placeholder={tr("Search tasks…")} value={query} onChange={e => setQuery(e.target.value)}/>{tr(view === 'board' ? null : <Select ariaLabel={tr("Sort tasks")} value={sort} options={[{ value: 'next', label: 'Next run' }, { value: 'name', label: 'Name' }]} onChange={setSort}/>)}<Btn size="sm" variant="primary" icon="plus" onClick={() => open(blank())}>{tr("New task")}</Btn></div>}>
+    return <Screen width={view === 'board' && !currentTask ? 'full' : 'normal'} title={currentTask ? <span className="sr-only">{currentTask.title}</span> : "Tasks"} titleDetail={currentTask ? undefined : view === 'board' ? <TasksInfoPopover label={tr("How the board works")} text={tr('Cards move on their own as things happen. A card in Needs attention stays there until you deal with it or dismiss it.')}/> : <TasksInfoPopover label={tr("How scheduled tasks work")} text={scheduleInfoText}/>} actions={currentTask ? taskHeader : <div className="tasks-actions"><Seg ariaLabel="View" value={view} onChange={setView} options={[{ value: 'board', label: 'Board', icon: 'panel' }, { value: 'schedule', label: 'Schedule', icon: 'clock' }]}/><input className="st-input tasks-search" type="search" aria-label={tr("Search tasks")} placeholder={tr("Search tasks…")} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === 'Process') {
+            if (e.key === 'Enter' || e.key === 'Escape')
+                e.stopPropagation();
+            return;
+        }
+        if (e.key === 'Escape' && query) {
+            e.preventDefault();
+            e.stopPropagation();
+            setQuery('');
+        }
+    }}/>{tr(view === 'board' ? null : <Select ariaLabel={tr("Sort tasks")} value={sort} options={[{ value: 'next', label: 'Next run' }, { value: 'name', label: 'Name' }]} onChange={setSort}/>)}<Btn size="sm" variant="primary" icon="plus" onClick={() => open(blank())}>{tr("New task")}</Btn></div>}>
     <div className="tasks-page">
     
     {tr(error && !editor ? <ErrorNotice message={error} onRetry={() => void refresh().catch(e => { if (mountedRef.current) setError(e instanceof Error ? e.message : String(e)); })}/> : null)}

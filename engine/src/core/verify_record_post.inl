@@ -61,11 +61,17 @@
             if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
                 note_prio_fork(cs);
-                cudaEventRecord(ev_fork_, cs);
-                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+                if (cudaEventRecord(ev_fork_, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(sh_cs_, ev_fork_, 0) != cudaSuccess) {
+                    err = "verify: L2 prefetch fork failed";
+                    return false;
+                }
                 strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
                 note_prio_tail(sh_cs_, -1);
-                cudaEventRecord(ev_join_, sh_cs_);
+                if (cudaEventRecord(ev_join_, sh_cs_) != cudaSuccess) {
+                    err = "verify: L2 prefetch join record failed";
+                    return false;
+                }
                 l2pf_forked = true;
             }
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
@@ -123,11 +129,17 @@
                 // BW-5: the wait for the CPU's rows starts here: pull the next layer's dense weights into L2 meanwhile (joined
                 // below the CPU rows via ev_join_, independent of sh_stream_on())
                 note_prio_fork(cs);
-                cudaEventRecord(ev_fork_, cs);
-                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+                if (cudaEventRecord(ev_fork_, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(sh_cs_, ev_fork_, 0) != cudaSuccess) {
+                    err = "verify: L2 prefetch fork failed";
+                    return false;
+                }
                 strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
                 note_prio_tail(sh_cs_, -1);
-                cudaEventRecord(ev_join_, sh_cs_);
+                if (cudaEventRecord(ev_join_, sh_cs_) != cudaSuccess) {
+                    err = "verify: L2 prefetch join record failed";
+                    return false;
+                }
                 l2pf_forked = true;
             }
             const bool fuse_rows = !device_plan_ && fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
@@ -164,7 +176,10 @@
         // Wait when either the shared-expert fork or the L2 prefetch fork ran on sh_cs_ (graph capture requires
         // every forked side stream to join back into cs before cudaStreamEndCapture).
         if ((sh_stream_on() || l2pf_forked) && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
-            cudaStreamWaitEvent(cs, ev_join_, 0);
+            if (cudaStreamWaitEvent(cs, ev_join_, 0) != cudaSuccess) {
+                err = "verify: side stream join wait failed";
+                return false;
+            }
         }
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
@@ -191,7 +206,7 @@
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
-        if (tap_on_ && !tap_block_input_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (tap_on_ && tap_dev_ != nullptr && !tap_block_input_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -200,7 +215,10 @@
                                         nt * N, n, N, (int) HC, cs);
 #else   // builds without the DFlash2 kernels (Metal, SYCL): the research dump's per-row path
             for (int t = tb; t < te; ++t) {
-                cudaMemcpyAsync(tap_scratch_, Rt(t), (size_t) HC * N * 4, cudaMemcpyDeviceToDevice, cs);
+                if (cudaMemcpyAsync(tap_scratch_, Rt(t), (size_t) HC * N * 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "verify: tap residual copy failed";
+                    return false;
+                }
                 gr_write(tap_scratch_, bo_ + t * N, inj2_ + t * HC, gs, tap_scratch_, cs);
                 hc_mean_streams(tap_scratch_, tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, N, (int) HC, cs);
             }
@@ -263,7 +281,10 @@
             ++step;
         }
         flush_pending();
-        cudaMemcpyAsync(alesha_a_prelude_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs);
+        if (cudaMemcpyAsync(alesha_a_prelude_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "verify: alesha-v3 prelude copy failed";
+            return false;
+        }
         // Looped core: layers 10..29 repeated T_passes times
         for (int pass = 0; pass < T_passes; ++pass) {
             if (pass >= 1) {
@@ -300,7 +321,10 @@
                 }
             }
             if (!next_clear) flush_pending();
-            cudaMemcpyAsync(alesha_s_prev_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs);
+            if (cudaMemcpyAsync(alesha_s_prev_, Rt(0), (size_t) T * r_bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "verify: alesha-v3 state copy failed";
+                return false;
+            }
         }
         // Coda: layers 30..39
         for (int64_t l = strata::loop::alesha_v3::kCoreEndLayer; l < strata::loop::alesha_v3::kNumLayers; ++l) {
@@ -426,13 +450,41 @@
                                             nf_dst, cs);
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
+                    if (!head_bitplane_used_ && h0 > 0) {
+                        if (argmax_rows_wanted()) {
+                            argmax_rows(head_logits_, h0, (int) n_vocab_, arg_scratch_, m_out_, cs);
+                        } else {
+                            SamplerParams sp;
+                            sp.greedy = true;
+                            sp.temperature = 0.0f;
+                            sample_tokens(head_logits_, h0, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+                        }
+                        if (nan_guard_on() && m_nf_ != nullptr) {
+                            strata::kernels::logits_nonfinite_rows(head_logits_, h0, (int) n_vocab_, m_nf_, cs);
+                        }
+                    }
                     head_bitplane_used_ = true;
-                } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
-                    if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
-                    strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
-                                                    (int) n_vocab_, (int) HT, cs);
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                    if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
+                        if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
+                        strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
+                                                        (int) n_vocab_, (int) HT, cs);
+                    } else {
+                        native_mmvq(head_->type(), head_->weights(), xq_, hl, (int) N, (int) n_vocab_, HT, cs);
+                    }
+                    // If an earlier chunk used bitplane argmax directly into m_out_ and this chunk fell back to logits,
+                    // finalize argmax/nan-guard for this chunk so m_out_ + h0 is never left unpopulated.
+                    if (head_bitplane_used_) {
+                        if (argmax_rows_wanted()) {
+                            argmax_rows(hl, HT, (int) n_vocab_, arg_scratch_, m_out_ + h0, cs);
+                        } else {
+                            SamplerParams sp;
+                            sp.greedy = true;
+                            sp.temperature = 0.0f;
+                            sample_tokens(hl, HT, (int) n_vocab_, nullptr, 0, sp, m_out_ + h0, cs);
+                        }
+                        if (nf_dst != nullptr) strata::kernels::logits_nonfinite_rows(hl, HT, (int) n_vocab_, nf_dst, cs);
+                    }
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
@@ -453,9 +505,10 @@
                 sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
             }
             // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
-            if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
+            if (nan_guard_on() && m_nf_ != nullptr) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
         }
     }
     stamp(g.n_layers, 1, 0);
-    if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
+    if (tap_on_ && !batch_rec_ && tap_file_ != nullptr && !tap_split_ && tap_dev_ != nullptr && m_tap_ != nullptr)
+        copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
     return true;

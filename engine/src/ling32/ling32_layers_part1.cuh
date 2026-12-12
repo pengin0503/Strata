@@ -1,5 +1,5 @@
 // src/ling32/ling32_layers_part1.cuh - common device helpers (pure Wave32 DPP reductions, WGP-safe LDS barriers) and KDA kernels.
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
+// Supports both CUDA (sm_86+) and HIP (RX 7800 XT gfx1101 Wave32).
 // Included inside the anonymous namespace of engine/src/ling32/ling32_layers.cu.
 #pragma once
 
@@ -11,10 +11,16 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ling32_layers_part1 requires Wave3
 
 // WGP-safe lgkmcnt(0)-only LDS barrier for gfx1101 (avoids llvm/llvm-project#220357 hazard without vmcnt stall).
 __device__ __forceinline__ void l32_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -23,22 +29,38 @@ __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float(stat
 
 template <int O>
 __device__ __forceinline__ int warp_shfl_xor_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
         return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
+#endif
 }
 template <int O>
 __device__ __forceinline__ float warp_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(warp_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
+#endif
 }
 __device__ __forceinline__ int warp_bcast_i32(int v, int src_lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __builtin_amdgcn_readlane(v, src_lane);
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+#endif
 }
 __device__ __forceinline__ float warp_bcast_f32(float v, int src_lane) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane));
+#else
+    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
+#endif
 }
 __device__ __forceinline__ float warp_sum(float v) {
     v += warp_shfl_xor_f32<16>(v);

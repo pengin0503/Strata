@@ -43,7 +43,20 @@ __device__ __forceinline__ float mix_batch_wave32_sum(float v) {
 #endif
 }
 
+__device__ __forceinline__ void mix_batch_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    mix_lds_barrier();
+#else
+    __syncthreads();
+#endif
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(32, 8)
+#else
 __global__ void __launch_bounds__(32)
+#endif
 fwht128_batch_kernel(const float* __restrict__ x, float* __restrict__ x_rot, int K) {
     const int blk = blockIdx.x;
     const int tok = blockIdx.y;
@@ -67,7 +80,7 @@ mix_mad1_gemv_batch_kernel(
     int K,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[NUM_WAVES][CHUNK_ROWS][T];
+    __shared__ float smem[NUM_WAVES][CHUNK_ROWS * T + 1];  // odd wave stride eliminates RDNA3 LDS bank conflicts
     const int chunk_base = static_cast<int>(blockIdx.x) * CHUNK_ROWS;
     const int tid = threadIdx.x;
     const int wave_id = tid >> 5;
@@ -174,17 +187,17 @@ mix_mad1_gemv_batch_kernel(
         for (int t = 0; t < T; ++t) {
             float acc = row_acc[r][t];
             acc = mix_batch_wave32_sum(acc);
-            if (lane == 0) smem[wave_id][r][t] = acc;
+            if (lane == 0) smem[wave_id][r * T + t] = acc;
         }
     }
-    __syncthreads();
+    mix_batch_lds_barrier();
 
     if (tid < CHUNK_ROWS * T) {
         const int r = tid / T;
         const int t = tid % T;
         float sum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < NUM_WAVES; ++w) sum += smem[w][r][t];
+        for (int w = 0; w < NUM_WAVES; ++w) sum += smem[w][tid];
         if constexpr (!GROUP_BF16_SCALE) {
             sum *= f32_scale[chunk_base + r];
         }
@@ -208,7 +221,7 @@ mix_mad1_gemv_multi_batch_kernel(
     int K,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[NUM_WAVES][CHUNK_ROWS][T];
+    __shared__ float smem[NUM_WAVES][CHUNK_ROWS * T + 1];  // odd wave stride eliminates RDNA3 LDS bank conflicts
     const int bidx = static_cast<int>(blockIdx.x);
     int mid = 0;
     int blk_off = 0;
@@ -334,17 +347,17 @@ mix_mad1_gemv_multi_batch_kernel(
         for (int t = 0; t < T; ++t) {
             float acc = row_acc[r][t];
             acc = mix_batch_wave32_sum(acc);
-            if (lane == 0) smem[wave_id][r][t] = acc;
+            if (lane == 0) smem[wave_id][r * T + t] = acc;
         }
     }
-    __syncthreads();
+    mix_batch_lds_barrier();
 
     if (tid < CHUNK_ROWS * T) {
         const int r = tid / T;
         const int t = tid % T;
         float sum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < NUM_WAVES; ++w) sum += smem[w][r][t];
+        for (int w = 0; w < NUM_WAVES; ++w) sum += smem[w][tid];
         if constexpr (!GROUP_BF16_SCALE) {
             sum *= f32_scale[chunk_base + r];
         }
@@ -490,7 +503,7 @@ moe_batched_down_combine_batch_kernel(
         if (tid < kDownChunk) {
             total = fmaf(tw[slot], val, total);
         }
-        if (slot + 1 < top_k) __syncthreads();
+        if (slot + 1 < top_k) mix_batch_lds_barrier();
     }
 
     if (tid < kDownChunk) {
@@ -499,7 +512,11 @@ moe_batched_down_combine_batch_kernel(
 }
 
 template <int T>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(128, 4)
+#else
 __global__ void __launch_bounds__(128)
+#endif
 mix_i8_bf16g_gemv_batch_kernel(
     const int8_t* __restrict__ codes,
     const uint16_t* __restrict__ scale_bf16,
@@ -551,7 +568,11 @@ mix_i8_bf16g_gemv_batch_kernel(
 }
 
 template <int T>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(128, 4)
+#else
 __global__ void __launch_bounds__(128)
+#endif
 mix_bf16_gemv_batch_kernel(
     const uint16_t* __restrict__ w_bf16,
     const float* __restrict__ x,
@@ -613,6 +634,14 @@ mix_bf16_gemv_batch_kernel(
                 sum[t] = fmaf(w3, xv.w, sum[t]);
             }
         }
+        const int k_tail = k4 << 2;
+        for (int i = k_tail + lane; i < K; i += 32) {
+            const float w0 = bf16_to_f32(w_bf16[static_cast<size_t>(row) * K + i]);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                sum[t] = fmaf(w0, x[static_cast<size_t>(t) * K + i], sum[t]);
+            }
+        }
     }
 
 #pragma unroll
@@ -626,7 +655,11 @@ mix_bf16_gemv_batch_kernel(
 }
 
 template <int T>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(128, 4)
+#else
 __global__ void __launch_bounds__(128)
+#endif
 mix_hc_down_inject_bf16_batch_kernel(
     const uint16_t* __restrict__ w_down,
     const uint16_t* __restrict__ w_inject,
@@ -637,7 +670,7 @@ mix_hc_down_inject_bf16_batch_kernel(
     int hc,
     int HD) {
     // 1 row per block, 4 Wave32s split K=HD -> 260 blocks on 60 CUs (zero 65-block tail effect!)
-    __shared__ float s_wave[4][T];
+    __shared__ float s_wave[4][T | 1];  // odd inner stride eliminates LDS bank conflicts at T=2,4
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -687,7 +720,7 @@ mix_hc_down_inject_bf16_batch_kernel(
         s_val = mix_batch_wave32_sum(s_val);
         if (lane == 0) s_wave[warp][t] = s_val;
     }
-    __syncthreads();
+    mix_batch_lds_barrier();
     if (tid < T) {
         const float tot = s_wave[0][tid] + s_wave[1][tid] + s_wave[2][tid] + s_wave[3][tid];
         if (is_inject) {
@@ -700,7 +733,11 @@ mix_hc_down_inject_bf16_batch_kernel(
 }
 
 template <int T>
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(128, 4)
+#else
 __global__ void __launch_bounds__(128)
+#endif
 mix_hc_up_mix_bf16_batch_kernel(
     const uint16_t* __restrict__ w_up,
     const float* __restrict__ t_in,
@@ -761,7 +798,7 @@ mix_hc_up_mix_bf16_batch_kernel(
             }
         }
     }
-    __syncthreads();
+    mix_batch_lds_barrier();
     if (tid < 4 * T) {
         const int k = tid / T;
         const int t = tid % T;
@@ -772,7 +809,11 @@ mix_hc_up_mix_bf16_batch_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__gfx1101__)
+__global__ void __launch_bounds__(256, 4)
+#else
 __global__ void __launch_bounds__(256)
+#endif
 mix_moe_add_shared_hc_inject_batch_kernel(
     float* __restrict__ h,
     const float* __restrict__ routed,
@@ -810,6 +851,7 @@ mix_moe_add_shared_hc_inject_batch_kernel(
 }  // namespace
 
 void mix_fwht128_batch_f32(const float* d_x, float* d_x_rot, int T, int K, void* stream) {
+    if (!d_x || !d_x_rot || T <= 0 || K <= 0) return;
     if (T <= 1) {
         mix_fwht128_f32(d_x, d_x_rot, K, stream);
         return;
@@ -836,6 +878,7 @@ void mix_mad1_gemv_batch_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
+    if (!d_codes || !d_scale || !d_x_rot || !d_y || T <= 0 || N <= 0 || K <= 0) return;
     if (T <= 1) {
         mix_mad1_gemv_f32(d_codes, d_scale, d_x_rot, d_y, N, K, bits, group_bf16_scale, mad_a, mad_b, stream);
         return;
@@ -934,6 +977,8 @@ void mix_mad1_moe_topk_batch_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
+    if (!d_gate_up_table || !d_down_table || !d_top_ids || !d_top_weights || !d_x_rot || !d_gu || !d_h_rot || !d_out ||
+        T <= 0 || top_k <= 0 || n_embd <= 0 || n_ff <= 0) return;
     if (T <= 1) {
         mix_mad1_moe_topk_f32(d_gate_up_table, d_down_table, d_top_ids, d_top_weights,
                               d_x, d_x_rot, d_gu, d_h_rot, d_out, top_k, n_embd, n_ff, mad_a, mad_b, stream);
@@ -973,6 +1018,7 @@ void mix_i8_bf16g_gemv_batch_f32(
     int N,
     int K,
     void* stream) {
+    if (!d_codes || !d_scale_bf16 || !d_x || !d_y || T <= 0 || N <= 0 || K <= 0) return;
     if (T <= 1) {
         mix_i8_bf16g_gemv_f32(d_codes, d_scale_bf16, d_x, d_y, N, K, stream);
         return;
@@ -1000,6 +1046,7 @@ void mix_bf16_gemv_batch_f32(
     int N,
     int K,
     void* stream) {
+    if (!d_w_bf16 || !d_x || !d_y || T <= 0 || N <= 0 || K <= 0) return;
     if (T <= 1) {
         mix_bf16_gemv_f32(d_w_bf16, d_x, d_y, N, K, stream);
         return;
@@ -1030,6 +1077,7 @@ void mix_hc_down_inject_bf16_batch_f32(
     int hc,
     int D,
     void* stream) {
+    if (!d_w_down || !d_hn || !d_t || T <= 0 || hc_rank <= 0 || hc <= 0 || D <= 0) return;
     if (T <= 1) {
         mix_hc_down_inject_bf16_f32(d_w_down, d_w_inject, d_hn, d_t, d_raw, hc_rank, hc, D, stream);
         return;
@@ -1065,8 +1113,20 @@ void mix_hc_up_mix_bf16_batch_f32(
     int D,
     int hc_rank,
     void* stream) {
+    if (!d_w_up || !d_t || !d_hn || !d_x || T <= 0 || hc <= 0 || D <= 0 || hc_rank <= 0) return;
     if (T <= 1) {
         mix_hc_up_mix_bf16_f32(d_w_up, d_t, d_hn, d_x, hc, D, hc_rank, stream);
+        return;
+    }
+    if (hc > 4 || (D & 3) != 0 || hc_rank != 256) {
+        for (int t = 0; t < T; ++t) {
+            mix_hc_up_mix_bf16_f32(
+                d_w_up,
+                d_t + static_cast<size_t>(t) * static_cast<size_t>(hc_rank),
+                d_hn + static_cast<size_t>(t) * hc * D,
+                d_x + static_cast<size_t>(t) * D,
+                hc, D, hc_rank, stream);
+        }
         return;
     }
     hipStream_t s = static_cast<hipStream_t>(stream);
@@ -1099,6 +1159,7 @@ void mix_moe_add_shared_hc_inject_batch_f32(
     int hc,
     int D,
     void* stream) {
+    if (!d_h || !d_routed || !d_shared || !d_sg || !d_raw || T <= 0 || hc <= 0 || D <= 0) return;
     if (T <= 1) {
         mix_moe_add_shared_hc_inject_f32(d_h, d_routed, d_shared, d_sg, d_raw, hc, D, stream);
         return;

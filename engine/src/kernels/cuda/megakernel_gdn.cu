@@ -53,21 +53,33 @@ struct Q80Block {
 static_assert(sizeof(Q81Block) == 36 && sizeof(Q80Block) == 34);
 
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false));
     x += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false));
     x += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false));
     return x;
+#else
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset, WARP);
+    return x;
+#endif
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x161, 0xf, 0xf, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x162, 0xf, 0xf, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x164, 0xf, 0xf, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(x), 0x168, 0xf, 0xf, false)));
     x = fmaxf(x, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(x), 0x76543210, 0xfedcba98, false, false)));
     return x;
+#else
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, offset, WARP));
+    return x;
+#endif
 }
 
 __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
@@ -155,7 +167,11 @@ __device__ __forceinline__ void gemv_q80_body(const Q80Block* __restrict__ w, co
                 int sumi = 0;
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
+#if defined(__HIP_PLATFORM_AMD__)
                     sumi = __builtin_amdgcn_sudot4(true, wv.v[i], true, u[j][i], sumi, false);
+#else
+                    sumi = STRATA_DP4A(wv.v[i], u[j][i], sumi);
+#endif
                 }
                 tmp[j][g] = fmaf(wv.d0 * d1[j], float(sumi), tmp[j][g]);
             }
@@ -348,6 +364,8 @@ __device__ __forceinline__ void step_body(StepShared& sh, int head, const float*
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+
 __device__ __forceinline__ bool wave0() { return threadIdx.x < WARP; }
 __device__ __forceinline__ unsigned one0() { return threadIdx.x == 0 ? 1u : 0u; }
 
@@ -533,6 +551,8 @@ void launch(const MkGdnArgs& a, cudaStream_t s) {
     else launch_m<NCOLS, false>(a, s);
 }
 
+#endif  // __HIP_PLATFORM_AMD__ && !STRATA_HIP_GFX906
+
 }  // namespace
 
 unsigned* mk_counters_alloc() {
@@ -543,6 +563,7 @@ unsigned* mk_counters_alloc() {
 }
 
 void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
     if (n_tok < 1 || n_tok > 8 || a.counters == nullptr) {
         std::fprintf(stderr, "mk_gdn_dense: invalid arguments\n");
         std::exit(1);
@@ -563,6 +584,11 @@ void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
         std::fprintf(stderr, "mk_gdn_dense: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+#else
+    (void) a; (void) n_tok; (void) stream;
+    std::fprintf(stderr, "mk_gdn_dense: RDNA3/4 HIP build required\n");
+    std::exit(1);
+#endif
 }
 
 }  // namespace strata::kernels

@@ -20,20 +20,31 @@ export function sleep(ms) {
 export function safeReadJson(path, fallback = {}) {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-    return parsed === null && fallback !== null ? fallback : parsed;
+    if (parsed === null && fallback !== null) return fallback;
+    if (Array.isArray(fallback) && !Array.isArray(parsed)) return fallback;
+    if (fallback && typeof fallback === 'object' && !Array.isArray(fallback) && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+      return fallback;
+    }
+    return parsed;
   } catch {
     return fallback;
   }
 }
 
-/** Propagate ROCm/HIP library and binary paths on Linux desktop/AppImage launches without clobbering user env. */
+/** Propagate ROCm/HIP and optional CUDA library/binary paths on Linux launches without clobbering user env. */
 export function linuxRocmEnv(baseEnv) {
   if (process.platform !== 'linux' || !baseEnv || typeof baseEnv !== 'object') return baseEnv;
   let rocm = typeof baseEnv.ROCM_PATH === 'string' && baseEnv.ROCM_PATH.trim() ? baseEnv.ROCM_PATH.trim() : '';
   if (!rocm) {
     try { if (existsSync('/opt/rocm')) rocm = '/opt/rocm'; } catch { /* ignore */ }
   }
-  if (!rocm) return baseEnv;
+  const cudaCandidates = [];
+  for (const key of ['CUDA_HOME', 'CUDA_PATH']) {
+    const val = typeof baseEnv[key] === 'string' ? baseEnv[key].trim() : '';
+    if (val && !cudaCandidates.includes(val)) cudaCandidates.push(val);
+  }
+  try { if (existsSync('/usr/local/cuda') && !cudaCandidates.includes('/usr/local/cuda')) cudaCandidates.push('/usr/local/cuda'); } catch { /* ignore */ }
+  if (!rocm && cudaCandidates.length === 0) return baseEnv;
   let next = baseEnv;
   const ensureList = (key, dir) => {
     try {
@@ -45,9 +56,16 @@ export function linuxRocmEnv(baseEnv) {
     if (next === baseEnv) next = { ...baseEnv };
     next[key] = current ? `${current}${delimiter}${dir}` : dir;
   };
-  ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
-  ensureList('LD_LIBRARY_PATH', join(rocm, 'lib64'));
-  ensureList('PATH', join(rocm, 'bin'));
+  if (rocm) {
+    ensureList('LD_LIBRARY_PATH', join(rocm, 'lib'));
+    ensureList('LD_LIBRARY_PATH', join(rocm, 'lib64'));
+    ensureList('PATH', join(rocm, 'bin'));
+  }
+  for (const cuda of cudaCandidates) {
+    ensureList('LD_LIBRARY_PATH', join(cuda, 'lib64'));
+    ensureList('LD_LIBRARY_PATH', join(cuda, 'lib'));
+    ensureList('PATH', join(cuda, 'bin'));
+  }
   return next;
 }
 
@@ -111,16 +129,16 @@ export function attachStreamLines(stream, onLines) {
 }
 
 export function executeCommand(spawnProcess, append, cmd, args, cwd, { timeoutMs = 60000 } = {}) {
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60000;
   return new Promise((resolveRun, reject) => {
     let output = '', settled = false, killed = false, killFallback = null;
-    const clearTimers = () => {
-      clearTimeout(alarm);
+    const clearKillFallback = () => {
       if (killFallback) { clearTimeout(killFallback); killFallback = null; }
     };
     const done = (fn, value) => {
       if (settled) return;
       settled = true;
-      clearTimers();
+      clearTimeout(alarm);
       fn(value);
     };
     const proc = spawnProcess(cmd, args, {
@@ -133,13 +151,16 @@ export function executeCommand(spawnProcess, append, cmd, args, cwd, { timeoutMs
       if (killed) return;
       killed = true;
       terminateProcess(proc, 'SIGTERM');
-      killFallback = setTimeout(() => {
-        if (proc.exitCode == null && proc.signalCode == null) terminateProcess(proc, 'SIGKILL');
-      }, 2000);
-      killFallback.unref?.();
+      if (proc.exitCode == null && proc.signalCode == null) {
+        killFallback = setTimeout(() => {
+          killFallback = null;
+          if (proc.exitCode == null && proc.signalCode == null) terminateProcess(proc, 'SIGKILL');
+        }, 2000);
+        killFallback.unref?.();
+      }
       if (reason) done(reject, new Error(reason));
     };
-    const alarm = setTimeout(() => abortProc(`Command timed out after ${timeoutMs}ms: ${cmd}`), timeoutMs);
+    const alarm = setTimeout(() => abortProc(`Command timed out after ${effectiveTimeoutMs}ms: ${cmd}`), effectiveTimeoutMs);
     alarm.unref?.();
     proc.stdout?.on('data', c => {
       if (killed) return;
@@ -151,8 +172,9 @@ export function executeCommand(spawnProcess, append, cmd, args, cwd, { timeoutMs
       const chunk = Buffer.isBuffer(c) ? c.toString('utf8') : String(c ?? '');
       if (chunk) append('update', chunk.slice(0, 4096));
     });
-    proc.on('error', err => done(reject, err));
-    proc.on('exit', code => done(code === 0 ? resolveRun : reject, code === 0 ? output : new Error('Git could not update this installation. Open diagnostics.')));
+    proc.once?.('close', clearKillFallback);
+    proc.on('error', err => { clearKillFallback(); done(reject, err); });
+    proc.on('exit', code => { clearKillFallback(); done(code === 0 ? resolveRun : reject, code === 0 ? output : new Error('Git could not update this installation. Open diagnostics.')); });
   });
 }
 
@@ -249,6 +271,7 @@ export function createMcpClient({
   }
 
   function send(method, params, timeout = 30000) {
+    const effectiveTimeout = Number.isFinite(timeout) && timeout > 0 ? timeout : 30000;
     clearMcpIdle();
     return new Promise((resolveSend, reject) => {
       const proc = child;
@@ -261,7 +284,7 @@ export function createMcpClient({
         pending.delete(id);
         touchMcpIdle();
         reject(new Error('The native engine did not respond in time. Check engine logs.'));
-      }, timeout);
+      }, effectiveTimeout);
       alarm.unref?.();
       pending.set(id, { resolve: resolveSend, reject, alarm });
       try {
@@ -459,7 +482,10 @@ export async function startPackagedInstance({
       rmSync(output, { force: true });
       const answer = await control.splitEngine({ configPath: input, outPath: output });
       if (answer?.line) { instance.splitNote = answer.line; append(id, answer.line); }
-      if (answer?.split === true && answer.written) return JSON.parse(readFileSync(output, 'utf8'));
+      if (answer?.split === true && answer.written) {
+        const parsedSplit = JSON.parse(readFileSync(output, 'utf8'));
+        if (parsedSplit && typeof parsedSplit === 'object' && !Array.isArray(parsedSplit)) return parsedSplit;
+      }
     } catch { /* the layer split config stands */ }
     finally { for (const f of [input, output]) { try { rmSync(f, { force: true }); } catch { /* best effort */ } } }
     return value;
@@ -799,8 +825,10 @@ export function createUpdateRunner({
           await appUpdaterDownload({
             signal: job.abort.signal,
             onProgress: p => {
-              if (p.total) {
-                const pct = Math.round(100 * p.downloaded / p.total);
+              const total = Number(p?.total);
+              const downloaded = Number(p?.downloaded);
+              if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded)) {
+                const pct = Math.max(0, Math.min(100, Math.round(100 * downloaded / total)));
                 job.summary = `Downloading update: ${pct}%`;
                 job.result = { install: { step: job.summary, download: { file: 'Strata app', percent: pct } } };
                 emit();
@@ -828,7 +856,7 @@ export function createUpdateRunner({
           job.appUpdateFrom = thisAppVersion(); job.appUpdateTo = verdict.version ?? null; emit();
           updateLog(`app update to ${verdict.version ?? '?'} applying; the installer will restart Strata`);
           const applyFn = typeof appUpdater.apply === 'function' ? appUpdater.apply : appUpdater.install;
-          await applyFn({ signal: job.abort.signal, onProgress: p => { if (p.total) { const pct = Math.round(100 * p.downloaded / p.total); job.summary = `Applying update: ${pct}%`; emit(); } } });
+          await applyFn({ signal: job.abort.signal, onProgress: p => { const total = Number(p?.total); const downloaded = Number(p?.downloaded); if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded)) { const pct = Math.max(0, Math.min(100, Math.round(100 * downloaded / total))); job.summary = `Applying update: ${pct}%`; emit(); } } });
           appInstalledFor.add(job.id);
           if (notes[0] === CONTROL_UPDATED) notes[0] = 'Strata is updated.';
           notes.push('The app update is installed. Strata will restart.');
@@ -872,9 +900,12 @@ export function createUpdateRunner({
         await appUpdater.install({
           signal: job.abort.signal,
           onProgress: p => {
-            if (p.total) {
-              job.summary = `Downloading the app update: ${Math.round(100 * p.downloaded / p.total)}%`;
-              job.result = { install: { step: job.summary, download: { file: 'Strata app', percent: Math.round(100 * p.downloaded / p.total) } } };
+            const total = Number(p?.total);
+            const downloaded = Number(p?.downloaded);
+            if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded)) {
+              const pct = Math.max(0, Math.min(100, Math.round(100 * downloaded / total)));
+              job.summary = `Downloading the app update: ${pct}%`;
+              job.result = { install: { step: job.summary, download: { file: 'Strata app', percent: pct } } };
               emit();
             }
           },

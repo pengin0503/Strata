@@ -155,6 +155,13 @@ function isFin(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
+function firstFin(...vals: unknown[]): number | null {
+  for (const v of vals) {
+    if (isFin(v)) return v;
+  }
+  return null;
+}
+
 function profileLabel(language: string | undefined, profile: ProfileItem): string {
   if (profile.labelKey && Object.prototype.hasOwnProperty.call(en, profile.labelKey)) {
     return rxText(language, profile.labelKey);
@@ -226,6 +233,7 @@ export function Rx7800XtDrawer({
   const t = (key: Rx7800XtLocaleKey, values?: readonly unknown[]) => rxText(language, key, values);
   const panelId = useId();
   const mountedRef = useRef(true);
+  const refreshAbortRef = useRef<AbortController | null>(null);
   const [tab, setTab] = useState<DrawerTab>('health');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -240,56 +248,67 @@ export function Rx7800XtDrawer({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
     };
   }, []);
 
   const loadProfiles = useCallback(async (signal?: AbortSignal) => {
+    const sig = signal ?? refreshAbortRef.current?.signal;
     try {
-      const data = await api.get<ProfilesResponse>('/api/rx7800xt/profiles');
-      if (mountedRef.current && !signal?.aborted) setProfiles(data && typeof data === 'object' ? data : null);
+      const data = await (sig ? api.get<ProfilesResponse>('/api/rx7800xt/profiles', sig) : api.get<ProfilesResponse>('/api/rx7800xt/profiles'));
+      if (mountedRef.current && !sig?.aborted) setProfiles(data && typeof data === 'object' ? data : null);
     } catch {
-      if (mountedRef.current && !signal?.aborted) setProfiles(null);
+      if (mountedRef.current && !sig?.aborted) setProfiles(null);
     }
   }, []);
 
   const loadTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const sig = signal ?? refreshAbortRef.current?.signal;
     try {
-      const data = await api.get<TelemetryResponse>('/api/rx7800xt/telemetry');
-      if (mountedRef.current && !signal?.aborted) setTelemetry(data && typeof data === 'object' ? data : null);
+      const data = await (sig ? api.get<TelemetryResponse>('/api/rx7800xt/telemetry', sig) : api.get<TelemetryResponse>('/api/rx7800xt/telemetry'));
+      if (mountedRef.current && !sig?.aborted) setTelemetry(data && typeof data === 'object' ? data : null);
     } catch {
-      if (mountedRef.current && !signal?.aborted) setTelemetry(null);
+      if (mountedRef.current && !sig?.aborted) setTelemetry(null);
     }
   }, []);
 
   const loadBootCheck = useCallback(async (signal?: AbortSignal) => {
+    const sig = signal ?? refreshAbortRef.current?.signal;
     try {
-      const data = await api.get<BootCheckResponse>('/api/rx7800xt/boot-check');
-      if (mountedRef.current && !signal?.aborted) setBootCheck(data && typeof data === 'object' ? data : null);
+      const data = await (sig ? api.get<BootCheckResponse>('/api/rx7800xt/boot-check', sig) : api.get<BootCheckResponse>('/api/rx7800xt/boot-check'));
+      if (mountedRef.current && !sig?.aborted) setBootCheck(data && typeof data === 'object' ? data : null);
     } catch {
-      if (mountedRef.current && !signal?.aborted) setBootCheck(null);
+      if (mountedRef.current && !sig?.aborted) setBootCheck(null);
     }
   }, []);
 
   const loadUltraTelemetry = useCallback(async (signal?: AbortSignal) => {
+    const sig = signal ?? refreshAbortRef.current?.signal;
     try {
-      const data = await api.get<UltraTelemetryResponse>('/api/rx7800xt/ultra/telemetry', signal);
-      if (mountedRef.current && !signal?.aborted) setUltraTelemetry(data && typeof data === 'object' ? data : null);
+      const data = await api.get<UltraTelemetryResponse>('/api/rx7800xt/ultra/telemetry', sig);
+      if (mountedRef.current && !sig?.aborted) setUltraTelemetry(data && typeof data === 'object' ? data : null);
     } catch {
-      if (mountedRef.current && !signal?.aborted) setUltraTelemetry(null);
+      if (mountedRef.current && !sig?.aborted) setUltraTelemetry(null);
     }
   }, []);
 
   const loadGovernorStatus = useCallback(async (signal?: AbortSignal) => {
+    const sig = signal ?? refreshAbortRef.current?.signal;
     try {
-      const data = await api.get<GovernorStatusResponse>('/api/rx7800xt/governor/status', signal);
-      if (mountedRef.current && !signal?.aborted) setGovernorStatus(data && typeof data === 'object' ? data : null);
+      const data = await api.get<GovernorStatusResponse>('/api/rx7800xt/governor/status', sig);
+      if (mountedRef.current && !sig?.aborted) setGovernorStatus(data && typeof data === 'object' ? data : null);
     } catch {
-      if (mountedRef.current && !signal?.aborted) setGovernorStatus(null);
+      if (mountedRef.current && !sig?.aborted) setGovernorStatus(null);
     }
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      return;
+    }
     const ac = new AbortController();
     setNotice('');
     setError('');
@@ -340,7 +359,7 @@ export function Rx7800XtDrawer({
     governorStatus?.invariants?.zeroSsd ??
     (health?.zeroSsdOk !== false);
 
-  const effectiveCtxTokens = ultraCtx?.effectiveCtxTokens ?? ultraTelemetry?.drawer?.ctx_tokens ?? null;
+  const effectiveCtxTokens = firstFin(ultraCtx?.effectiveCtxTokens, ultraTelemetry?.drawer?.ctx_tokens);
   const targetCtxTokens = isFin(ultraCtx?.targetCtxTokens) && ultraCtx.targetCtxTokens > 0 ? ultraCtx.targetCtxTokens : 512_000;
   const ultraContextValue =
     isFin(effectiveCtxTokens)
@@ -351,26 +370,41 @@ export function Rx7800XtDrawer({
         ])
       : '—';
 
-  const ultraVramUsedGib = ultraVram?.vramUsedGib ?? governorStatus?.telemetry?.vramUsedGiB ?? null;
-  const ultraVramCapGib = isFin(ultraVram?.vramCapGib) && ultraVram.vramCapGib > 0 ? ultraVram.vramCapGib : 14.5;
-  const ultraVramPackingPct = ultraVram?.packingPct ?? ultraTelemetry?.drawer?.vram_packing_pct ?? null;
+  const ultraVramUsedGib = firstFin(
+    ultraVram?.vramUsedGib,
+    governorStatus?.telemetry?.vramUsedGiB,
+    isFin(telemetry?.vram_global_used_mib) && telemetry.vram_global_used_mib >= 0 ? telemetry.vram_global_used_mib / 1024 : null,
+  );
+  const ultraVramCapGib = isFin(ultraVram?.vramCapGib) && ultraVram.vramCapGib > 0
+    ? ultraVram.vramCapGib
+    : isFin(telemetry?.dxgi_budget_mib) && telemetry.dxgi_budget_mib > 0
+      ? telemetry.dxgi_budget_mib / 1024
+      : 14.5;
+  const ultraVramPackingPct = firstFin(ultraVram?.packingPct, ultraTelemetry?.drawer?.vram_packing_pct);
+  const computedPackingPct = isFin(ultraVramPackingPct)
+    ? ultraVramPackingPct
+    : isFin(ultraVramUsedGib) && ultraVramCapGib > 0
+      ? (ultraVramUsedGib / ultraVramCapGib) * 100
+      : null;
   const ultraVramValue =
-    isFin(ultraVramUsedGib)
+    isFin(ultraVramUsedGib) && isFin(computedPackingPct)
       ? t('ultraMetricVramValue', [
           ultraVramUsedGib.toFixed(2),
           ultraVramCapGib.toFixed(2),
-          (isFin(ultraVramPackingPct) ? ultraVramPackingPct : (ultraVramUsedGib / ultraVramCapGib) * 100).toFixed(1),
+          Math.max(0, computedPackingPct).toFixed(1),
         ])
       : '—';
 
-  const cacheHitPct = ultraCache?.hitRatePct ?? ultraTelemetry?.drawer?.cache_hit_pct ?? null;
+  const cacheHitPct = firstFin(ultraCache?.hitRatePct, ultraTelemetry?.drawer?.cache_hit_pct);
   const ultraCacheValue =
     isFin(cacheHitPct)
       ? t('ultraMetricCacheHitValue', [cacheHitPct.toFixed(3)])
       : '—';
 
-  const thinkingReductionPct =
-    ultraThinking?.reductionPct ?? ultraTelemetry?.drawer?.thinking_reduction_pct ?? null;
+  const thinkingReductionPct = firstFin(
+    ultraThinking?.reductionPct,
+    ultraTelemetry?.drawer?.thinking_reduction_pct,
+  );
   const thinkingQualityAlerts = isFin(ultraThinking?.qualityAlerts) ? ultraThinking.qualityAlerts : 0;
   const ultraThinkingValue =
     isFin(thinkingReductionPct)
@@ -393,11 +427,11 @@ export function Rx7800XtDrawer({
       ])
     : '—';
 
-  const freeRamGib =
-    governorStatus?.telemetry?.freeRamGiB ??
-    ultraRam?.freeRamGib ??
-    ultraTelemetry?.drawer?.free_ram_gib ??
-    null;
+  const freeRamGib = firstFin(
+    governorStatus?.telemetry?.freeRamGiB,
+    ultraRam?.freeRamGib,
+    ultraTelemetry?.drawer?.free_ram_gib,
+  );
   const totalRamGib =
     isFin(governorStatus?.telemetry?.totalRamGiB) && governorStatus.telemetry.totalRamGiB > 0
       ? governorStatus.telemetry.totalRamGiB
@@ -455,14 +489,17 @@ export function Rx7800XtDrawer({
             aria-label={t('refresh')}
             aria-busy={busy}
             onClick={() => {
+              refreshAbortRef.current?.abort();
+              const ac = new AbortController();
+              refreshAbortRef.current = ac;
               onRefreshHealth();
               if (tab === 'health') {
-                void loadTelemetry();
+                void loadTelemetry(ac.signal);
                 void loadBootCheck();
                 void loadUltraTelemetry();
                 void loadGovernorStatus();
               }
-              if (tab === 'tools') void loadProfiles();
+              if (tab === 'tools') void loadProfiles(ac.signal);
             }}
           >
             {t('refresh')}
@@ -500,7 +537,7 @@ export function Rx7800XtDrawer({
                 <Panel pad>
                   <PanelHead title={t('healthCardTitle')} sub={t('healthCardSub')} icon="activity" />
                   <dl className="stack" style={{ gap: 2, marginTop: 8, marginBottom: 0 }}>
-                    <MetricRow label={t('metricVram')} value={isFin(health?.vramUsedGib) ? `${health.vramUsedGib.toFixed(2)} / ${(isFin(health?.vramBudgetGib) && health.vramBudgetGib > 0 ? health.vramBudgetGib : 14.5).toFixed(2)} GiB` : '—'} />
+                    <MetricRow label={t('metricVram')} value={(() => { const used = firstFin(health?.vramUsedGib, isFin(telemetry?.vram_global_used_mib) && telemetry.vram_global_used_mib >= 0 ? telemetry.vram_global_used_mib / 1024 : null); const budget = isFin(health?.vramBudgetGib) && health.vramBudgetGib > 0 ? health.vramBudgetGib : isFin(telemetry?.dxgi_budget_mib) && telemetry.dxgi_budget_mib > 0 ? telemetry.dxgi_budget_mib / 1024 : 14.5; return isFin(used) && used >= 0 ? `${used.toFixed(2)} / ${budget.toFixed(2)} GiB` : '—'; })()} />
                     <MetricRow label={t('metricZeroSsd')} value={health?.zeroSsdOk === false ? t('metricZeroSsdWarn') : t('metricZeroSsdOk')} />
                     <MetricRow label={t('metricSdma')} value={isFin(health?.sdmaInflight) && health.sdmaInflight > 0 ? t('metricSdmaBusy', [String(health.sdmaInflight)]) : t('metricSdmaSafe')} />
                     <MetricRow label={t('metricTmem')} value={isFin(health?.tMemC) ? `${health.tMemC.toFixed(1)} °C` : isFin(telemetry?.t_mem_c) ? `${telemetry.t_mem_c.toFixed(1)} °C` : '—'} />

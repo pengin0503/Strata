@@ -1,7 +1,7 @@
 import { api, ApiError, onEvent, type StreamEvent } from './client';
 import { estimate, execution, contextTokens } from './experience';
 import { applyGoalFrame } from './goal';
-import { catalogLoaded, loadCatalog, setTranslationLanguage, tr, validLanguage, type Language } from './i18n';
+import { catalogLoaded, loadCatalog, setTranslationLanguage, validLanguage, type Language } from './i18n';
 import { applyNativeEvent, nativeState } from './native';
 import { applyPlanFrame, applyQueueFrame } from './plan';
 import { navigate, type Route } from './router';
@@ -154,7 +154,7 @@ export function buildAutoTunePayload(state: AppState, sessionId: string, body: s
   const tuned = applyManualAutoTuneOverrides(
     computeZeroConfigAutoTune({
       promptText: body,
-      usedTokens: (cur?.tokensIn ?? 0) + (cur?.tokensOut ?? 0),
+      usedTokens: (Number.isFinite(cur?.tokensIn) ? cur!.tokensIn : 0) + (Number.isFinite(cur?.tokensOut) ? cur!.tokensOut : 0),
       promptTokens: Math.ceil(body.length / 4),
       osProfile,
     }),
@@ -280,8 +280,9 @@ export const bootstrapTiming = { timeoutMs: 8000, tries: 3, backoffMs: 400 };
 /** One GET with a time limit, tried again after a timeout, a lost connection or a host error. A refusal (4xx) is final. */
 export async function getWithRetry<T>(path: string): Promise<T> {
   const { timeoutMs, tries, backoffMs } = bootstrapTiming;
+  const maxTries = Math.max(1, Number.isFinite(tries) ? tries : 1);
   let last: unknown;
-  for (let attempt = 0; attempt < tries; attempt++) {
+  for (let attempt = 0; attempt < maxTries; attempt++) {
     if (attempt) await new Promise(r => setTimeout(r, backoffMs * 2 ** (attempt - 1)));
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -399,7 +400,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       rememberShellLanguage(language);
     };
     if (catalogLoaded(language)) apply();
-    else void loadCatalog(language).then(apply);
+    else void loadCatalog(language).then(apply).catch(() => {});
   }
 
   function setFontFamily(fontFamily: string) {
@@ -470,13 +471,14 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
 
   function applyEvent(e: StreamEvent) {
     const data = e.data as Record<string, unknown>;
+    if (!data || typeof data !== 'object') return;
     const state = core.getState();
     switch (e.event) {
       case 'monitor':
         core.set({ monitor: data as unknown as MonitorState });
         break;
       case 'skills':
-        core.set({ skills: data as unknown as Skill[] });
+        if (Array.isArray(data)) core.set({ skills: data as unknown as Skill[] });
         break;
       case 'models':
         if (Array.isArray(data.variants)) core.set({ library: data as unknown as ModelLibrary });
@@ -546,6 +548,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
 
   let closeEvents: (() => void) | null = null;
   let bootstrapSeq = 0;
+  let eventsSeq = 0;
   let bootstrapInFlight: Promise<void> | null = null;
 
   async function runBootstrap(): Promise<void> {
@@ -603,11 +606,12 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
         rememberShellLanguage(core.getState().language);
       }
       closeEvents?.();
+      const evSeq = ++eventsSeq;
       let reconnect = false;
       closeEvents = onEvent(
-        (ev) => { if (seq === bootstrapSeq) applyEvent(ev); },
+        (ev) => { if (evSeq === eventsSeq) applyEvent(ev); },
         (status) => {
-          if (seq !== bootstrapSeq) return;
+          if (evSeq !== eventsSeq) return;
           if (status === 'offline') reconnect = true;
           if (status === 'live' && reconnect) {
             reconnect = false;
@@ -645,6 +649,7 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
   let modelOpInFlight = false;
   let modelOpSeq = 0;
   let workspaceFilesSeq = 0;
+  let workspaceFilesAbort: AbortController | null = null;
 
   async function refreshHardware() {
     core.set((s) => ({ busy: { ...s.busy, hardware: true } }));
@@ -715,13 +720,15 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
       core.set({ library });
       const model = library.variants.find(v => v.id === id);
       if (library.loaded !== id || model?.state !== 'loaded') throw new Error(model?.error ?? 'The model did not finish loading.');
-      saveLastLoadedModel({
-        path: model?.id ?? id,
-        name: model?.name ?? id,
-        plePath: null,
-        format: model?.quant ?? 'mix',
-        loadedAt: new Date().toISOString(),
-      });
+      try {
+        saveLastLoadedModel({
+          path: model?.id ?? id,
+          name: model?.name ?? id,
+          plePath: null,
+          format: model?.quant ?? 'mix',
+          loadedAt: new Date().toISOString(),
+        });
+      } catch { /* restricted WebKitGTK storage */ }
       pushToast('success', library.mode === 'simulated' ? 'Example model ready' : 'Model loaded', library.mode === 'simulated' ? 'Answers are simulated samples, not from a real model.' : 'Ready for a request.');
       return true;
     } catch (err) {
@@ -882,10 +889,17 @@ export function createEngineAndUiActions(core: StoreCore, deps: EngineDeps) {
 
   async function loadWorkspaceFiles() {
     const reqSeq = ++workspaceFilesSeq;
+    workspaceFilesAbort?.abort();
+    const ac = new AbortController();
+    workspaceFilesAbort = ac;
     const activeWs = core.getState().activeWorkspace;
-    const data = await api.get<{ path: string; entries: WorkspaceFile[] }>(`/api/workspace${activeWs ? '?root=' + encodeURIComponent(activeWs) : ''}`);
-    if (reqSeq !== workspaceFilesSeq) return;
-    core.set({ files: data.entries, workspacePath: data.path });
+    try {
+      const data = await api.get<{ path: string; entries: WorkspaceFile[] }>(`/api/workspace${activeWs ? '?root=' + encodeURIComponent(activeWs) : ''}`, ac.signal);
+      if (reqSeq !== workspaceFilesSeq || ac.signal.aborted) return;
+      core.set({ files: data.entries, workspacePath: data.path });
+    } catch {
+      /* offline or superseded request */
+    }
   }
 
   async function toggleSkill(id: string, enabled: boolean) {

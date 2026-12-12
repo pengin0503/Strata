@@ -61,7 +61,7 @@ let hubRef = null;
 let hwCache = null;
 let ticker = null;
 let memoryWarningShown = false;
-let sensorsPending = false, sensorsAt = 0;
+let sensorsPending = false, sensorsAt = 0, sensorPollSeq = 0;
 /* The Monitor screen asks (GET /api/monitor) every few seconds while it is open; a model that is loaded counts as live (#4066). */
 let watchedUntil = 0, drivesUntil = 0, windowsActiveUntil = 0, liveProbe = () => false;
 const hostStartedAt = Date.now();
@@ -89,8 +89,15 @@ function aggregate(readings,key,mode='sum') {
 function hardwareSnapshot() {
   const demo=process.env.STRATA_REAL_ENGINE!=='1',hw=state.hardware;
   const devices=cachedHardware()?.gpus??hwCache?.gpus??[];
+  const deviceById=new Map(devices.map(g=>[g.id??`${g.vendor}:${g.index}`,g]));
   const memoryPools=Math.max(1,devices.filter(g=>!g.unified).length+Number(devices.some(g=>g.unified)));
-  const readings=demo?devices.map((gpu,i)=>({id:gpu.id??`${gpu.vendor}:${gpu.index}`,source:'demo',sampledAt:new Date().toISOString(),utilizationPct:Math.round(clamp(hw.gpuLoad+i*2,0,100)),temperatureC:Math.round(hw.gpuTempC+i),memoryUsedGb:round(Math.min(gpu.vramGb,hw.vramUsedGb/memoryPools),2),powerW:gpu.unified?null:round(35+hw.gpuLoad*2,0),powerLimitW:gpu.unified?null:300,pcieGen:gpu.unified?null:4,pcieGenMax:gpu.unified?null:4,pcieWidth:gpu.unified?null:16,pcieRxMbs:gpu.unified?null:round(hw.gpuLoad*1.2,1),fanPct:gpu.unified?null:Math.round(30+hw.gpuLoad*0.5),clockMhz:gpu.unified?null:Math.round(1400+hw.gpuLoad*14)})):hw.gpus.map(g=>({...g}));
+  const readings=demo?devices.map((gpu,i)=>{
+    const gpuVram=finite(gpu.vramGb)&&gpu.vramGb>=0?gpu.vramGb:hw.vramTotalGb;
+    return {id:gpu.id??`${gpu.vendor}:${gpu.index}`,vendor:gpu.vendor,backend:gpu.backend,source:'demo',sampledAt:new Date().toISOString(),utilizationPct:Math.round(clamp(hw.gpuLoad+i*2,0,100)),temperatureC:Math.round(hw.gpuTempC+i),memoryUsedGb:round(Math.min(gpuVram,hw.vramUsedGb/memoryPools),2),powerW:gpu.unified?null:round(35+hw.gpuLoad*2,0),powerLimitW:gpu.unified?null:300,pcieGen:gpu.unified?null:4,pcieGenMax:gpu.unified?null:4,pcieWidth:gpu.unified?null:16,pcieRxMbs:gpu.unified?null:round(hw.gpuLoad*1.2,1),fanPct:gpu.unified?null:Math.round(30+hw.gpuLoad*0.5),clockMhz:gpu.unified?null:Math.round(1400+hw.gpuLoad*14)};
+  }):hw.gpus.map(g=>{
+    const meta=deviceById.get(g.id);
+    return meta?{...(g.vendor===undefined&&meta.vendor!==undefined?{vendor:meta.vendor}:{}),...(g.backend===undefined&&meta.backend!==undefined?{backend:meta.backend}:{}),...g}:{...g};
+  });
   const discreteDevices=devices.filter(g=>!g.unified);
   const discreteIds=new Set(discreteDevices.map(g=>g.id??`${g.vendor}:${g.index}`));
   const discreteReadings=discreteDevices.length?readings.filter(r=>discreteIds.has(r.id)):readings;
@@ -98,6 +105,13 @@ function hardwareSnapshot() {
   let memory = gpuMemoryTotals(devices,readings);
   if(memory.used===null&&discreteDevices.length>0&&discreteDevices.length<devices.length) {
     memory = gpuMemoryTotals(discreteDevices,discreteReadings);
+  }
+  // Multi-GPU coexistence (e.g. AMD ROCm RX 7800 XT + optional NVIDIA CUDA RTX 3060):
+  // if one discrete card's sensor is momentarily unavailable, still report partial discrete VRAM used
+  // rather than dropping the entire machine's VRAM reading to null.
+  if(memory.used===null&&discreteDevices.length>1) {
+    const partialUsed=aggregate(discreteReadings,'memoryUsedGb','sum');
+    if(partialUsed!==null) memory={used:round(partialUsed,2),total:memory.total};
   }
   return {
     gpus:readings,cpus:systemReading?.cpus??[],cpuLoad:systemReading?.cpuLoad??null,
@@ -134,7 +148,9 @@ export function init(hub, hardware) {
 }
 
 function approach(current, target, factor = 0.22) {
-  return current + (target - current) * factor;
+  const c = finite(current) ? current : (finite(target) ? target : 0);
+  const t = finite(target) ? target : c;
+  return c + (t - c) * factor;
 }
 
 function tick() {
@@ -148,20 +164,23 @@ function tick() {
   const skipIdleProbes=!!hubRef&&hubRef.size===0&&!isWatched&&!isLive;
   if(!skipIdleProbes&&!sensorsPending&&Date.now()-sensorsAt>=pace.intervalMs){
     sensorsPending=true;sensorsAt=Date.now();
+    const myPoll=++sensorPollSeq;
     const hardware=cachedHardware()??hwCache;
     let settled=false;
-    const guardTimer=setTimeout(()=>{if(!settled){settled=true;sensorsPending=false;}},15000);
+    const guardTimer=setTimeout(()=>{if(!settled&&myPoll===sensorPollSeq){settled=true;sensorsPending=false;}},15000);
     guardTimer.unref?.();
     const gpuPromise=Promise.resolve().then(()=>readGpuTelemetry(hardware?.gpus??[],{transfer:pace.transfer,windowsPoll:allowWindowsPoll})).catch(()=>[]);
     const sysPromise=Promise.resolve().then(()=>sampleSystem(hardware?.processors??[],{windowsPoll:allowWindowsPoll})).catch(()=>null);
     const tempPromise=(process.env.STRATA_REAL_ENGINE==='1'&&Date.now()<drivesUntil&&Date.now()-hostStartedAt>DRIVES_AFTER_MS?readTemperatures():Promise.resolve(temperatures)).catch(()=>({cpuTempC:null,ssdTempC:null}));
     void Promise.all([gpuPromise,sysPromise,tempPromise])
       .then(([readings,system,temps])=>{
+        if(myPoll!==sensorPollSeq)return;
         state.hardware.gpus=Array.isArray(readings)?readings:[];
         systemReading=system&&typeof system==='object'?system:null;
         temperatures=temps&&typeof temps==='object'?temps:{cpuTempC:null,ssdTempC:null};
       })
-      .finally(()=>{clearTimeout(guardTimer);settled=true;sensorsPending=false;});
+      .catch(()=>{})
+      .finally(()=>{clearTimeout(guardTimer);settled=true;if(myPoll===sensorPollSeq)sensorsPending=false;});
   }
   /* #4661: the drive-temperature reader asks every physical drive for its temperature. Only while the Monitor is looked at, never from the first second of the app
      (on some PCs the storage queries stall the whole system); it ends a couple of minutes after the Monitor was last seen. */
@@ -182,16 +201,17 @@ function tick() {
   if (engine.running && engineMetrics.source === 'engine') {
     state.telemetry.throughput = 'engine';
     state.telemetry.memory = 'estimated';
-    if (state.phase === 'generating' && engineMetrics.outputTps > 0) state.target.outputTps = engineMetrics.outputTps;
-    if (engineMetrics.promptTps > 0) state.target.promptTps = engineMetrics.promptTps;
-    if (engineMetrics.kvUsage > 0) {
-      state.context.usedTokens = Math.round(engineMetrics.kvUsage * state.context.maxTokens);
+    if (state.phase === 'generating' && finite(engineMetrics.outputTps) && engineMetrics.outputTps > 0) state.target.outputTps = engineMetrics.outputTps;
+    if (finite(engineMetrics.promptTps) && engineMetrics.promptTps > 0) state.target.promptTps = engineMetrics.promptTps;
+    if (finite(engineMetrics.kvUsage) && engineMetrics.kvUsage > 0) {
+      state.context.usedTokens = Math.round(clamp(engineMetrics.kvUsage, 0, 1) * state.context.maxTokens);
     }
     const v = engine.modelId ? catalogVariant(engine.modelId) : null;
-    if (v) {
+    if (v && finite(v.kvKbPerToken)) {
       const kvUsed = (state.context.usedTokens / 1024) * (v.kvKbPerToken / 1024);
-      const estimate = footprint(v, state.context.usedTokens || 1024).weightsGb + kvUsed;
-      state.hardware.vramUsedGb = clamp(estimate, 0.2, state.hardware.vramTotalGb);
+      const weightsGb = footprint(v, state.context.usedTokens || 1024)?.weightsGb;
+      const estimate = (finite(weightsGb) ? weightsGb : 0) + kvUsed;
+      if (finite(estimate)) state.hardware.vramUsedGb = clamp(estimate, 0.2, Math.max(0.2, state.hardware.vramTotalGb));
     }
     state.queue.running = engineMetrics.requestsProcessing || (busy ? 1 : 0);
     state.queue.waiting = engineMetrics.requestsDeferred || 0;
@@ -284,8 +304,9 @@ export function setContextMax(max) {
   if (Number.isFinite(max) && max > 0) state.context.maxTokens = max;
 }
 
-export function setRecordedContext({ tokensIn, tokensOut, usageSource, requestId, sessionId }) {
-  const available = Number.isFinite(tokensIn) && Number.isFinite(tokensOut);
+export function setRecordedContext(params = {}) {
+  const { tokensIn, tokensOut, usageSource, requestId, sessionId } = params && typeof params === 'object' ? params : {};
+  const available = Number.isFinite(tokensIn) && tokensIn >= 0 && Number.isFinite(tokensOut) && tokensOut >= 0;
   state.context = { ...state.context, usedTokens: available ? tokensIn + tokensOut : 0, requestId, sessionId };
   state.context.pct = available ? clamp(state.context.usedTokens / Math.max(1, state.context.maxTokens) * 100, 0, 100) : 0;
   state.contextParts = {};
@@ -321,6 +342,7 @@ export function setContext(parts) {
 
 export function resetContext() {
   state.context.usedTokens = 0;
+  state.context.pct = 0;
   state.contextParts = { system: 0, tools: 0, messages: 0 };
 }
 
@@ -340,7 +362,7 @@ export async function setModel(id) {
     state.expertCache = { used: 0, total: 64 };
     return;
   }
-  const hw = hwCache ?? (await detect());
+  const hw = hwCache ?? (await detect().catch(() => null));
   const v = getStore();
   const total = 64;
   const demo=process.env.STRATA_REAL_ENGINE!=='1';

@@ -12,6 +12,7 @@ v1.4.0 (`overhead_tier: "tier1_on_demand_diagnostic"`).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -19,6 +20,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import quote as _url_quote
 
 SCHEMA_VERSION = "1.4.0"
 OVERHEAD_TIER = "tier1_on_demand_diagnostic"
@@ -104,11 +106,13 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
-    cur = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?",
-        (name,),
-    )
-    return cur.fetchone() is not None
+    with contextlib.closing(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?",
+            (name,),
+        )
+    ) as cur:
+        return cur.fetchone() is not None
 
 
 def _quote_ident(ident: str) -> str:
@@ -116,8 +120,8 @@ def _quote_ident(ident: str) -> str:
 
 
 def _table_columns(conn: sqlite3.Connection, name: str) -> Dict[str, str]:
-    cur = conn.execute(f"PRAGMA table_info({_quote_ident(name)})")
-    return {row[1].lower(): row[1] for row in cur.fetchall()}
+    with contextlib.closing(conn.execute(f"PRAGMA table_info({_quote_ident(name)})")) as cur:
+        return {row[1].lower(): row[1] for row in cur.fetchall()}
 
 
 def _pick_col(cols: Dict[str, str], candidates: Sequence[str]) -> Optional[str]:
@@ -134,24 +138,34 @@ def _load_string_map(conn: sqlite3.Connection) -> Dict[int, str]:
             id_col = _pick_col(cols, ("id", "string_id"))
             val_col = _pick_col(cols, ("string", "value", "name"))
             if id_col and val_col:
-                cur = conn.execute(f"SELECT {_quote_ident(id_col)}, {_quote_ident(val_col)} FROM {_quote_ident(tbl)}")
-                out: Dict[int, str] = {}
-                for r in cur.fetchall():
-                    if r[0] is not None:
-                        try:
-                            out[int(r[0])] = str(r[1])
-                        except (TypeError, ValueError):
-                            continue
-                return out
+                with contextlib.closing(
+                    conn.execute(f"SELECT {_quote_ident(id_col)}, {_quote_ident(val_col)} FROM {_quote_ident(tbl)}")
+                ) as cur:
+                    out: Dict[int, str] = {}
+                    for r in cur.fetchall():
+                        if r[0] is not None:
+                            try:
+                                out[int(r[0])] = str(r[1])
+                            except (TypeError, ValueError):
+                                continue
+                    return out
     return {}
+
+
+def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open SQLite DB read-only with busy timeout, avoiding accidental DB creation."""
+    uri = f"file:{_url_quote(db_path.resolve().as_posix(), safe='/:')}?mode=ro"
+    try:
+        return sqlite3.connect(uri, uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return sqlite3.connect(str(db_path), timeout=5.0)
 
 
 def _extract_from_sqlite(
     db_path: Path,
 ) -> Dict[str, Any]:
     """Extract kernel dispatches, PMC counters, and HIP API records from rocpd SQLite."""
-    conn = sqlite3.connect(str(db_path))
-    try:
+    with contextlib.closing(_open_sqlite_readonly(db_path)) as conn:
         str_map = _load_string_map(conn)
 
         # 1. Kernel dispatches
@@ -199,8 +213,11 @@ def _extract_from_sqlite(
                     keys.append(k)
 
             if select_parts:
-                cur = conn.execute(f"SELECT {', '.join(_quote_ident(c) for c in select_parts)} FROM {_quote_ident(kernel_tbl)}")
-                for row in cur.fetchall():
+                with contextlib.closing(
+                    conn.execute(f"SELECT {', '.join(_quote_ident(c) for c in select_parts)} FROM {_quote_ident(kernel_tbl)}")
+                ) as cur:
+                    rows = cur.fetchall()
+                for row in rows:
                     rec = dict(zip(keys, row))
                     kname = rec.get("name")
                     if not kname and rec.get("name_id") is not None:
@@ -246,16 +263,23 @@ def _extract_from_sqlite(
                         iid = _pick_col(icols, ("id", "counter_id", "pmc_id"))
                         iname = _pick_col(icols, ("name", "counter_name", "symbol"))
                         if iid and iname:
-                            for r in conn.execute(f"SELECT {_quote_ident(iid)}, {_quote_ident(iname)} FROM {_quote_ident(info_tbl)}"):
-                                if r[0] is not None:
-                                    try:
-                                        pmc_info_map[int(r[0])] = str(r[1])
-                                    except (TypeError, ValueError):
-                                        continue
+                            with contextlib.closing(
+                                conn.execute(f"SELECT {_quote_ident(iid)}, {_quote_ident(iname)} FROM {_quote_ident(info_tbl)}")
+                            ) as icur:
+                                for r in icur:
+                                    if r[0] is not None:
+                                        try:
+                                            pmc_info_map[int(r[0])] = str(r[1])
+                                        except (TypeError, ValueError):
+                                            continue
                             break
 
                 sel = [cname_col or cname_id_col, val_col]
-                for r in conn.execute(f"SELECT {_quote_ident(sel[0])}, {_quote_ident(sel[1])} FROM {_quote_ident(pmc_tbl)}"):
+                with contextlib.closing(
+                    conn.execute(f"SELECT {_quote_ident(sel[0])}, {_quote_ident(sel[1])} FROM {_quote_ident(pmc_tbl)}")
+                ) as pcur:
+                    pmc_rows = pcur.fetchall()
+                for r in pmc_rows:
                     if cname_col:
                         cname = str(r[0])
                     else:
@@ -301,7 +325,11 @@ def _extract_from_sqlite(
                     keys.append(key)
 
             if sel_parts:
-                for row in conn.execute(f"SELECT {', '.join(_quote_ident(c) for c in sel_parts)} FROM {_quote_ident(hip_tbl)}"):
+                with contextlib.closing(
+                    conn.execute(f"SELECT {', '.join(_quote_ident(c) for c in sel_parts)} FROM {_quote_ident(hip_tbl)}")
+                ) as hcur:
+                    hip_rows = hcur.fetchall()
+                for row in hip_rows:
                     rec = dict(zip(keys, row))
                     aname = rec.get("name")
                     if not aname and rec.get("name_id") is not None:
@@ -327,12 +355,15 @@ def _extract_from_sqlite(
                 kcol = _pick_col(cols, ("key", "name"))
                 vcol = _pick_col(cols, ("value", "val"))
                 if kcol and vcol:
-                    for k, v in conn.execute(f"SELECT {_quote_ident(kcol)}, {_quote_ident(vcol)} FROM {_quote_ident(meta_tbl)}"):
-                        if str(k).lower() in ("tokens", "num_tokens", "generated_tokens"):
-                            t = _safe_int(v, 0)
-                            if t > 0:
-                                db_tokens = t
-                            break
+                    with contextlib.closing(
+                        conn.execute(f"SELECT {_quote_ident(kcol)}, {_quote_ident(vcol)} FROM {_quote_ident(meta_tbl)}")
+                    ) as mcur:
+                        for k, v in mcur:
+                            if str(k).lower() in ("tokens", "num_tokens", "generated_tokens"):
+                                t = _safe_int(v, 0)
+                                if t > 0:
+                                    db_tokens = t
+                                break
 
         return {
             "kernels": kernels,
@@ -341,8 +372,6 @@ def _extract_from_sqlite(
             "hip_sync_ns": hip_sync_ns,
             "db_tokens": db_tokens,
         }
-    finally:
-        conn.close()
 
 
 def _extract_from_csv(
@@ -360,7 +389,7 @@ def _extract_from_csv(
     hip_launches = 0
     hip_sync_ns = 0
 
-    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
         reader = csv.DictReader(fh)
         for raw_row in reader:
             row = {k.strip().lower(): v for k, v in raw_row.items() if k is not None}
@@ -413,8 +442,8 @@ def _extract_from_csv(
                 if k.lower() in row:
                     pmc_totals[k] += _safe_float(row[k.lower()], 0.0)
 
-    if hip_csv_path and hip_csv_path.exists():
-        with hip_csv_path.open("r", encoding="utf-8", newline="") as fh:
+    if hip_csv_path and hip_csv_path.is_file():
+        with hip_csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
             reader = csv.DictReader(fh)
             for raw_row in reader:
                 row = {k.strip().lower(): v for k, v in raw_row.items() if k is not None}
@@ -483,8 +512,10 @@ def summarize_rocpd(
     max_chars: int = MAX_JSON_CHARS,
 ) -> Dict[str, Any]:
     """Summarize a rocprofv3 rocpd SQLite DB or CSV export into a compact dict."""
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+        raise ValueError(f"max_chars must be a positive integer, got {max_chars!r}")
     path = Path(input_path)
-    if not path.exists():
+    if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
 
     if path.suffix.lower() == ".csv":
@@ -547,23 +578,23 @@ def summarize_rocpd(
     write_size = pmc["WRITE_SIZE"]
 
     zero_read_trap = (gl2c_hit == 0.0 and gl2c_miss == 0.0)
-    if (gl2c_hit + gl2c_miss) > 0.0:
-        l2_hit_rate_pct: Optional[float] = round(
-            100.0 * gl2c_hit / (gl2c_hit + gl2c_miss), 2
-        )
+    l2_total = gl2c_hit + gl2c_miss
+    if math.isfinite(l2_total) and l2_total > 0.0:
+        raw_l2 = 100.0 * gl2c_hit / l2_total
+        l2_hit_rate_pct: Optional[float] = round(raw_l2, 2) if math.isfinite(raw_l2) else 0.0
     else:
         l2_hit_rate_pct = 0.0
 
     # effective_bw_gbs = (FETCH_SIZE + WRITE_SIZE) * 1024 / duration_ns
     # (FETCH_SIZE + WRITE_SIZE are in KiB; bytes / ns == GB/s)
-    if total_kernel_ns > 0:
-        effective_bw_gbs = round(
-            ((fetch_size + write_size) * 1024.0) / float(total_kernel_ns), 2
-        )
+    if total_kernel_ns > 0 and math.isfinite(fetch_size + write_size):
+        raw_bw = ((fetch_size + write_size) * 1024.0) / float(total_kernel_ns)
+        effective_bw_gbs = round(raw_bw, 2) if math.isfinite(raw_bw) else 0.0
     else:
         effective_bw_gbs = 0.0
 
-    bw_util_pct = round(100.0 * effective_bw_gbs / RX_7800_XT_BW_CEILING_GBS, 2)
+    raw_util = (100.0 * effective_bw_gbs / RX_7800_XT_BW_CEILING_GBS) if RX_7800_XT_BW_CEILING_GBS > 0 else 0.0
+    bw_util_pct = round(raw_util, 2) if math.isfinite(raw_util) else 0.0
 
     # Host dispatch gap across active GPU span
     if intervals:

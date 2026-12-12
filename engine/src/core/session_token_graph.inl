@@ -4,8 +4,12 @@
 bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                      SessionGraphs& gr, void* stream, std::vector<double>& mixer_per_layer,
                                      double& ms_ffn, double& ms_post, std::string& err) {
-    if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr) {
+    if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr || gr.posts == nullptr) {
         err = "session_replay_stages: not captured with the split";
+        return false;
+    }
+    if (g.n_layers <= 0) {
+        err = "session_replay_stages: invalid layer count";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -20,13 +24,13 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     auto& ev = events.ev;
 
     for (int64_t l = 0; l < n; ++l) {
-        cudaEventRecord(ev[(size_t) (l * 4 + 0)], cs);
+        if (cudaEventRecord(ev[(size_t) (l * 4 + 0)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
         if (cudaGraphLaunch(gr.preA[l], cs) != cudaSuccess) { err = "stages: preA"; return false; }
-        cudaEventRecord(ev[(size_t) (l * 4 + 1)], cs);
+        if (cudaEventRecord(ev[(size_t) (l * 4 + 1)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
         if (cudaGraphLaunch(gr.preB[l], cs) != cudaSuccess) { err = "stages: preB"; return false; }
-        cudaEventRecord(ev[(size_t) (l * 4 + 2)], cs);
+        if (cudaEventRecord(ev[(size_t) (l * 4 + 2)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
         if (cudaGraphLaunch(gr.posts[l], cs) != cudaSuccess) { err = "stages: post"; return false; }
-        cudaEventRecord(ev[(size_t) (l * 4 + 3)], cs);
+        if (cudaEventRecord(ev[(size_t) (l * 4 + 3)], cs) != cudaSuccess) { err = "stages: event record"; return false; }
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "stages: final sync"; return false; }
 
@@ -56,11 +60,12 @@ bool session_replay_stages(const ModelGeometry& g, int64_t pos, int32_t pos_base
 
 bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                 SessionGraphs& gr, void* stream, int k, double& ms, std::string& err) {
-    if (!gr.split_captured || gr.preP[0] == nullptr) {
+    if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
+    if (!gr.split_captured || gr.preP[k - 1] == nullptr) {
         err = "session_replay_stage_sweep: not captured with the split";
         return false;
     }
-    if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
+    if (g.n_layers <= 0) { err = "session_replay_stage_sweep: invalid layer count"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
 
@@ -69,7 +74,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
         err = "session_replay_stage_sweep: event create";
         return false;
     }
-    cudaEventRecord(events.ev[0], cs);
+    if (cudaEventRecord(events.ev[0], cs) != cudaSuccess) { err = "session_replay_stage_sweep: event record"; return false; }
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const cudaError_t e = cudaGraphLaunch(gr.preP[k - 1][l], cs);
         if (e != cudaSuccess) {
@@ -77,7 +82,7 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
             return false;
         }
     }
-    cudaEventRecord(events.ev[1], cs);
+    if (cudaEventRecord(events.ev[1], cs) != cudaSuccess) { err = "session_replay_stage_sweep: event record"; return false; }
     if (cudaStreamSynchronize(cs) != cudaSuccess) {
         err = "session_replay_stage_sweep: sync";
         return false;
@@ -91,8 +96,14 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
 bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s,
                                    SessionGraphs& gr, void* stream, std::vector<double>& stage_ms,
                                    std::vector<double>& mixer_per_layer, std::string& err) {
-    if (!gr.split_captured || gr.preP[0] == nullptr) {
+    if (!gr.split_captured || gr.execs == nullptr ||
+        gr.preP[0] == nullptr || gr.preP[1] == nullptr || gr.preP[2] == nullptr || gr.preP[3] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
+        return false;
+    }
+    if (g.n_layers <= 0 || g.hc <= 0 || g.n_embd <= 0 ||
+        (size_t) g.hc > (static_cast<size_t>(-1) / sizeof(float)) / (size_t) g.n_embd) {
+        err = "session_replay_stage_prefixes: invalid model geometry";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -105,7 +116,15 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
         err = "session_replay_stage_prefixes: could not save the residual";
         return false;
     }
-    struct DevFree { float* p; ~DevFree() { cudaFree(p); } } dev_free{saved};
+    struct DevFree {
+        float* p;
+        cudaStream_t s;
+        bool synced = false;
+        ~DevFree() {
+            if (!synced) (void) cudaStreamSynchronize(s);
+            if (p != nullptr) (void) cudaFree(p);
+        }
+    } dev_free{saved, cs, false};
     EventGuard events((size_t) (n * 6));
     if (!events.create_all()) {
         err = "session_replay_stage_prefixes: event create";
@@ -117,10 +136,19 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
     mixer_per_layer.assign((size_t) n, 0.0);
     for (int64_t l = 0; l < n; ++l) {
         // The residual as this layer receives it, before any prefix has advanced it.
-        cudaMemcpyAsync(saved, s.block.R, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        if (cudaMemcpyAsync(saved, s.block.R, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "session_replay_stage_prefixes: save residual failed";
+            return false;
+        }
         for (int k = 1; k <= 5; ++k) {
-            if (k > 1) cudaMemcpyAsync(s.block.R, saved, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-            cudaEventRecord(ev[(size_t) (l * 6 + k - 1)], cs);
+            if (k > 1 && cudaMemcpyAsync(s.block.R, saved, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "session_replay_stage_prefixes: restore residual failed";
+                return false;
+            }
+            if (cudaEventRecord(ev[(size_t) (l * 6 + k - 1)], cs) != cudaSuccess) {
+                err = "session_replay_stage_prefixes: event record failed";
+                return false;
+            }
             const cudaGraphExec_t ge = (k == 5) ? gr.execs[l] : gr.preP[k - 1][l];
             const cudaError_t e = cudaGraphLaunch(ge, cs);
             if (e != cudaSuccess) {
@@ -129,9 +157,13 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
                 return false;
             }
         }
-        cudaEventRecord(ev[(size_t) (l * 6 + 5)], cs);
+        if (cudaEventRecord(ev[(size_t) (l * 6 + 5)], cs) != cudaSuccess) {
+            err = "session_replay_stage_prefixes: event record failed";
+            return false;
+        }
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "prefixes: final sync"; return false; }
+    dev_free.synced = true;
 
     float t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0;
     for (int64_t l = 0; l < n; ++l) {
@@ -163,7 +195,11 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         err = "session_capture_token: the doorbell has no flag";
         return false;
     }
-    if (parts_dev == nullptr || y_miss_host == nullptr || parts_bytes == 0) {
+    if (g.n_layers <= 0 || s.qsa_states.empty()) {
+        err = "session_capture_token: invalid model or QSA state";
+        return false;
+    }
+    if (parts_dev == nullptr || y_miss_host == nullptr || parts_bytes < sizeof(float)) {
         err = "session_capture_token: parts buffers are required";
         return false;
     }
@@ -184,7 +220,12 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
         gdn_point_at(g, l, s);
         const bool qsa = is_qsa_layer(g, l);
-        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
+        if (qsa && (qsa_index < 0 || (size_t) qsa_index >= s.qsa_states.size())) {
+            err = "session_capture_token: QSA layer index out of range";
+            ok = false;
+            break;
+        }
+        QsaState& qst = qsa ? s.qsa_states[(size_t) qsa_index] : s.qsa_states[0];
         err.clear();
         ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
                              s.ple.ready() ? &s.ple : nullptr);
@@ -232,6 +273,10 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
+    if (s.db == nullptr || s.db->h_seq == nullptr || s.db->h_flag == nullptr) {
+        err = "session_run_token: the doorbell is not initialized";
+        return false;
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;
     stage_token(g, pos, pos_base, s);
@@ -239,9 +284,11 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
     if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs);                     // one flush, so WDDM submits the graph now
-    static const int flush_us = [] {
+    const int flush_us = [] {
         const char* e = std::getenv("STRATA_TG_FLUSH_US");
-        return e ? std::atoi(e) : 2000;   // 24 Sep: 0 flushes run as fast as 5 us ones; this only notices faults
+        if (e == nullptr || e[0] == '\0') return 2000;   // 24 Sep: 0 flushes run as fast as 5 us ones; this only notices faults
+        const int v = std::atoi(e);
+        return v < 0 ? 0 : v;
     }();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
@@ -279,6 +326,9 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         *flag = want;
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        strata_store_fence();
+#endif
         const auto t2 = Clock::now();
         tg.ms_wait += std::chrono::duration<double, std::milli>(t1 - t0).count();
         tg.ms_pool += std::chrono::duration<double, std::milli>(t2 - t1).count();

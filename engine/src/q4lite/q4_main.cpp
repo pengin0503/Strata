@@ -58,10 +58,23 @@ using namespace strata::q4lite;
 #include "q4_main_cli.inl"
 
 int main(int argc, char** argv) {
+#if !defined(STRATA_USE_HIP)
+    // CUDA 12 loads a kernel's module on its first launch (lazy loading): the first prompt batches pay ~80 ms for it (4K prompt on a 4090: 0.69 s lazy, 0.61 s eager).  Eager loading moves that to the start.
+    // The user's CUDA_MODULE_LOADING wins; STRATA_Q4_LAZY_MODULES=1 keeps CUDA's default.
+    if (!std::getenv("CUDA_MODULE_LOADING") && !std::getenv("STRATA_Q4_LAZY_MODULES")) {
+#ifdef _WIN32
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
+    }
+#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
+    // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
+#if defined(STRATA_USE_HIP)
     // ROCm / HIP (RX 7800 XT gfx1101): the serve loop's speculative rounds (SpecDecoder) run on the verify-window hipGraphs, which are off by default on HIP (plain decode is faster without them while
     // the shared expert forks a second stream).  With the drafter on, run the graphs on one stream (two-stream fork/join breaks hipGraph).  An explicit env setting wins.
     if (o.serve && !o.mtp.empty() && o.spec > 0) {
@@ -73,6 +86,7 @@ int main(int argc, char** argv) {
         setenv("STRATA_Q4_ONE_STREAM", "1", 0);
 #endif
     }
+#endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
@@ -94,6 +108,17 @@ int main(int argc, char** argv) {
         buf << idf.rdbuf();
         o.ids_csv = buf.str();
     }
+#if !defined(STRATA_USE_HIP)
+    if (!o.chunk_set) {
+        // CUDA prefill chunk by card size (0.2.27): a bigger chunk is much faster (16K prompt, int8 path: 256 -> 1024 tokens = 4830 -> 6995 tok/s on a 4090, 925 -> 1223 on a 3060) but its buffers come out of the
+        // experts' VRAM: on a 12 GB RTX 3060 chunk 1024 keeps 82 % of the experts resident (decode 62.4 -> 53.4 tok/s), 512 keeps 95 %.  So: >= 20 GiB cards 1024, 14..20 GiB 512, smaller cards 256.
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+            const double gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
+            o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
+        }
+    }
+#endif
     constexpr int kMaxChunk = 4096;   // native_qsa_rms_norm_rope fails above this (found on GB10 with --max-tokens 33000): prefill goes in chunks of at most 4096 tokens until ATTN fixes it
     if (o.max_tokens > kMaxChunk) {
         std::fprintf(stderr, "strata-q4-lite: note: the prefill chunk (--max-tokens / --chunk %d) is clamped to %d tokens (attention kernel limit); longer prompts are fed in several chunks\n", o.max_tokens, kMaxChunk);

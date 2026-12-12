@@ -44,6 +44,12 @@ __device__ __forceinline__ float decode_tbl(int code, int bias, int codebook, co
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "s_gemv requires RDNA3 Wave32 (gfx1101)");
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__)
+#define STRATA_SGEMV_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
+#else
+#define STRATA_SGEMV_LB(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
 __device__ __forceinline__ void s_gemv_lds_barrier() {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -68,7 +74,7 @@ __device__ __forceinline__ float s_gemv_wsum32_down(float v) {
 #undef STRATA_SGEMV_DPP
 #else
 #pragma unroll
-    for (int step = 16; step > 0; step >>= 1) v += __shfl_down(v, step, 32);
+    for (int step = 16; step > 0; step >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, step, 32);
 #endif
     return v;
 }
@@ -83,7 +89,8 @@ __device__ __forceinline__ float s_gemv_wsum_sub32(float v, int n) {
     if (n >= 2)  v += STRATA_SGEMV_DPP_SUB(v, 0x161);
 #undef STRATA_SGEMV_DPP_SUB
 #else
-    for (int step = n >> 1; step > 0; step >>= 1) v += __shfl_down(v, step, 32);
+    const unsigned mask = (n >= 32) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    for (int step = n >> 1; step > 0; step >>= 1) v += __shfl_down_sync(mask, v, step, 32);
 #endif
     return v;
 }
@@ -130,7 +137,7 @@ __device__ __forceinline__ float q8_0_at(const uint8_t* __restrict__ x, long lon
 /// differs (`uint16_t*` vs `uint8_t*`) and a templated pointer would need a cast at every call site - which is
 /// where a wrong stride would hide.
 template <int CODE_BITS>
-__global__ void __launch_bounds__(128, 4) s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void STRATA_SGEMV_LB(128, 4) s_gemv_q8k_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                   const float* __restrict__ scales, const float* __restrict__ offset,
                                   float* __restrict__ y, long long n_in, long long n_out, int bias,
                                   int codebook, int group_elems, int has_offset) {
@@ -184,7 +191,7 @@ __global__ void __launch_bounds__(128, 4) s_gemv_q8k_kernel(const uint8_t* __res
 /// different loader would be a second thing to get wrong, and the only difference IS the loader - the weight
 /// decode, the quad loop, the shared codebook and the reduction are identical.
 template <int CODE_BITS, bool Q8K>
-__global__ void __launch_bounds__(256, 2) s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void STRATA_SGEMV_LB(256, 2) s_gemv_q8_split_kernel(const uint8_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                         const float* __restrict__ scales, const float* __restrict__ offset,
                                         float* __restrict__ y, long long n_in, long long n_out, int bias,
                                         int codebook, int group_shift, int has_offset) {
@@ -347,7 +354,7 @@ __global__ void __launch_bounds__(256, 2) s_gemv_q8_split_kernel(const uint8_t* 
 }
 
 template <int CODE_BITS>
-__global__ void __launch_bounds__(128, 4) s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+__global__ void STRATA_SGEMV_LB(128, 4) s_gemv_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                               const float* __restrict__ scales, const float* __restrict__ offset,
                               float* __restrict__ y, long long n_in, long long n_out, int bias, int codebook,
                               int group_elems, int has_offset) {
@@ -448,7 +455,12 @@ namespace {
 // divisor is passed as its logarithm and the division becomes a shift.  The host wrapper refuses a
 // non-power-of-two group rather than silently computing a wrong index.
 template <int CODE_BITS>
-__global__ void __launch_bounds__(1024, 1) s_gemv_split_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(1024, 1) s_gemv_split_kernel(
+#else
+__global__ void s_gemv_split_kernel(
+#endif
+const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
                                     const float* __restrict__ scales, const float* __restrict__ offset,
                                     float* __restrict__ y, long long n_in, long long n_out, int bias,
                                     int codebook, int group_elems, int group_shift, int has_offset,
@@ -459,9 +471,11 @@ __global__ void __launch_bounds__(1024, 1) s_gemv_split_kernel(const uint16_t* _
     __shared__ signed char s_iq4nl[16];
     if (codebook == (int) Codebook::Iq4Nl) {
         if (threadIdx.x < 16) s_iq4nl[threadIdx.x] = kIq4Nl[threadIdx.x];
-        if (threads_per_row > 32) s_gemv_lds_barrier();
 #if defined(__HIP_PLATFORM_AMD__)
+        if (threads_per_row > 32) s_gemv_lds_barrier();
         else __builtin_amdgcn_wave_barrier();
+#else
+        __syncthreads();
 #endif
     }
     const long long o = blockIdx.x;
@@ -519,6 +533,7 @@ __global__ void __launch_bounds__(1024, 1) s_gemv_split_kernel(const uint16_t* _
                     __half2float(__ushort_as_half(x[e]));
         }
     }
+#if defined(__HIP_PLATFORM_AMD__)
     float acc = (acc0 + acc1) + (acc2 + acc3);
     if (threads_per_row == 1) {
         y[o] = acc;
@@ -542,6 +557,26 @@ __global__ void __launch_bounds__(1024, 1) s_gemv_split_kernel(const uint16_t* _
         v = (n_waves < 32) ? s_gemv_wsum_sub32(v, n_waves) : s_gemv_wsum32_down(v);
         if (tid == 0) y[o] = v;
     }
+#else
+    partial[tid] = (acc0 + acc1) + (acc2 + acc3);
+    __syncthreads();
+    if (threads_per_row >= 32) {
+        for (int step = threads_per_row / 2; step >= 32; step >>= 1) {
+            if (tid < step) partial[tid] += partial[tid + step];
+            __syncthreads();
+        }
+        if (tid < 32) {
+            const float v = s_gemv_wsum32_down(partial[tid]);
+            if (tid == 0) y[o] = v;
+        }
+    } else {
+        for (int step = threads_per_row / 2; step > 0; step >>= 1) {
+            if (tid < step) partial[tid] += partial[tid + step];
+            __syncthreads();
+        }
+        if (tid == 0) y[o] = partial[0];
+    }
+#endif
 }
 
 }  // namespace
@@ -570,7 +605,11 @@ static void s_gemv_split_impl(const uint16_t* x, const uint8_t* codes, const flo
     }
     int group_shift = 0;
     while ((1 << group_shift) < form.group_elems) ++group_shift;
+#if defined(__HIP_PLATFORM_AMD__)
     const size_t smem = (threads_per_row > 32) ? (size_t) (threads_per_row >> 5) * sizeof(float) : 0u;
+#else
+    const size_t smem = (size_t) threads_per_row * sizeof(float);
+#endif
     const unsigned grid = (unsigned) n_out;
     switch (form.code_bits) {
         case 2:

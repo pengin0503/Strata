@@ -238,7 +238,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         const bool need_mmq_peer_bufs = mp.any;
 #endif
         if (need_mmq_peer_bufs) {
-            pp->Xq_g = take(mmq::q8_bytes(Gr, N));
+            pp->Xq_g = take(std::max<size_t>(mmq::q8_bytes(Gr, N), pf_wmma() ? (size_t) Gr * (size_t) N * sizeof(uint16_t) : (size_t) 0));
             pp->Hq_g = take(mmq::q8_bytes(Gr, kFF));
             pp->H_g = (float*) take((size_t) Gr * kFF * 4);
         }
@@ -374,10 +374,28 @@ int64_t Prefill::short_read_default(int64_t base) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return base;
     const bool cls = stream_floor_class_measured();
+    bool sm120 = false;
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    {
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+            sm120 = strata::sm120_default(major, minor);
+        (void) cudaGetLastError();
+    }
+#endif
     return strata::prefill::short_read_default(base, cls, cls && layers_all_fused_only(), staged_fo_on(),
-                                               trellis_g1151_all_fused() && layers_any_folded(), false);
+                                               trellis_g1151_all_fused() && layers_any_folded(), sm120 && layers_all_fused_only());
 }
 void Prefill::set_card_expert_share(int64_t resident_slots, int64_t total_pairs, double blob_mb, double link_gbps, int pool_workers) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    cudaDeviceProp prop{};
+    const bool got = cached_current_device_properties(prop);
+    g_sp_sm = got ? prop.multiProcessorCount : 0;
+    g_sp_cc_major = got ? prop.major : 0;
+    g_sp_cc_minor = got ? prop.minor : 0;
+    g_sp_integrated = got ? prop.integrated != 0 : true;
+#endif
     g_sp_blob_mb = blob_mb;
     g_sp_link_gbps = link_gbps;
     g_sp_pool_workers = pool_workers;
@@ -580,6 +598,34 @@ int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chun
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
+        g_share_default = true;
+        if (switch_point_on() && g_sp_resident.load(std::memory_order_acquire) >= 0 && strata::prefill::switch_point::card_known(sp_card())) {
+            const int64_t lim = strata::prefill::switch_point::share_limit_for(strata::prefill::switch_point::floor_for_card(
+                g_sp_resident.load(std::memory_order_acquire), g_sp_total.load(std::memory_order_acquire), sp_card()));
+            if (lim > 0) g_share_limit_arch = lim;
+        }
+        if (g_share_limit_arch == 0 && link_rule_on()) {
+            strata::prefill::share_rules::LinkRuleIn in;
+            in.link_gbps = g_sp_link_gbps; in.pool_workers = g_sp_pool_workers;
+            in.resident = g_sp_resident.load(std::memory_order_acquire); in.total = g_sp_total.load(std::memory_order_acquire); in.blob_mb = g_sp_blob_mb;
+            const auto r = strata::prefill::share_rules::link_rule(in);
+            if (r.arm) {
+                g_share_limit_arch = r.limit;
+                g_share_nt_arch = r.nt;
+                std::fprintf(stderr, "prefill: CPU share rule: the card's link reads %.1f GB/s and %lld of %lld experts are not on it (%.1f GB, a stream floor of %.0f ms), %d pool workers: chunks up to %lld tokens take the share, "
+                                     "experts of up to %d tokens go to the CPU. STRATA_PREFILL_CPU_SHARE_AUTO=0 keeps 3,072 and 8; STRATA_PREFILL_CPU_SHARE_MAX / _NT set them by hand.\n",
+                             in.link_gbps, (long long) (in.total - in.resident), (long long) in.total, (double) (in.total - in.resident) * in.blob_mb / 1000.0, r.floor_ms,
+                             in.pool_workers, (long long) r.limit, std::max<int>(r.nt, (int) strata::kernels::cpu::MAXT));
+            }
+        }
+        std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens (the idle CPU "
+                             "takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, "
+                             "mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, "
+                             "STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.\n", (long long) cpu_share_max());
+    }
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
         hipDeviceProp_t prop{};
         if (cached_current_device_properties(prop)) {
@@ -600,6 +646,9 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
             }
         }
     }
+#else
+    (void) by_default;
+#endif
     if (applies && cpu_share_on()) g_stream_min_share = cpu_share_max();
 #if defined(STRATA_PF_OWN_ONLY)
     {
@@ -611,8 +660,22 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
 }
 
 bool Prefill::arm_cpu_share_split(bool applies, double floor_ms, int pool_workers, bool all_cc120) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (!applies || cpu_share_explicit() != -2.0 || g_share_default) return false;
+    if (!strata::prefill::share_rules::link_rule_enabled(true, true, true, all_cc120 ? 12 : 0, 0, link_rule_env())) return false;
+    const auto r = strata::prefill::share_rules::link_rule_floor(floor_ms, pool_workers);
+    if (!r.arm || r.limit <= strata::prefill::share_rules::kShareLimitNew) return false;
+    g_share_default = true;
+    g_share_limit_arch = r.limit;
+    g_share_nt_arch = r.nt;
+    std::fprintf(stderr, "prefill: CPU share rule on a layer split: the stages' links need %.0f ms to stream the experts the cards do not hold, %d pool workers: the CPU share is ON by default for chunks up to %lld tokens, "
+                         "experts of up to %d tokens go to the CPU. STRATA_PREFILL_CPU_SHARE_AUTO=0 keeps the share off on a split; STRATA_PREFILL_CPU_SHARE=0 turns it off.\n",
+                 floor_ms, pool_workers, (long long) r.limit, std::max<int>(r.nt, (int) strata::kernels::cpu::MAXT));
+    return true;
+#else
     (void) applies; (void) floor_ms; (void) pool_workers; (void) all_cc120;
     return false;
+#endif
 }
 
 void Prefill::disarm_default_cpu_share() {
@@ -655,3 +718,36 @@ bool Prefill::nibble_prompt_check(std::string& why) {
     }
     return true;
 }
+
+#if defined(STRATA_PREFILL_HIP_CUDA_SHIM)
+#undef STRATA_PREFILL_HIP_CUDA_SHIM
+#undef hipError_t
+#undef hipSuccess
+#undef hipStream_t
+#undef hipEvent_t
+#undef hipDeviceProp_t
+#undef hipStreamNonBlocking
+#undef hipEventDisableTiming
+#undef hipHostMallocDefault
+#undef hipHostMallocMapped
+#undef hipHostMallocPortable
+#undef hipMemcpyHostToDevice
+#undef hipMemcpyDeviceToDevice
+#undef hipGetLastError
+#undef hipGetErrorString
+#undef hipGetDevice
+#undef hipGetDeviceCount
+#undef hipSetDevice
+#undef hipMalloc
+#undef hipFree
+#undef hipHostMalloc
+#undef hipHostFree
+#undef hipHostGetDevicePointer
+#undef hipMemcpyAsync
+#undef hipMemsetAsync
+#undef hipStreamCreateWithFlags
+#undef hipStreamSynchronize
+#undef hipStreamDestroy
+#undef hipEventCreateWithFlags
+#undef hipEventDestroy
+#endif

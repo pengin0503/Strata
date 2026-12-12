@@ -24,7 +24,10 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
         xstage_ = nullptr;
+        xstage_dev_ = nullptr;
+        xstage_pinned_ = false;
         xstage_cap_ = 0;
+        xstage_blob_ = 0;
     }
     if ((uint64_t)n > std::numeric_limits<size_t>::max() / blob) {
         err = "FileExpertSource: exchange allocation size overflow"; return false;
@@ -132,8 +135,9 @@ int64_t FileExpertSource::commit_exchanges() {
     fs_hold_staged(true);   // #2134: both experts' bytes move (in's place takes out's bytes, out leaves its buffer)
     for (const Exchange& x : staged_)
         if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
-    for (const Exchange& x : staged_) {
-        const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
+    for (size_t xi = 0; xi < staged_.size(); ++xi) {
+        const Exchange& x = staged_[xi];
+        const uint8_t* src = (override_.empty() || x.out >= override_.size()) ? nullptr : override_[x.out];
         if (exchange_storage_.active()) {
             if (!exchange_storage_.commit(x.in, x.out, (size_t)x.q, src, (size_t)x.bytes)) {
                 // Admitting the GPU swap after a failed RAM ownership update would lose an expert.
@@ -141,16 +145,28 @@ int64_t FileExpertSource::commit_exchanges() {
                 std::abort();
             }
             ++n;
-            override_[x.out] = nullptr;
+            if (!override_.empty() && x.out < override_.size()) override_[x.out] = nullptr;
             continue;
         }
-        const uint64_t at = complement_offsets_[x.in];
+#if defined(__GNUC__) || defined(__clang__)
+        if (xi + 1 < staged_.size()) {
+            const Exchange& nx = staged_[xi + 1];
+            if (!override_.empty() && nx.out < override_.size() && override_[nx.out] != nullptr)
+                __builtin_prefetch(override_[nx.out], 0, 0);
+            if (nx.in < complement_offsets_.size() && complement_host_ != nullptr) {
+                const uint64_t nat = complement_offsets_[nx.in];
+                if (nat != kNoComplement && nat < complement_bytes_)
+                    __builtin_prefetch((const uint8_t*) complement_host_ + (size_t) nat, 1, 0);
+            }
+        }
+#endif
+        const uint64_t at = x.in < complement_offsets_.size() ? complement_offsets_[x.in] : kNoComplement;
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr) {
             std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
             if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
         }
-        override_[x.out] = nullptr;
+        if (!override_.empty() && x.out < override_.size()) override_[x.out] = nullptr;
     }
     fs_hold_staged(false);
     staged_.clear();
@@ -279,6 +295,11 @@ void FileExpertSource::ram_worker() {
                 if (j->state == 0) { job = j.get(); break; }
             job->state = 1;
         }
+        if (job->layer < 0 || (size_t) job->layer >= layer_blob_bytes_.size()) {
+            std::lock_guard<std::mutex> lk(ram_mu_);
+            job->state = 3;
+            continue;
+        }
         const uint64_t bytes = layer_blob_bytes_[(size_t) job->layer];
         job->buf.resize((size_t) bytes);
         const auto t0 = std::chrono::steady_clock::now();
@@ -307,8 +328,10 @@ int64_t FileExpertSource::ram_install(const int32_t* host_res, int64_t n_expert)
     int64_t n = 0;
     for (const auto& j : done) {
         if (j->state != 2) { ram_install_skips_.fetch_add(1, std::memory_order_relaxed); continue; }
-        if (host_res != nullptr && (host_res[(size_t) (j->layer * n_expert + j->in)] >= 0 ||
-                                    host_res[(size_t) (j->layer * n_expert + j->out)] >= 0)) {
+        if (host_res != nullptr && n_expert > 0 && j->layer >= 0 && j->layer < n_layers_ &&
+            j->in >= 0 && j->in < n_expert && j->out >= 0 && j->out < n_expert &&
+            (host_res[(size_t) j->layer * (size_t) n_expert + (size_t) j->in] >= 0 ||
+             host_res[(size_t) j->layer * (size_t) n_expert + (size_t) j->out] >= 0)) {
             ram_install_gpu_.fetch_add(1, std::memory_order_relaxed);   // the GPU tier took one of them meanwhile
             continue;
         }
@@ -347,9 +370,22 @@ int FileExpertSource::tier_of(int64_t layer, int64_t expert) const {
 void FileExpertSource::commit_copies() {
     fs_hold_staged(true);   // #2134: held until commit_flip has pointed `out` at its new place
     if (exchange_storage_.active()) return;   // STRATA_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
-    for (const Exchange& x : staged_) {
-        const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
-        const uint64_t at = complement_offsets_[x.in];
+    for (size_t xi = 0; xi < staged_.size(); ++xi) {
+        const Exchange& x = staged_[xi];
+#if defined(__GNUC__) || defined(__clang__)
+        if (xi + 1 < staged_.size()) {
+            const Exchange& nx = staged_[xi + 1];
+            if (!override_.empty() && nx.out < override_.size() && override_[nx.out] != nullptr)
+                __builtin_prefetch(override_[nx.out], 0, 0);
+            if (nx.in < complement_offsets_.size() && complement_host_ != nullptr) {
+                const uint64_t nat = complement_offsets_[nx.in];
+                if (nat != kNoComplement && nat < complement_bytes_)
+                    __builtin_prefetch((const uint8_t*) complement_host_ + (size_t) nat, 1, 0);
+            }
+        }
+#endif
+        const uint8_t* src = (override_.empty() || x.out >= override_.size()) ? nullptr : override_[x.out];
+        const uint64_t at = x.in < complement_offsets_.size() ? complement_offsets_[x.in] : kNoComplement;
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr)
             std::memcpy((uint8_t*) complement_host_ + (size_t) at, src, (size_t) x.bytes);
@@ -360,22 +396,22 @@ int64_t FileExpertSource::commit_flip() {
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
     for (const Exchange& x : staged_) {
-        const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
+        const uint8_t* src = (override_.empty() || x.out >= override_.size()) ? nullptr : override_[x.out];
         if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
             if (!exchange_storage_.commit(x.in, x.out, (size_t) x.q, src, (size_t) x.bytes)) {
                 std::fprintf(stderr, "FileExpertSource: invalid exchange rotation commit; refusing corrupt residency\n");
                 std::abort();
             }
             ++n;
-            override_[x.out] = nullptr;
+            if (!override_.empty() && x.out < override_.size()) override_[x.out] = nullptr;
             continue;
         }
-        const uint64_t at = complement_offsets_[x.in];
+        const uint64_t at = x.in < complement_offsets_.size() ? complement_offsets_[x.in] : kNoComplement;
         // the same test as commit_copies: an exchange whose bytes were copied is the one that flips
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr && detail::exchange_cache_complement(complement_offsets_, x.in, x.out))
             ++n;
-        override_[x.out] = nullptr;
+        if (!override_.empty() && x.out < override_.size()) override_[x.out] = nullptr;
     }
     fs_hold_staged(false);
     staged_.clear();
@@ -408,7 +444,7 @@ int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
     // the GGUF mapped in place only (three tensors per expert); the RAM copy, an exchange override, the unbuffered
     // reads, a closed mapping and the I/O prefetch (STRATA_IO_PREFETCH: it preads the ranges the page cache lacks, which a copy out
     // of the mapping would fault in one page at a time) keep going through blob(), which knows them
-    if (role_ptr_.empty() || !direct_.empty() || io_pf_ || unmapped_ || base_ == nullptr || layer < 0 || expert < 0 ||
+    if (out == nullptr || role_ptr_.empty() || !direct_.empty() || io_pf_ || unmapped_ || base_ == nullptr || layer < 0 || expert < 0 ||
         layer >= n_layers_ || expert >= n_expert_)
         return 0;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -473,7 +509,8 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (at_index >= complement_offsets_.size() || complement_offsets_[at_index] == kNoComplement) return false;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
-           complement_offsets_[at_index] + layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_;
+           (complement_offsets_[at_index] <= complement_pin_limit_ &&
+            layer_blob_bytes_[(size_t) layer] <= complement_pin_limit_ - complement_offsets_[at_index]);
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -481,7 +518,8 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
     if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
-        return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
+        return override_.empty() || override_[index] == nullptr || xstage_ == nullptr || xstage_dev_ == nullptr ||
+                       override_[index] < xstage_
                    ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
     return complement_device_ + (size_t) complement_offsets_[index];
 }

@@ -1484,7 +1484,13 @@ def _bench_standard(a: argparse.Namespace, machine: bool) -> int:
         print(f"\nERROR: the engine this run started could not be stopped: {stop_problem}. It may still hold the server port "
               "and the GPU: stop it by hand before the next run. This run is marked FAILED.", file=sys.stderr, flush=True)
         try:
-            (out_dir / "ENGINE-NOT-STOPPED.txt").write_text(stop_problem + "\n", encoding="utf-8")
+            err_path = out_dir / "ENGINE-NOT-STOPPED.txt"
+            err_tmp = err_path.with_name(f"{err_path.name}.{os.getpid()}.tmp")
+            try:
+                err_tmp.write_text(stop_problem + "\n", encoding="utf-8")
+                os.replace(err_tmp, err_path)
+            finally:
+                err_tmp.unlink(missing_ok=True)
         except OSError:
             pass
     path = out_dir / "results.json"
@@ -1746,6 +1752,8 @@ def _timeskip(a: argparse.Namespace) -> int:
         try:
             timeout_s = float(os.environ.get("STRATA_TIMESKIP_REVISE_TIMEOUT", "1800"))
         except ValueError:
+            timeout_s = 1800.0
+        if not math.isfinite(timeout_s):
             timeout_s = 1800.0
         proc = subprocess.Popen(
             a.revise_command, shell=True, cwd=str(candidate), env=env,

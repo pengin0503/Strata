@@ -75,7 +75,7 @@ struct CachedEnvStr {
 }
 
 // Lock-free atomic per-device cache for cudaGetDeviceProperties (avoids repeated driver/ROCm ioctls).
-struct DevicePropSlot {
+struct alignas(64) DevicePropSlot {
     std::atomic<int> state{0};   // 0 = empty, 1 = populating, 2 = ready
     cudaDeviceProp prop{};
 };
@@ -121,6 +121,30 @@ std::map<void*, HANDLE> g_views;
 #endif
 
 #ifndef _WIN32
+bool pread_exact(int fd, void* buf, size_t n, off_t off) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = pread(fd, p + done, n - done, off + (off_t) done);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+
+bool pwrite_exact(int fd, const void* buf, size_t n, off_t off) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t w = pwrite(fd, p + done, n - done, off + (off_t) done);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        if (w == 0) return false;
+        done += (size_t) w;
+    }
+    return true;
+}
+
 // MemAvailable and, in a cgroup v2 group with a limit, the room left under it; ~0 when neither can be read
 uint64_t free_ram_room() {
     uint64_t room = ~uint64_t{0};
@@ -128,7 +152,10 @@ uint64_t free_ram_room() {
         char line[256];
         while (std::fgets(line, sizeof line, f) != nullptr) {
             unsigned long long kb = 0;
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { room = (uint64_t) kb * 1024u; break; }
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                room = (uint64_t) kb > UINT64_MAX / 1024ull ? UINT64_MAX : (uint64_t) kb * 1024ull;
+                break;
+            }
         }
         std::fclose(f);
     }
@@ -232,7 +259,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // the section is committed memory (RAM plus pagefile) from the moment it exists: say so before taking it
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof ms;
-        if (GlobalMemoryStatusEx(&ms) && file_bytes + (2ull << 30) > ms.ullAvailPageFile) {
+        if (GlobalMemoryStatusEx(&ms) &&
+            (file_bytes > UINT64_MAX - (2ull << 30) || file_bytes + (2ull << 30) > ms.ullAvailPageFile)) {
             HANDLE probe = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wname.c_str());   // (already there: nothing new is committed)
             if (probe == nullptr) {
                 note = "not enough free memory (RAM + pagefile) for the shared arena " + nm + ": it needs " +
@@ -389,7 +417,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
 
         const bool fresh = st.st_size == 0;
         if (fresh) {
-            if (ftruncate(fd, (off_t) file_bytes) != 0) {
+            int ft_rc = 0;
+            do { ft_rc = ftruncate(fd, (off_t) file_bytes); } while (ft_rc != 0 && errno == EINTR);
+            if (ft_rc != 0) {
                 const int e = errno;
                 close(fd);
                 note = "cannot size shared arena " + shared_file + ": " + std::strerror(e);
@@ -401,12 +431,12 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
             hdr.arena_bytes = bytes;
             hdr.pack_hash = shared_pack_hash;
-            const ssize_t written = pwrite(fd, &hdr, sizeof hdr, 0);
-            if (written != (ssize_t) sizeof hdr) {
+            errno = 0;
+            if (!pwrite_exact(fd, &hdr, sizeof hdr, 0)) {
                 const int e = errno;
                 close(fd);
                 note = "cannot write shared arena header " + shared_file + ": " +
-                       (written < 0 ? std::string(std::strerror(e)) : std::string("short write"));
+                       (e != 0 ? std::string(std::strerror(e)) : std::string("short write"));
                 return nullptr;
             }
         } else {
@@ -418,16 +448,16 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 return nullptr;
             }
             SharedArenaHeader hdr{};
-            ssize_t got_header = pread(fd, &hdr, sizeof hdr, 0);
+            bool got_header = pread_exact(fd, &hdr, sizeof hdr, 0);
             // the creator sizes the file first and writes the header right after: an engine that starts in that gap waits
             // for it (up to 10 s) instead of calling the file broken
-            for (int w = 0; w < 100 && got_header == (ssize_t) sizeof hdr &&
+            for (int w = 0; w < 100 && got_header &&
                                 std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
                                 hdr.magic[0] == 0 && hdr.magic[1] == 0; ++w) {
                 usleep(100 * 1000);
-                got_header = pread(fd, &hdr, sizeof hdr, 0);
+                got_header = pread_exact(fd, &hdr, sizeof hdr, 0);
             }
-            if (got_header == (ssize_t) sizeof hdr && std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
+            if (got_header && std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
                 hdr.magic[0] == 0 && hdr.magic[1] == 0) {
                 // still no header after 10 s: the engine that sized the file died before writing it.  Every engine
                 // fills the arena itself, so nothing in the file is worth keeping: write the header as the creator would
@@ -437,9 +467,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
                 hdr.arena_bytes = bytes;
                 hdr.pack_hash = shared_pack_hash;
-                got_header = pwrite(fd, &hdr, sizeof hdr, 0);
+                got_header = pwrite_exact(fd, &hdr, sizeof hdr, 0);
             }
-            if (got_header != (ssize_t) sizeof hdr ||
+            if (!got_header ||
                 std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
                 hdr.version != 1 || hdr.header_bytes != kSharedArenaHeaderBytes || hdr.arena_bytes != bytes) {
                 close(fd);
@@ -472,7 +502,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
                 if (need > 0) {
                     const uint64_t room = free_ram_room();
-                    if (room != ~uint64_t{0} && need + (2ull << 30) > room) {
+                    if (room != ~uint64_t{0} &&
+                        (need > UINT64_MAX - (2ull << 30) || need + (2ull << 30) > room)) {
                         close(fd);
                         note = "not enough free RAM for the shared arena " + shared_file + ": it needs " +
                                std::to_string((unsigned long long) (need >> 20)) + " MiB more and " +
@@ -480,7 +511,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                         return nullptr;
                     }
                 }
-                const int fe = posix_fallocate(fd, 0, (off_t) file_bytes);
+                int fe = 0;
+                do { fe = posix_fallocate(fd, 0, (off_t) file_bytes); } while (fe == EINTR);
                 if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
                     close(fd);
                     note = "not enough room for the shared arena " + shared_file + " (" +
@@ -545,6 +577,10 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // it where THP is "madvise" (the common distro default). The CPU expert pool streams whole experts out of
     // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
     constexpr uint64_t kAlign = 2ull << 20;
+    if (bytes == 0 || bytes > UINT64_MAX - kAlign) {
+        got = PageBacking::NormalPages;
+        return nullptr;
+    }
     const uint64_t padded = bytes + kAlign;
     void* raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     got = PageBacking::NormalPages;
@@ -823,9 +859,11 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     constexpr uint64_t kPage = 4096;
     std::vector<std::thread> th;
     th.reserve(2 * kWorkersPerNode);
-    for (int k = 0; k < 2; ++k) {
-        for (int w = 0; w < kWorkersPerNode; ++w) {
+    bool spawned_all = true;
+    for (int k = 0; k < 2 && spawned_all; ++k) {
+        for (int w = 0; w < kWorkersPerNode && spawned_all; ++w) {
             const int cpu = node_cpus[k][(size_t) w % node_cpus[k].size()];
+            try {
             th.emplace_back([base, &lay, k, w, cpu]() {
                 cpu_set_t set;
                 CPU_ZERO(&set);
@@ -850,6 +888,9 @@ void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
                     }
                 }
             });
+            } catch (const std::exception&) {
+                spawned_all = false;
+            }
         }
     }
     for (auto& t : th) t.join();

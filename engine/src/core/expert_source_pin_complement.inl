@@ -384,7 +384,7 @@ bool FileExpertSource::pin_cache_complement(
         }();
 #if defined(__linux__)
         if (pin) {
-            static const int guard = [] {
+            const int guard = [] {
                 const char* v = std::getenv("STRATA_PIN_GUARD");
                 return v == nullptr ? 1 : std::atoi(v);
             }();
@@ -467,18 +467,36 @@ bool FileExpertSource::pin_cache_complement(
 #else
                 const uint64_t page = 4096ull;
 #endif
-                const size_t alloc_bytes = (size_t) ((bytes + page - 1) / page * page);
-                if (posix_memalign(&aligned, (size_t) page, alloc_bytes) == 0) arena = aligned;
+                size_t alloc_bytes = 0;
+                bool huge_aligned = false;
+                if (bytes <= std::numeric_limits<uint64_t>::max() - (page - 1)) {
+                    const uint64_t rounded = (bytes + page - 1) / page * page;
+                    if (rounded <= (uint64_t) std::numeric_limits<size_t>::max()) {
+                        alloc_bytes = (size_t) rounded;
+                        if (posix_memalign(&aligned, (size_t) page, alloc_bytes) == 0) {
+                            arena = aligned;
+                            huge_aligned = (page >= (2ull << 20));
+                        }
+                    }
+                }
+                if (arena == nullptr && page > 4096ull &&
+                    bytes <= std::numeric_limits<uint64_t>::max() - 4095ull) {
+                    const uint64_t rounded4k = (bytes + 4095ull) & ~4095ull;
+                    if (rounded4k <= (uint64_t) std::numeric_limits<size_t>::max()) {
+                        alloc_bytes = (size_t) rounded4k;
+                        if (posix_memalign(&aligned, 4096u, alloc_bytes) == 0) arena = aligned;
+                    }
+                }
 #endif
 #if defined(__linux__)
                 // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
                 // takes 4 KiB pages (one call, no VMA split). Otherwise hint MADV_HUGEPAGE for DDR5->PCIe streaming.
-                if (arena != nullptr) {
+                if (arena != nullptr && alloc_bytes > 0) {
                     if (numa.place) {
                         if (madvise(arena, alloc_bytes, MADV_NOHUGEPAGE) != 0)
                             std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
                                                  "failed (errno %d)\n", errno);
-                    } else {
+                    } else if (huge_aligned) {
                         (void) madvise(arena, alloc_bytes, MADV_HUGEPAGE);
                     }
                 }
@@ -503,13 +521,13 @@ bool FileExpertSource::pin_cache_complement(
                 // opt-in (STRATA_PARTIAL_PIN=1): on the RTX 5070 PC the GPU's PCIe share of the misses measured no
                 // faster than the CPU computing them (7.30 / 7.44 tok/s with 24 / 16 GiB registered against 7.05-7.74
                 // unpinned at a 40 GiB budget), and registering adds startup time and driver memory pressure
-                static const bool partial_on = [] {
+                const bool partial_on = [] {
                     const char* v = std::getenv("STRATA_PARTIAL_PIN");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
                 // at most STRATA_PARTIAL_PIN_GIB (default 24): registering 30 GiB of a 40 GiB arena left the driver
                 // unable to page-lock the prompt path's small buffers afterwards (RTX 5070, WDDM)
-                static const uint64_t pin_cap = [] {
+                const uint64_t pin_cap = [] {
                     const char* v = std::getenv("STRATA_PARTIAL_PIN_GIB");
                     return (uint64_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 24.0) * 1073741824.0);
                 }();
@@ -545,8 +563,17 @@ bool FileExpertSource::pin_cache_complement(
                             };
                             std::vector<std::thread> tpool;
                             tpool.reserve(kTouchThreads - 1);
-                            for (int tid = 1; tid < kTouchThreads; ++tid) tpool.emplace_back(touch_part, tid);
+                            int spawned = 1;
+                            for (int tid = 1; tid < kTouchThreads; ++tid) {
+                                try {
+                                    tpool.emplace_back(touch_part, tid);
+                                    ++spawned;
+                                } catch (const std::exception&) {
+                                    break;
+                                }
+                            }
                             touch_part(0);
+                            for (int tid = spawned; tid < kTouchThreads; ++tid) touch_part(tid);
                             for (auto& t : tpool) t.join();
                         } else {
                             for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
@@ -660,9 +687,10 @@ bool FileExpertSource::pin_cache_complement(
         return false;
     }
 #endif
-    std::atomic<int64_t> next_layer{0}, layers_done{0};
-    std::atomic<uint64_t> copied{0};
-    std::atomic<bool> failed{false};
+    alignas(64) std::atomic<int64_t> next_layer{0};
+    alignas(64) std::atomic<int64_t> layers_done{0};
+    alignas(64) std::atomic<uint64_t> copied{0};
+    alignas(64) std::atomic<bool> failed{false};
     std::mutex fail_mu;
     const auto copy_t0 = std::chrono::steady_clock::now();
     std::string fail_msg;
@@ -677,16 +705,17 @@ bool FileExpertSource::pin_cache_complement(
         std::vector<std::pair<int32_t, int32_t>> ahead;
         if (direct_.empty()) ahead.reserve((size_t) n_expert_);
         for (;;) {
-            const int64_t layer = next_layer.fetch_add(1);
-            if (layer >= n_layers_ || failed.load()) return;
+            const int64_t layer = next_layer.fetch_add(1, std::memory_order_relaxed);
+            if (layer >= n_layers_ || failed.load(std::memory_order_acquire)) return;
             const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+            uint64_t layer_copied = 0;
             batch.clear();
             auto flush = [&]() {
                 if (batch.empty()) return true;
                 bool ok = read_direct(batch.data(), batch.size());
                 for (size_t i = 0; !ok && i < batch.size(); ++i)
                     if (!copy_from_files(batch[i].layer, batch[i].e, batch[i].dst)) return false;
-                copied.fetch_add(blob_bytes * (uint64_t) batch.size());
+                layer_copied += blob_bytes * (uint64_t) batch.size();
                 batch.clear();
                 return true;
             };
@@ -718,36 +747,39 @@ bool FileExpertSource::pin_cache_complement(
                     fail("FileExpertSource: invalid blob bounds while building the cache complement");
                     return;
                 }
-                copied.fetch_add(blob_bytes);
+                layer_copied += blob_bytes;
             }
             if (!flush()) {
                 fail("FileExpertSource: an expert could not be read while building the cache complement");
                 return;
             }
+            if (layer_copied > 0) copied.fetch_add(layer_copied, std::memory_order_relaxed);
 #if !defined(_WIN32)
             if (role_ptr_.empty()) {   // experts.bin; the GGUF in place leaves its pages to the OS
             const uint64_t layer_offset = layer_offsets_[(size_t) layer];
             const uint64_t layer_bytes = blob_bytes * (uint64_t) n_expert_;
             const uint64_t layer_end = layer_offset + layer_bytes;
             const uint64_t page = (uint64_t) page_size;
-            const uint64_t advice_start = layer_offset - layer_offset % page;
-            const uint64_t end_remainder = layer_end % page;
-            const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
-            const uint64_t advice_end = extra > mapped_bytes_ - layer_end ? mapped_bytes_ : layer_end + extra;
-            if (advice_end > advice_start &&
-                madvise((void*) (base_ + (size_t) advice_start), (size_t) (advice_end - advice_start), MADV_DONTNEED) != 0) {
-                fail("FileExpertSource: madvise could not release mapped expert layer " + std::to_string(layer));
-                return;
+            if (!unmapped_ && base_ != nullptr && layer_end <= mapped_bytes_) {
+                const uint64_t advice_start = layer_offset - layer_offset % page;
+                const uint64_t end_remainder = layer_end % page;
+                const uint64_t extra = end_remainder == 0 ? 0 : page - end_remainder;
+                const uint64_t advice_end = extra > mapped_bytes_ - layer_end ? mapped_bytes_ : layer_end + extra;
+                if (advice_end > advice_start &&
+                    madvise((void*) (base_ + (size_t) advice_start), (size_t) (advice_end - advice_start), MADV_DONTNEED) != 0) {
+                    fail("FileExpertSource: madvise could not release mapped expert layer " + std::to_string(layer));
+                    return;
+                }
             }
 #if !defined(__APPLE__)   // macOS has no posix_fadvise; the madvise above already released the mapping
-            if (posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
+            if (fd_ >= 0 && posix_fadvise(fd_, (off_t) layer_offset, (off_t) layer_bytes, POSIX_FADV_DONTNEED) != 0) {
                 fail("FileExpertSource: posix_fadvise could not release expert layer " + std::to_string(layer));
                 return;
             }
 #endif
             }
 #endif
-            const int64_t done = layers_done.fetch_add(1) + 1;
+            const int64_t done = layers_done.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
             // R5070: the copy reads through the mapped view, and Windows counts those file pages in this process's working
             // set, not as available: on the owner's 64 GB PC (8 GiB headroom asked for) available RAM fell to 0.9 GiB for
@@ -765,7 +797,11 @@ bool FileExpertSource::pin_cache_complement(
     {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
-        for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+        pool.reserve((size_t) (threads - 1));
+        for (int i = 1; i < threads; ++i) {
+            try { pool.emplace_back(worker); }
+            catch (const std::exception&) { break; }
+        }
         worker();
         for (auto& t : pool) t.join();
     }
