@@ -151,6 +151,12 @@ struct MixRuntime {
     static constexpr int kHcRank = 256;
     static constexpr int kNExp = 256;
     static constexpr int kTopK = 8;
+    static int runtime_top_k() noexcept {
+        const char* v = std::getenv("STRATA_MIX_TOPK_CAP");
+        if (!v || !v[0]) return kTopK;
+        const int k = std::atoi(v);
+        return (k >= 2 && k <= kTopK) ? k : kTopK;
+    }
     static constexpr int kIMoe = 512;
     static constexpr int kIShared = 512;
     static constexpr int kV = 248320;
@@ -1407,8 +1413,9 @@ struct MixRuntime {
             }
             (void)hipEventRecord(ev_join, stream2);
 
+            const int eff_top_k = runtime_top_k();
             strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
-                                              kNExp, kD, kTopK, /*norm_topk=*/true, N,
+                                              kNExp, kD, eff_top_k, /*norm_topk=*/true, N,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
 
             const bool vc_has_moe_lora = has_layer_lora &&
@@ -1418,19 +1425,19 @@ struct MixRuntime {
             if ((use_dedup_moe && N >= 2 && N <= 4) || (vc_has_moe_lora && N >= 1 && N <= kMaxN)) {
                 strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
                     L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
-                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
+                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
                 if (vc_has_moe_lora) {
-                    apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, N, kTopK, stream);
-                    apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, N, kTopK, stream);
+                    apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, N, eff_top_k, stream);
+                    apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, N, eff_top_k, stream);
                 }
 
                 (void)hipStreamWaitEvent(stream, ev_join, 0);
                 strata::kernels::mix_moe_combine_shared_hc_inject_batch_f32(
-                    d_h, d_down_tmp, d_rw, d_sh_y, d_sg, d_raw, N, kTopK, kHc, kD, stream);
+                    d_h, d_down_tmp, d_rw, d_sh_y, d_sg, d_raw, N, eff_top_k, kHc, kD, stream);
             } else {
                 strata::kernels::mix_mad1_moe_topk_batch_f32(L.d_gate_up_table, L.d_down_table,
                                                              d_ridx, d_rw, /*d_x=*/nullptr, d_xr, d_gu, d_hrot, d_moe_out,
-                                                             N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
+                                                             N, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
 
                 (void)hipStreamWaitEvent(stream, ev_join, 0);
                 strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(d_h, d_moe_out, d_sh_y, d_sg, d_raw, N, kHc, kD, stream);
@@ -1641,8 +1648,9 @@ struct MixRuntime {
             }
             (void)hipEventRecord(ev_join, stream2);
 
+            const int eff_top_k = runtime_top_k();
             strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
-                                              kNExp, kD, kTopK, /*norm_topk=*/true, 1,
+                                              kNExp, kD, eff_top_k, /*norm_topk=*/true, 1,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
 
             const bool dec_has_moe_lora = has_layer_lora &&
@@ -1652,16 +1660,16 @@ struct MixRuntime {
             if (dec_has_moe_lora) {
                 strata::kernels::mix_mad1_moe_topk_dedup_batch_f32(
                     L.d_gate_up_table, L.d_down_table, d_ridx, /*d_x=*/nullptr, d_xr,
-                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, 1, kTopK, kD, kIMoe, kMadA, kMadB, stream);
-                apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, 1, kTopK, stream);
-                apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, 1, kTopK, stream);
+                    d_gu, d_hrot, d_down_tmp, d_dedup_plan, 1, eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
+                apply_moe_gate_up_lora(layer_loras[il], d_x, d_ridx, d_gu, 1, eff_top_k, stream);
+                apply_moe_down_lora(layer_loras[il], d_gu, d_ridx, d_down_tmp, 1, eff_top_k, stream);
                 (void)hipStreamWaitEvent(stream, ev_join, 0);
                 strata::kernels::mix_moe_combine_shared_hc_inject_batch_f32(
-                    d_h, d_down_tmp, d_rw, d_sh_y, d_sg, d_raw, 1, kTopK, kHc, kD, stream);
+                    d_h, d_down_tmp, d_rw, d_sh_y, d_sg, d_raw, 1, eff_top_k, kHc, kD, stream);
             } else {
                 strata::kernels::mix_mad1_moe_topk_f32(L.d_gate_up_table, L.d_down_table,
                                                        d_ridx, d_rw, /*d_x=*/nullptr, d_xr, d_gu, d_hrot, d_moe_out,
-                                                       kTopK, kD, kIMoe, kMadA, kMadB, stream);
+                                                       eff_top_k, kD, kIMoe, kMadA, kMadB, stream);
 
                 (void)hipStreamWaitEvent(stream, ev_join, 0);
                 strata::kernels::mix_moe_add_shared_hc_inject_f32(d_h, d_moe_out, d_sh_y, d_sg, d_raw, kHc, kD, stream);
