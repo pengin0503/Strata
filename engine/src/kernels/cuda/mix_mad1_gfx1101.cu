@@ -11,6 +11,8 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <hipblaslt/hipblaslt.h>
+#include <unordered_map>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>

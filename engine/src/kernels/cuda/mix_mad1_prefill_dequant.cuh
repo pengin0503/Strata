@@ -367,6 +367,97 @@ mix_f16_wmma_gemm_128x128_kernel(
 // Software-pipelined 128x128x32 RDNA 3 WMMA FP16 GEMM (Wave 9B, STRATA_MIX_PF_WMMA_V2=1):
 // Prefetches next K-tile into registers BEFORE the 16 WMMA ops to overlap VRAM/L2 latency with compute
 // while preserving 20 KiB LDS (2 WG/CU occupancy) and bit-exact FP16 WMMA outputs.
+static inline bool env_mix_pf_hipblaslt_f16() {
+    const char* v = std::getenv("STRATA_MIX_PF_HIPBLASLT_F16");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+__global__ void __launch_bounds__(256)
+mix_f16_to_f32_from_tail_kernel(const uint16_t* __restrict__ src_f16, float* __restrict__ dst_f32, size_t n) {
+    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        const uint2 v = *reinterpret_cast<const uint2*>(src_f16 + i);
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&v.x);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&v.y);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        *reinterpret_cast<float4*>(dst_f32 + i) = make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+        for (size_t j = i; j < n && j < i + 4; ++j) {
+            dst_f32[j] = __half2float(*reinterpret_cast<const __half*>(src_f16 + j));
+        }
+    }
+}
+
+static bool try_hipblaslt_f16_gemm_to_f32(
+    const uint16_t* d_x_f16,
+    const uint16_t* d_w_f16,
+    float* d_y_f32,
+    int M, int N, int K,
+    hipStream_t s) {
+    struct LtState {
+        hipblasLtHandle_t handle = nullptr;
+        hipblasLtMatmulDesc_t desc = nullptr;
+        hipblasLtMatmulPreference_t pref = nullptr;
+        void* ws = nullptr;
+        size_t ws_bytes = 32u * 1024u * 1024u;
+        uint16_t* tmp_f16 = nullptr;
+        size_t tmp_elems = 0;
+        bool ok = false;
+        struct CachedPlan {
+            hipblasLtMatrixLayout_t layA, layB, layC;
+            hipblasLtMatmulAlgo_t algo;
+            bool valid = false;
+        };
+        std::unordered_map<uint64_t, CachedPlan> cache;
+        LtState() {
+            if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) return;
+            if (hipblasLtMatmulDescCreate(&desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return;
+            hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+            hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            hipblasLtMatmulDescSetAttribute(desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            if (hipblasLtMatmulPreferenceCreate(&pref) != HIPBLAS_STATUS_SUCCESS) return;
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            if (hipMalloc(&ws, ws_bytes) != hipSuccess) { ws = nullptr; ws_bytes = 0; }
+            ok = true;
+        }
+    };
+    static LtState st;
+    if (!st.ok) return false;
+    const uint64_t key = (static_cast<uint64_t>(M) << 36) ^ (static_cast<uint64_t>(N) << 18) ^ static_cast<uint64_t>(K);
+    auto& plan = st.cache[key];
+    if (!plan.valid) {
+        hipblasLtMatrixLayoutCreate(&plan.layA, HIP_R_16F, K, N, K);
+        hipblasLtMatrixLayoutCreate(&plan.layB, HIP_R_16F, K, M, K);
+        hipblasLtMatrixLayoutCreate(&plan.layC, HIP_R_16F, N, M, N);
+        hipblasLtMatmulHeuristicResult_t heur[1];
+        int returned = 0;
+        if (hipblasLtMatmulAlgoGetHeuristic(st.handle, st.desc, plan.layA, plan.layB, plan.layC, plan.layC, st.pref, 1, heur, &returned) != HIPBLAS_STATUS_SUCCESS || returned <= 0) {
+            return false;
+        }
+        plan.algo = heur[0].algo;
+        plan.valid = true;
+    }
+    const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
+    if (mn > st.tmp_elems) {
+        if (st.tmp_f16) (void)hipFree(st.tmp_f16);
+        st.tmp_f16 = nullptr;
+        st.tmp_elems = 0;
+        if (hipMalloc(&st.tmp_f16, mn * sizeof(uint16_t)) != hipSuccess) return false;
+        st.tmp_elems = mn;
+    }
+    const float alpha = 1.0f, beta = 0.0f;
+    if (hipblasLtMatmul(st.handle, st.desc, &alpha,
+                        d_w_f16, plan.layA, d_x_f16, plan.layB,
+                        &beta, st.tmp_f16, plan.layC, st.tmp_f16, plan.layC,
+                        &plan.algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    const unsigned blocks = static_cast<unsigned>((mn + 1023u) / 1024u);
+    hipLaunchKernelGGL(mix_f16_to_f32_from_tail_kernel, dim3(blocks), dim3(256), 0, s, st.tmp_f16, d_y_f32, mn);
+    return true;
+}
+
 static inline bool env_mix_pf_wmma_v3() {
     const char* v = std::getenv("STRATA_MIX_PF_WMMA_V3");
     return v && v[0] == '1' && v[1] == '\0';
@@ -955,6 +1046,9 @@ void mix_f16_wmma_gemm_f32(
         }
     }
     if (M >= 128 && N >= 128) {
+        if (env_mix_pf_hipblaslt_f16() && try_hipblaslt_f16_gemm_to_f32(d_x_f16, d_w_f16, d_y_f32, M, N, K, s)) {
+            return;
+        }
         const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
         if (env_mix_pf_wmma_v3()) {
             hipLaunchKernelGGL(
