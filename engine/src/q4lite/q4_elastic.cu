@@ -184,6 +184,7 @@ struct ElasticExperts::Impl {
     uint64_t kv_reserve = 0;
     std::string usage_path;
     bool track_on = false;
+    std::map<uint32_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> tick_cls;   // hoisted per-tick swap candidates (size -> (card, host))
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
@@ -250,7 +251,7 @@ void ElasticExperts::release() {
     p_->rescue_tick = p_->rescue_calls = p_->rescue_hits = p_->rescue_copies = p_->rescue_bytes = 0;
     p_->rescue_owner.clear(); p_->rescue_of.clear(); p_->rescue_stamp.clear();
     p_->rescue_layer_dirty.clear(); p_->rescue_seen.clear(); p_->rescue_miss.clear();
-    p_->ssd_seen.clear(); p_->ssd_miss.clear(); p_->ssd_changed.clear(); p_->h_delta.clear();
+    p_->ssd_seen.clear(); p_->ssd_miss.clear(); p_->ssd_changed.clear(); p_->h_delta.clear(); p_->tick_cls.clear();
     if (p_->h_tab) { cudaFreeHost(const_cast<uint8_t**>(p_->h_tab)); p_->h_tab = nullptr; }
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
     p_->df.close();
@@ -694,15 +695,15 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
 
     // candidates by slab size: card experts of the prefix (not the tail the KV may still take), RAM-tier experts of the pinned copy
     const uint64_t cardlim = prefix > I.kv_reserve ? prefix - I.kv_reserve : 0;
-    std::map<uint32_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> cls;   // size -> (card, host)
+    for (auto& kv : I.tick_cls) { kv.second.first.clear(); kv.second.second.clear(); }
     for (size_t k = 0; k < n; ++k) {
         if (!I.is_ssd.empty() && I.is_ssd[k]) continue;
         const uint32_t sz = static_cast<uint32_t>(I.m->experts[k].body_bytes);
-        if (I.end[k] <= cardlim) cls[sz].first.push_back(static_cast<uint32_t>(k));
-        else if (I.off[k] >= prefix && I.end[k] <= I.arena_hi) cls[sz].second.push_back(static_cast<uint32_t>(k));
+        if (I.end[k] <= cardlim) I.tick_cls[sz].first.push_back(static_cast<uint32_t>(k));
+        else if (I.off[k] >= prefix && I.end[k] <= I.arena_hi) I.tick_cls[sz].second.push_back(static_cast<uint32_t>(k));
     }
     int done = 0;
-    for (auto& kv : cls) {
+    for (auto& kv : I.tick_cls) {
         auto& card = kv.second.first;
         auto& host = kv.second.second;
         std::sort(card.begin(), card.end(), [&](uint32_t a, uint32_t b) { return I.score[a] < I.score[b]; });

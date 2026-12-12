@@ -5,6 +5,7 @@
  * Soft hysteresis band: 22.50 GiB (recover) / 24.00 GiB (warn) / 24.50 GiB (ceiling).
  * Strict VRAM cap: 14.50 GiB (14,848 MiB) on RX 7800 XT (1.50 GiB WDDM/desktop reserve).
  */
+import fs from 'node:fs';
 import os from 'node:os';
 
 const GIB = 1024 ** 3;
@@ -43,7 +44,33 @@ function parseFiniteNonNegativeGiB(value) {
   return roundGiB(n);
 }
 
-export function sampleHostRamGiB() {
+export function parseLinuxMeminfoGiB(content) {
+  if (typeof content !== 'string' || content.length === 0) return null;
+  const totalMatch = /^MemTotal:\s+(\d+)\s+kB$/m.exec(content);
+  const availMatch = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(content);
+  if (!totalMatch || !availMatch) return null;
+  const totalKb = Number(totalMatch[1]);
+  const availKb = Number(availMatch[1]);
+  if (!Number.isFinite(totalKb) || totalKb <= 0 || !Number.isFinite(availKb) || availKb < 0) return null;
+  const totalGiB = roundGiB((totalKb * 1024) / GIB);
+  const freeGiB = roundGiB(Math.min((availKb * 1024) / GIB, totalGiB));
+  return { totalGiB, freeGiB, usedGiB: roundGiB(Math.max(0, totalGiB - freeGiB)), source: 'proc_meminfo' };
+}
+
+export function sampleHostRamGiB(options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const platform = safeOpts.platform ?? process.platform;
+  if (platform === 'linux') {
+    try {
+      const content = typeof safeOpts.readMeminfoFn === 'function'
+        ? safeOpts.readMeminfoFn()
+        : fs.readFileSync('/proc/meminfo', 'utf8');
+      const parsed = parseLinuxMeminfoGiB(content);
+      if (parsed) return parsed;
+    } catch {
+      // Fall back to os.totalmem() / os.freemem()
+    }
+  }
   const totalGiB = roundGiB(os.totalmem() / GIB);
   const freeGiB = roundGiB(os.freemem() / GIB);
   return { totalGiB, freeGiB, usedGiB: roundGiB(Math.max(0, totalGiB - freeGiB)) };
@@ -72,18 +99,20 @@ export function evaluateHysteresis(ramUsedGiB, previousState = 'normal', thresho
   return 'normal';
 }
 
-export function is940kK8v4Request({ ctxTokens = 0, kvCacheType = '', profile = '' } = {}) {
+export function is940kK8v4Request(options = {}) {
+  const { ctxTokens = 0, kvCacheType = '', profile = '' } = options && typeof options === 'object' ? options : {};
   if (/940k.*k8v4|k8v4.*940k/i.test(String(profile ?? ''))) return true;
   const tokens = Number(ctxTokens);
   return Number.isFinite(tokens) && tokens >= REFUSE_940K_CTX_TOKENS && /k8v4/i.test(String(kvCacheType ?? ''));
 }
 
-export function checkMemoryCaps({
-  ramUsedGiB = null,
-  vramUsedGib = null,
-  vramBudgetGib = VRAM_CAP_GIB,
-  ramCapGib = RAM_HARD_CAP_GIB,
-} = {}) {
+export function checkMemoryCaps(options = {}) {
+  const {
+    ramUsedGiB = null,
+    vramUsedGib = null,
+    vramBudgetGib = VRAM_CAP_GIB,
+    ramCapGib = RAM_HARD_CAP_GIB,
+  } = options && typeof options === 'object' ? options : {};
   const effectiveVramCap = Math.min(
     VRAM_CAP_GIB,
     Number.isFinite(Number(vramBudgetGib)) && Number(vramBudgetGib) > 0 ? roundGiB(vramBudgetGib) : VRAM_CAP_GIB,
@@ -117,20 +146,21 @@ function deterministicSort(items) {
   );
 }
 
-export function planEvictions({
-  ramUsedGiB,
-  reqGiB = 0,
-  vramUsedGiB = null,
-  vramReqGiB = 0,
-  vramBudgetGiB = VRAM_CAP_GIB,
-  workloads = [],
-  ctxTokens = 0,
-  multiChatCount,
-  requestModality = '',
-  kvCacheType = '',
-  profile = '',
-  thresholds = RAM_THRESHOLDS_GIB,
-} = {}) {
+export function planEvictions(options = {}) {
+  const {
+    ramUsedGiB,
+    reqGiB = 0,
+    vramUsedGiB = null,
+    vramReqGiB = 0,
+    vramBudgetGiB = VRAM_CAP_GIB,
+    workloads = [],
+    ctxTokens = 0,
+    multiChatCount,
+    requestModality = '',
+    kvCacheType = '',
+    profile = '',
+    thresholds = RAM_THRESHOLDS_GIB,
+  } = options && typeof options === 'object' ? options : {};
   const usedNow = parseFiniteNonNegativeGiB(ramUsedGiB);
   if (usedNow === null) {
     return {
@@ -284,7 +314,7 @@ export function planEvictions({
         ? 'refuse_940k_k8v4'
         : (finalProjectedGiB > RAM_HARD_CAP_GIB ? 'ram_cap_exceeded' : 'ram_admission_refused'),
       step: 5,
-      suggestion: (is940k || Number(ctxTokens) >= REFUSE_940K_CTX_TOKENS) ? BLOCK_GTQ_SUGGESTION : null,
+      suggestion: (is940k || safeCtxTokens >= REFUSE_940K_CTX_TOKENS) ? BLOCK_GTQ_SUGGESTION : null,
       ramUsedNowGiB: usedNow,
       reqGiB: cReq,
       freedGiB,
@@ -307,7 +337,8 @@ export function planEvictions({
   };
 }
 
-export function createRamGuard({ sampleRamFn = sampleHostRamGiB, thresholds = RAM_THRESHOLDS_GIB } = {}) {
+export function createRamGuard(options = {}) {
+  const { sampleRamFn = sampleHostRamGiB, thresholds = RAM_THRESHOLDS_GIB } = options && typeof options === 'object' ? options : {};
   let state = 'normal';
   return {
     thresholds,

@@ -15,6 +15,11 @@ export const IMMUTABLE_DENY_PATTERNS = Object.freeze([
   Object.freeze({ id: 'ssh_private_key', description: 'SSH private keys', match: /(?:^|\/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.[^/]+)?$/i }),
   Object.freeze({ id: 'chrome_user_data', description: 'Google Chrome User Data', match: /(?:^|\/)appdata\/local\/google\/chrome\/user data(?:\/|$)/i }),
   Object.freeze({ id: 'firefox_profiles', description: 'Mozilla Firefox Profiles', match: /(?:^|\/)appdata\/roaming\/mozilla\/firefox\/profiles(?:\/|$)/i }),
+  Object.freeze({ id: 'linux_chrome_config', description: 'Linux Google Chrome profile', match: /(?:^|\/)\.config\/google-chrome(?:\/|$)/i }),
+  Object.freeze({ id: 'linux_chromium_config', description: 'Linux Chromium profile', match: /(?:^|\/)\.config\/chromium(?:\/|$)/i }),
+  Object.freeze({ id: 'linux_brave_config', description: 'Linux Brave Browser profile', match: /(?:^|\/)\.config\/bravesoftware(?:\/|$)/i }),
+  Object.freeze({ id: 'linux_edge_config', description: 'Linux Microsoft Edge profile', match: /(?:^|\/)\.config\/microsoft-edge(?:\/|$)/i }),
+  Object.freeze({ id: 'linux_firefox_profiles', description: 'Linux Mozilla Firefox profiles', match: /(?:^|\/)\.mozilla\/firefox(?:\/|$)/i }),
   Object.freeze({ id: 'windows_credentials', description: 'Credentials store', match: /(?:^|\/)credentials(?:\/|$)/i }),
   Object.freeze({ id: 'windows_system32', description: 'Windows System32', match: /(?:^|\/)windows\/system32(?:\/|$)/i }),
   Object.freeze({ id: 'aws_dir', description: 'AWS credentials (.aws)', match: /(?:^|\/)\.aws(?:\/|$)/i }),
@@ -105,7 +110,8 @@ function isWithinWorkspace(targetObj, rootObj) {
   return true;
 }
 
-export function evaluatePathAccess(targetPath, { workspaceRoot, extraDeny = [] } = {}) {
+export function evaluatePathAccess(targetPath, options = {}) {
+  const { workspaceRoot, extraDeny = [] } = options && typeof options === 'object' ? options : {};
   if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
     return { allowed: false, reason: 'invalid_path', risk: 'RED', normalizedPath: null, matchedPattern: null };
   }
@@ -284,12 +290,29 @@ export function classifyCommandRisk(command) {
   return { ...highest, command: trimmed };
 }
 
-export function createSecurityGate({ workspaceRoot, auditLogPath = null, extraDeny = [], allowAmber = false } = {}) {
+export const DEFAULT_MAX_AUDIT_EVENTS = 1000;
+
+export function createSecurityGate(options = {}) {
+  const {
+    workspaceRoot,
+    auditLogPath = null,
+    extraDeny = [],
+    allowAmber = false,
+    maxAuditEvents = DEFAULT_MAX_AUDIT_EVENTS,
+  } = options && typeof options === 'object' ? options : {};
+  const parsedMaxAudit = Number(maxAuditEvents);
+  const safeMaxAuditEvents =
+    Number.isFinite(parsedMaxAudit) && parsedMaxAudit >= 1
+      ? Math.floor(parsedMaxAudit)
+      : DEFAULT_MAX_AUDIT_EVENTS;
   const auditEvents = [];
-  const frozenExtraDeny = Object.freeze([...extraDeny]);
+  const frozenExtraDeny = Object.freeze(Array.isArray(extraDeny) ? [...extraDeny] : []);
 
   function recordAudit(event) {
     const entry = Object.freeze({ timestamp: new Date().toISOString(), ...event });
+    if (auditEvents.length >= safeMaxAuditEvents) {
+      auditEvents.splice(0, auditEvents.length - safeMaxAuditEvents + 1);
+    }
     auditEvents.push(entry);
     if (typeof auditLogPath === 'string' && auditLogPath.trim().length > 0) {
       fs.mkdirSync(path.dirname(auditLogPath), { recursive: true });

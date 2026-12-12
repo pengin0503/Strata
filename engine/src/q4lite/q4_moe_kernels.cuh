@@ -46,20 +46,14 @@ __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
 #endif
 }
 
-#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_MOE_DPP_W32 1
-#else
-#define STRATA_Q4_MOE_DPP_W32 0
-#endif
-
 template <int M>
 __device__ __forceinline__ float moe_shfl_xor_f32(float v) {
-#if STRATA_Q4_MOE_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
     return __shfl_xor_sync(kFull, v, M);
 #endif
@@ -286,7 +280,7 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
 
 // pair p: a = swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> Q8_1 (or float).  grid P, block (I / 128) * 32
 template <bool Q8>
-__global__ void k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
+__global__ void __launch_bounds__(1024) k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
                       void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs) {
     const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
@@ -327,17 +321,17 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
                                                const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) float act_s[1024];
     __shared__ __align__(16) uint32_t s_tab[512];
-    __shared__ int s_unit;
+    __shared__ int s_unit[2];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5, nt = blockDim.x;
     const int per_unit = nw * kFRB;
     const int rows1 = 2 * I, u1 = (rows1 + per_unit - 1) / per_unit, u2 = (D + per_unit - 1) / per_unit;
     const int n1 = top_k * u1, n2 = top_k * u2;
-    int cur = -1, tab_kind = 0;
+    int cur = -1, tab_kind = 0, u_slot = 0;
     for (;;) {
-        if (tid == 0) s_unit = atomicAdd(&ctr[0], 1);
+        if (tid == 0) s_unit[u_slot] = atomicAdd(&ctr[0], 1);
         __syncthreads();
-        const int u = s_unit;
-        __syncthreads();
+        const int u = s_unit[u_slot];
+        u_slot ^= 1;
         if (u >= n1 + n2) break;
         if (u < n1) {   // gate/up rows of expert slot p
             const int p = u / u1, rbase = ((u % u1) * nw + warp) * kFRB;
@@ -680,7 +674,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
             }
             float eff[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) eff[i] = aok[i] ? Dh[i] * (static_cast<float>(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) / 255.0f) * kHalfScale : 0.0f;
+            for (int i = 0; i < 8; ++i) eff[i] = aok[i] ? Dh[i] * div255(abase[i][static_cast<size_t>(sb) * SBB + 2 + g]) * kHalfScale : 0.0f;
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
                 const float c0 = Sx[q * 16 + (lane & 15)];
@@ -827,7 +821,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 }
             }
 #endif
-            const float effA = okA ? DhA * (static_cast<float>(blkA[2 + g]) / 255.0f) * kHalfScale : 0.0f, effB = okB ? DhB * (static_cast<float>(blkB[2 + g]) / 255.0f) * kHalfScale : 0.0f;
+            const float effA = okA ? DhA * div255(blkA[2 + g]) * kHalfScale : 0.0f, effB = okB ? DhB * div255(blkB[2 + g]) * kHalfScale : 0.0f;
 #pragma unroll
             for (int jj = 0; jj < TN / 8; ++jj) {
                 const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];

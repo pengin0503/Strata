@@ -26,6 +26,19 @@ constexpr int kLdsNt = 4;     // entries staged simultaneously in LDS
 constexpr int kLdsRb = 64;    // down rows per block
 constexpr int kMaxGridY = 65535;
 
+__device__ __forceinline__ float hip_wsum8(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+    return v;
+#else
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
+    return v;
+#endif
+}
+
 // Branchless 6-bit scale/min extraction for Q4_K / Q5_K
 __device__ __forceinline__ void hip_k_scale_min(const uint8_t* scales8, int bq8_offset, uint16_t aux[2]) {
     const auto* scales = reinterpret_cast<const uint16_t*>(scales8);
@@ -730,9 +743,7 @@ __global__ void __launch_bounds__(256) hip_down_lds_kernel(
                         }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            float v = s[j];
-#pragma unroll
-                            for (int o = 4; o > 0; o >>= 1) v += __shfl_xor(v, o, 8);
+                            const float v = hip_wsum8(s[j]);
                             if (slane == 0) {
                                 out[static_cast<std::size_t>(ent_dst[c0 + j]) * L.n_embd + r] = v * sd;
                             }

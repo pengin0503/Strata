@@ -40,30 +40,36 @@ uint64_t alloc_bytes(uint64_t bytes) {
 
 // Opt-in Qwen4-27B Dense 100%-VRAM fast-path guard (strictly default OFF => zero behavior change).
 bool qwen4_27b_dense_vram_guard_enabled() noexcept {
-    if (qwen4_27b_dense_planner_enabled()) return true;
-    const char* raw = std::getenv("STRATA_PR18_PACK");
-    if (raw == nullptr || raw[0] == '\0') return false;
-    auto eq_ci = [](const char* a, const char* b) noexcept {
-        while (*a && *b) {
-            if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) return false;
-            ++a; ++b;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    return eq_ci(raw, "gold") || eq_ci(raw, "silver");
+    static const bool enabled = []() noexcept {
+        if (qwen4_27b_dense_planner_enabled()) return true;
+        const char* raw = std::getenv("STRATA_PR18_PACK");
+        if (raw == nullptr || raw[0] == '\0') return false;
+        auto eq_ci = [](const char* a, const char* b) noexcept {
+            while (*a && *b) {
+                if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) return false;
+                ++a; ++b;
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        return eq_ci(raw, "gold") || eq_ci(raw, "silver");
+    }();
+    return enabled;
 }
 
 double qwen4_27b_safe_hip_cap_mib() noexcept {
-    const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
-    if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
-    if (cap_env != nullptr && cap_env[0] != '\0') {
-        char* end = nullptr;
-        const unsigned long long mib = std::strtoull(cap_env, &end, 10);
-        if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
-            return static_cast<double>(mib);
+    static const double cap_mib = []() noexcept {
+        const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB");
+        if (cap_env == nullptr || cap_env[0] == '\0') cap_env = std::getenv("STRATA_SAFE_HIP_CAP_MIB");
+        if (cap_env != nullptr && cap_env[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long long mib = std::strtoull(cap_env, &end, 10);
+            if (end != cap_env && *end == '\0' && mib > 0 && mib <= 1048576ULL) {
+                return static_cast<double>(mib);
+            }
         }
-    }
-    return kQwen427BDenseSafeHipCapMiB;
+        return kQwen427BDenseSafeHipCapMiB;
+    }();
+    return cap_mib;
 }
 
 constexpr bool is_forbidden_iq2_gguf_type(uint32_t gguf_type) noexcept {
@@ -200,7 +206,12 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
         }
     };
     const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+    if (nb < 1024 || nt <= 1) {
+        work(0, nb);
+        return out;
+    }
     std::vector<std::thread> pool;
+    pool.reserve(nt);
     for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
     for (auto& th : pool) th.join();
     return out;
@@ -438,6 +449,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense: duplicate split shard number"; return false;
             }
             std::vector<uint64_t> offsets;
+            offsets.reserve(gguf.tensors().size());
             for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
             std::sort(offsets.begin(), offsets.end());
             if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {

@@ -39,13 +39,14 @@ function isFlagEnabled(value) {
   return v !== '' && v !== '0' && v !== 'false' && v !== 'off' && v !== 'no';
 }
 
-function normalizeConfig({
-  rocmVersion = '',
-  adrenalinVersion = '',
-  modelHash = '',
-  pleHash = '',
-  gpuArch = 'gfx1101',
-} = {}) {
+function normalizeConfig(input = {}) {
+  const {
+    rocmVersion = '',
+    adrenalinVersion = '',
+    modelHash = '',
+    pleHash = '',
+    gpuArch = 'gfx1101',
+  } = input && typeof input === 'object' ? input : {};
   return Object.freeze({
     rocmVersion: normalizeField(rocmVersion, ''),
     adrenalinVersion: normalizeField(adrenalinVersion, ''),
@@ -71,13 +72,14 @@ function resolveFingerprintRecord(input) {
   return computeEnvFingerprint(input);
 }
 
-export function computeEnvFingerprint({
-  rocmVersion = '',
-  adrenalinVersion = '',
-  modelHash = '',
-  pleHash = '',
-  gpuArch = 'gfx1101',
-} = {}) {
+export function computeEnvFingerprint(input = {}) {
+  const {
+    rocmVersion = '',
+    adrenalinVersion = '',
+    modelHash = '',
+    pleHash = '',
+    gpuArch = 'gfx1101',
+  } = input && typeof input === 'object' ? input : {};
   const config = normalizeConfig({ rocmVersion, adrenalinVersion, modelHash, pleHash, gpuArch });
   const canonicalPayload = JSON.stringify(FINGERPRINT_KEYS.map((key) => [key, config[key]]));
   const fingerprint = createHash('sha256').update(canonicalPayload, 'utf8').digest('hex');

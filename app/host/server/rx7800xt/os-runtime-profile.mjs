@@ -156,11 +156,12 @@ export function getOsRuntimeProfile(profileId) {
  * @param {Record<string, string | undefined>} [options.env=process.env] - Environment variables map.
  * @returns {Readonly<object>} Frozen OS runtime profile.
  */
-export function detectOsRuntimeProfile({
-  platform = process.platform,
-  displayAttachedOnDgpu,
-  env = process.env,
-} = {}) {
+export function detectOsRuntimeProfile(options = {}) {
+  const {
+    platform = process.platform,
+    displayAttachedOnDgpu,
+    env = process.env,
+  } = options && typeof options === 'object' ? options : {};
   const safeEnv = env && typeof env === 'object' ? env : {};
   const normalizedPlatform = typeof platform === 'string' ? platform.trim().toLowerCase() : '';
 

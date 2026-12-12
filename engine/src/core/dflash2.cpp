@@ -138,6 +138,7 @@ struct Dflash2Drafter::CtxBatch {
     float* rb_hd = nullptr;
     int32_t* rb_hpos = nullptr;
     size_t rb_hcap = 0;
+    std::vector<int32_t> rb_pos_scratch;
 
     static void gemm1(const MatDesc& m0, float* o0, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd) {
         const kernels::Df2Mat mats[1] = {kernels::Df2Mat{m0.w, o0, m0.rows, m0.q4}};
@@ -449,8 +450,10 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     }
     for (int l = 0; l < 8; ++l)
         if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
-    if (const char* e = std::getenv("STRATA_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
-    if (const char* e = std::getenv("STRATA_DF2_TIMING"); e && e[0] == '1') {
+    static const bool prof_on = [] { const char* e = std::getenv("STRATA_DF2_PROFILE"); return e && e[0] == '1'; }();
+    static const bool timing_on = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e && e[0] == '1'; }();
+    if (prof_on) prof_ = new Prof();
+    if (timing_on) {
         timing_ = true;
         cudaEventCreate(&ev_a_);
         cudaEventCreate(&ev_b_);
@@ -561,7 +564,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
-    if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+    static const bool share_head_off = (std::getenv("STRATA_DF2_SHARE_HEAD_OFF") != nullptr);
+    if (!vocab.empty() && shared_.rows != nullptr && !share_head_off && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
         dhead_ = const_cast<uint8_t*>(shared_.rows);

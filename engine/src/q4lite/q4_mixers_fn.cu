@@ -13,6 +13,7 @@
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -27,27 +28,33 @@ namespace {
 
 #define MX_CK(x, err) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { (err) = std::string(#x) + ": " + cudaGetErrorString(e_); return false; } } while (0)
 
-#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_MIXERS_DPP_W32 1
-#else
-#define STRATA_Q4_MIXERS_DPP_W32 0
-#endif
+inline bool mixers_dev_is_warp32(int dev) {
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp prop{};
+    const bool ok = cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.warpSize == 32;
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
 
 // Opt-in gfx1101 Wave32 mixer glue optimizations (default OFF; Delta-KLD = 0.0 when unset or enabled):
 //  1) 1-Wave32-per-block FWHT-128 for small-M mixer outputs (n128 <= 256, e.g. N = 1..8) to spread 32+ blocks
 //     across gfx1101's 60 CUs instead of 8 blocks (4 warps/block) in stock fwht128, with bit-identical math.
 //  2) Extended gemv_f32_pair fusion up to N/B <= 16 in gdn / gdn_batch / gdn_seg.
 inline bool mixers_wave32_enabled() {
-    static const bool on = [] {
-        if (!env_is_one("STRATA_Q4_MIXERS_WAVE32")) return false;
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.warpSize != 32) return false;
-        return true;
-    }();
+    static const bool env_on = env_is_one("STRATA_Q4_MIXERS_WAVE32");
+    if (!env_on) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    return mixers_dev_is_warp32(dev);
+}
+
+inline bool gdn_qkv_legacy_copy_enabled() {
+    static const bool on = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
     return on;
 }
 
@@ -59,10 +66,12 @@ constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
 
 template <int M>
 __device__ __forceinline__ float fwht_shfl_xor(float v) {
-#if STRATA_Q4_MIXERS_DPP_W32
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
+    return __shfl_xor(v, M, 32);
 #else
     return __shfl_xor_sync(0xFFFFFFFFu, v, M);
 #endif
@@ -491,8 +500,7 @@ public:
         const bool do_verify = verify_mode_ && N <= kGdnVerifyMax;
         // Wave 10: write QKV directly into g.vb.qkv during verify so gdn_verify skips 30x D2D copies/step.
         // Kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1 restores the pj_qkv_ -> vb.qkv copy.
-        static const bool legacy_gdn_qkv_copy = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
-        float* qkv_dst = (do_verify && !legacy_gdn_qkv_copy && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        float* qkv_dst = (do_verify && !gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, N, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
         static const bool eager_verify_opt = env_starts_one("STRATA_Q4_EAGER_VERIFY_OPT");
@@ -584,8 +592,7 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         // Wave 10: write QKV directly into g.vb.qkv so gdn_verify skips 30x D2D copies/step (kill-switch: STRATA_Q4_GDN_QKV_LEGACY_COPY=1).
-        static const bool legacy_gdn_qkv_copy = env_starts_one("STRATA_Q4_GDN_QKV_LEGACY_COPY");
-        float* qkv_dst = (!legacy_gdn_qkv_copy && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
+        float* qkv_dst = (!gdn_qkv_legacy_copy_enabled() && g.vb.qkv) ? g.vb.qkv : pj_qkv_;
         gemv_dense(W.qkv, xr, n, qkv_dst, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n

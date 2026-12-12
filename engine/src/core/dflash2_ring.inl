@@ -130,7 +130,13 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     *rebuilt = 0;
     *missing = 0;
     const bool ring_stats_verbose = df2_ring_stats_enabled();
-    std::vector<int32_t> pos;
+    if (!ctx_batch_) ctx_batch_ = new CtxBatch();
+    std::vector<int32_t>& pos = ctx_batch_->rb_pos_scratch;
+    pos.clear();
+    if (hi > lo) {
+        const size_t est = (size_t) std::min<int64_t>(hi - lo, kRing);
+        if (pos.capacity() < est) pos.reserve(est);
+    }
     for (int64_t p = lo; p < hi; ++p) {
         if (slot_pos_[(size_t) (p % kRing)] == (((int64_t) epoch_ << 32) | p)) continue;   // the ring already holds this row
         if (cur_.logged(p)) pos.push_back((int32_t) p);

@@ -37,9 +37,7 @@ constexpr unsigned int kQsaWarpFullMask = 0xffffffffu;
 // Wave 24: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask),
 // eliminating ds_bpermute LDS traffic in hot block-scorer and top-k warp reductions.
 // Excluded on gfx906 (Wave64 / STRATA_HIP_GFX906) and non-HIP (CUDA) builds.
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
 #define STRATA_QSA_DPP_W32 1
 #else
 #define STRATA_QSA_DPP_W32 0
@@ -52,7 +50,7 @@ __device__ __forceinline__ int qsa_shfl_xor_i32(int v) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
-        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+        return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
 #else
     return __shfl_xor_sync(kQsaWarpFullMask, v, O);
@@ -256,7 +254,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         STRATA_HIP_LDS_BARRIER();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        STRATA_HIP_LDS_BARRIER();
+        if (shift > 0) STRATA_HIP_LDS_BARRIER();
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;          // cells equal to thr that fit, lowest index first
@@ -286,7 +284,6 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
     const int sel = gt + (int) my_eq;
-    STRATA_HIP_LDS_BARRIER();
     s_a[t] = sel;
     STRATA_HIP_LDS_BARRIER();
     if (t == 0) {

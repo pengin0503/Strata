@@ -138,9 +138,15 @@ function normalizeGuardDecision(decision) {
   return { allowed, reason, raw: decision };
 }
 
-export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, nowFn = Date.now, onStateChange = null } = {}) {
+export function createVoiceEngine(options = {}) {
+  const { ramGuard = null, idleUnloadMs = 120_000, nowFn = Date.now, onStateChange = null } =
+    options && typeof options === 'object' ? options : {};
   if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
   const safeIdleUnloadMs = Number.isFinite(idleUnloadMs) && idleUnloadMs >= 0 ? idleUnloadMs : 120_000;
+  function safeNow() {
+    const ts = nowFn();
+    return typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now();
+  }
   let state = 'unloaded';
   let loadedAt = null;
   let lastActiveAt = null;
@@ -171,7 +177,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
 
   function acquire(opts = {}) {
     const { ctxTokens = 0, workloads = [], ramUsedGiB } = opts && typeof opts === 'object' ? opts : {};
-    const now = nowFn();
+    const now = safeNow();
     if (ramGuard && typeof ramGuard.evaluate === 'function') {
       const rawDecision = ramGuard.evaluate({ reqGiB: VOICE_RAM_ESTIMATE_GIB, requestModality: 'voice', ctxTokens, workloads, ramUsedGiB });
       const normalized = normalizeGuardDecision(rawDecision);
@@ -194,7 +200,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function startListening() {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, reason: 'engine_unloaded', timestamp: now };
     if (state === 'speaking') cancelActiveSpeech('start_listening');
     lastActiveAt = now;
@@ -203,7 +209,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function startSpeaking(text, chunkOptions) {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, reason: 'engine_unloaded', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
     if (typeof text === 'string' && charLength(text) > MAX_VOICE_TEXT_CHARS) {
       return { ok: false, state, reason: 'utterance_too_long', utteranceId: null, chunks: [], abortSignal: null, timestamp: now };
@@ -220,7 +226,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function finishSpeaking(utteranceId) {
-    const now = nowFn();
+    const now = safeNow();
     if (state !== 'speaking' || !activeSpeech) return { ok: false, state, reason: 'not_speaking', timestamp: now };
     if (utteranceId !== undefined && activeSpeech.id !== utteranceId) return { ok: false, state, reason: 'utterance_id_mismatch', timestamp: now };
     activeSpeech = null;
@@ -230,7 +236,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function bargeIn() {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'unloaded') return { ok: false, state, previousState: 'unloaded', intermediateState: null, canceled: false, canceledUtteranceId: null, reason: 'engine_unloaded', timestamp: now };
     const previousState = state;
     const { canceled, canceledUtteranceId } = cancelActiveSpeech('barge_in');
@@ -243,7 +249,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function unload(reason = 'manual') {
-    const now = nowFn();
+    const now = safeNow();
     const { canceled, canceledUtteranceId } = cancelActiveSpeech(`unload:${reason}`);
     loadedAt = null;
     lastUnloadedAt = now;
@@ -253,7 +259,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function checkIdleTimeout() {
-    const now = nowFn();
+    const now = safeNow();
     if (state === 'idle' && safeIdleUnloadMs > 0 && lastActiveAt !== null && now - lastActiveAt >= safeIdleUnloadMs) {
       const res = unload('idle_timeout');
       return { unloaded: true, state: res.state, reason: 'idle_timeout', timestamp: now };
@@ -262,7 +268,7 @@ export function createVoiceEngine({ ramGuard = null, idleUnloadMs = 120_000, now
   }
 
   function status() {
-    const now = nowFn();
+    const now = safeNow();
     const idleElapsedMs = state === 'idle' && lastActiveAt !== null ? Math.max(0, now - lastActiveAt) : 0;
     return Object.freeze({
       state,

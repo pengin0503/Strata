@@ -200,6 +200,28 @@ __device__ __forceinline__ void gw_lds_barrier() {
     __syncthreads();   // the gfx11-only instruction must not reach a gfx12 device pass
 #endif
 }
+// Wave32 DPP inclusive 16-lane prefix sum (row_shr:1/2/4/8, bound_ctrl=true zeroes
+// out-of-row lanes 0..d-1, replacing 4x ds_bpermute __shfl_up stages on GFX11/GFX12).
+__device__ __forceinline__ float gw_incl_scan16(float g, int l) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
+     defined(__gfx1200__) || defined(__gfx1201__))
+    (void)l;
+    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x111, 0xF, 0xF, true));
+    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x112, 0xF, 0xF, true));
+    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x114, 0xF, 0xF, true));
+    g += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(g), 0x118, 0xF, 0xF, true));
+    return g;
+#else
+#pragma unroll
+    for (int o = 1; o < GW_CK; o <<= 1) {
+        const float u = __shfl_up(g, o, GW_CK);
+        if (l >= o) g += u;
+    }
+    return g;
+#endif
+}
 
 // A block per (key head, chunk) - the grid's x the key head, so the blocks in flight read the same token rows (blocks
 // that walked the key heads' slices of far-apart rows took 14 ms against 2.2 ms for 16K tokens on gfx1151) - and a wave per value head of the key head.
@@ -271,11 +293,7 @@ __global__ void __launch_bounds__(32 * GW_VPK) gdn_wmma_prep_kernel(const float*
     if (l < GW_CK) {   // past the end: gate 0, beta 0
         const bool ok = t0 + l < T;
         float g = ok ? gate[(t0 + l) * HV + vh] : 0.0f;
-#pragma unroll
-        for (int o = 1; o < GW_CK; o <<= 1) {
-            const float u = __shfl_up(g, o, GW_CK);
-            if (l >= o) g += u;
-        }
+        g = gw_incl_scan16(g, l);
         sg[w][l] = g;
         sb[w][l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
     }
@@ -423,11 +441,7 @@ __global__ void __launch_bounds__(GW_NW * 32) gdn_wmma_scan_kernel(float* __rest
             if (threadIdx.x < GW_CK) {   // past the end: gate 0, beta 0
                 const bool ok = t0 + l < T;
                 float g = ok ? cur.g : 0.0f;
-#pragma unroll
-                for (int o = 1; o < GW_CK; o <<= 1) {
-                    const float u = __shfl_up(g, o, GW_CK);
-                    if (l >= o) g += u;
-                }
+                g = gw_incl_scan16(g, l);
                 sg[l] = g;
                 sb[l] = ok ? cur.b : 0.0f;
             }
@@ -591,11 +605,7 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
         if (threadIdx.x < GW_CK) {
             const bool ok = t0 + l < T;
             float g = ok ? gate[(t0 + l) * HV + vh] : 0.0f;
-#pragma unroll
-            for (int o = 1; o < GW_CK; o <<= 1) {
-                const float u = __shfl_up(g, o, GW_CK);
-                if (l >= o) g += u;
-            }
+            g = gw_incl_scan16(g, l);
             sg[l] = g;
             sb[l] = ok ? beta[(t0 + l) * HV + vh] : 0.0f;
         }
@@ -635,7 +645,7 @@ __global__ void __launch_bounds__(128) gdn_wmma_scan_split_kernel(float* __restr
 #pragma unroll
         for (int j = 0; j < S / 16; ++j) s[j] = Traits::mma(gw_ld<BF16>(skt + (16 * j + c) * GW_CK), db, s[j] * eg);
         if constexpr (Swizzle) { STRATA_RDNA3_WMMA_SETPRIO(0); }
-        gw_lds_barrier();
+        if (t0 + GW_CK < T) gw_lds_barrier();
     }
     __asm__ volatile("" : "+s"(state));
 #pragma unroll

@@ -13,6 +13,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace q36k {
 
@@ -22,15 +23,57 @@ struct QB {   // a q8_1 activation block (what native_quantize_q8_1 writes)
 };
 static_assert(sizeof(QB) == 36, "q8_1 block");
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kQ36WarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kQ36WarpFullMask = 0xffffffffu;
+#endif
+
+template <int O>
+__device__ __forceinline__ int wshfl_xor_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
+#else
+    return __shfl_xor_sync(kQ36WarpFullMask, v, O, 32);
+#endif
+}
+template <int O>
+__device__ __forceinline__ float wshfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    return __int_as_float(wshfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor_sync(kQ36WarpFullMask, v, O, 32);
+#endif
+}
 __device__ __forceinline__ float wsum(float x) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o, 32);
+    x += wshfl_xor_f32<16>(x);
+    x += wshfl_xor_f32<8>(x);
+    x += wshfl_xor_f32<4>(x);
+    x += wshfl_xor_f32<2>(x);
+    x += wshfl_xor_f32<1>(x);
     return x;
 }
 __device__ __forceinline__ float wmax(float x) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, 32));
+    x = fmaxf(x, wshfl_xor_f32<16>(x));
+    x = fmaxf(x, wshfl_xor_f32<8>(x));
+    x = fmaxf(x, wshfl_xor_f32<4>(x));
+    x = fmaxf(x, wshfl_xor_f32<2>(x));
+    x = fmaxf(x, wshfl_xor_f32<1>(x));
     return x;
+}
+__device__ __forceinline__ void wargmax(float& best, int& expert) {
+    auto step = [&](auto tag) {
+        constexpr int O = decltype(tag)::value;
+        const float other = wshfl_xor_f32<O>(best);
+        const int other_id = wshfl_xor_i32<O>(expert);
+        if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+    };
+    step(std::integral_constant<int, 16>{});
+    step(std::integral_constant<int, 8>{});
+    step(std::integral_constant<int, 4>{});
+    step(std::integral_constant<int, 2>{});
+    step(std::integral_constant<int, 1>{});
 }
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 
@@ -267,7 +310,7 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
 /// parallel instead of one thread walking all the experts; the same group / entry arrays.  HY: only the entries whose
 /// expert has a VRAM slot (slot_of >= 0), the group's blob at blobs + slot * blob.
 template <bool HY>
-__global__ void k_group_small(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
+__global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_ent, int K_, const int32_t* slot_of, const uint8_t* blobs,
                               unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                               int32_t* ent_dst, int32_t* ent_tok) {
     __shared__ int sid[64];
@@ -344,12 +387,7 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
             for (int i = 1; i < V; ++i) {
                 if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
             }
-#pragma unroll
-            for (int mask = 16; mask; mask >>= 1) {
-                const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-                const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-                if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-            }
+            wargmax(best, expert);
             if ((expert & 31) == lane) {
                 values[expert / 32] = -INFINITY;
                 ids[(size_t) tk * K + rank] = expert;

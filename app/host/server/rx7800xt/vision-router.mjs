@@ -106,17 +106,18 @@ export function hasNativeStrataVisionArg(args) {
   });
 }
 
-export function evaluateStrataNativeVisionPolicy({
-  backend = 'hip',
-  modelFormat = '',
-  tier = '',
-  modelPath = '',
-  requestedVision = 'auto',
-  allowAmdHipNativeVision = false,
-  overrideAmdHipVision = false,
-  visionReserveMibSupported = false,
-  args = null,
-} = {}) {
+export function evaluateStrataNativeVisionPolicy(options = {}) {
+  const {
+    backend = 'hip',
+    modelFormat = '',
+    tier = '',
+    modelPath = '',
+    requestedVision = 'auto',
+    allowAmdHipNativeVision = false,
+    overrideAmdHipVision = false,
+    visionReserveMibSupported = false,
+    args = null,
+  } = options && typeof options === 'object' ? options : {};
   const normalizedBackend = normalizeBackend(backend);
   const normalizedFormat = inferModelFormat(modelFormat, modelPath);
   const normalizedTier = inferTier(tier, modelPath);
@@ -206,12 +207,13 @@ export function evaluateStrataNativeVisionPolicy({
   };
 }
 
-export function buildNoVisionRetryPlan({
-  modelFormat = '',
-  modelPath = '',
-  args = [],
-  retrySafer = true,
-} = {}) {
+export function buildNoVisionRetryPlan(options = {}) {
+  const {
+    modelFormat = '',
+    modelPath = '',
+    args = [],
+    retrySafer = true,
+  } = options && typeof options === 'object' ? options : {};
   const normalizedFormat = inferModelFormat(modelFormat, modelPath);
   const canRetry = retrySafer !== false && normalizedFormat === 'strata' && hasNativeStrataVisionArg(args);
   if (!canRetry) {
@@ -262,22 +264,23 @@ export function computeGarbageRatio(text) {
   return totalChars === 0 ? 1.0 : Math.min(1, Math.max(0, garbageChars / totalChars));
 }
 
-export function routeVisionRequest({
-  hint = '',
-  ocrText = '',
-  hasDiagram = false,
-  width = 0,
-  height = 0,
-  backend = 'hip',
-  modelFormat = '',
-  tier = '',
-  modelPath = '',
-  requestedVision = 'auto',
-  allowAmdHipNativeVision = false,
-  overrideAmdHipVision = false,
-  visionReserveMibSupported = false,
-  args = null,
-} = {}) {
+export function routeVisionRequest(options = {}) {
+  const {
+    hint = '',
+    ocrText = '',
+    hasDiagram = false,
+    width = 0,
+    height = 0,
+    backend = 'hip',
+    modelFormat = '',
+    tier = '',
+    modelPath = '',
+    requestedVision = 'auto',
+    allowAmdHipNativeVision = false,
+    overrideAmdHipVision = false,
+    visionReserveMibSupported = false,
+    args = null,
+  } = options && typeof options === 'object' ? options : {};
   const normalizedHint = typeof hint === 'string' ? hint.trim().toLowerCase() : '';
   const cleanedText = cleanWinRtOcrJapanese(ocrText);
   const garbageRatio = computeGarbageRatio(cleanedText);
@@ -327,17 +330,26 @@ export function routeVisionRequest({
   };
 }
 
-export function createVisionRouter({
-  idleUnloadMs = VISION_IDLE_UNLOAD_MS,
-  onUnload = null,
-  nowFn = Date.now,
-  defaultBackend = 'hip',
-  defaultModelFormat = 'strata',
-  defaultTier = '',
-  allowAmdHipNativeVision = false,
-} = {}) {
+export function createVisionRouter(options = {}) {
+  const {
+    idleUnloadMs = VISION_IDLE_UNLOAD_MS,
+    onUnload = null,
+    nowFn = Date.now,
+    defaultBackend = 'hip',
+    defaultModelFormat = 'strata',
+    defaultTier = '',
+    allowAmdHipNativeVision = false,
+  } = options && typeof options === 'object' ? options : {};
   if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
   const normalizedIdleMs = Number.isFinite(idleUnloadMs) && idleUnloadMs >= 0 ? idleUnloadMs : VISION_IDLE_UNLOAD_MS;
+  function safeNow(override) {
+    if (override !== undefined) {
+      if (typeof override === 'number' && Number.isFinite(override)) return override;
+      return Date.now();
+    }
+    const ts = nowFn();
+    return typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now();
+  }
   let loaded = false;
   let lastUsedAt = null;
   let loadCount = 0;
@@ -359,13 +371,14 @@ export function createVisionRouter({
     if (timer !== null) { clearTimeout(timer); timer = null; }
   }
 
-  function unload(reason = 'manual', now = nowFn()) {
+  function unload(reason = 'manual', now) {
+    const ts = safeNow(now);
     clearIdleTimer();
     if (!loaded) return false;
     loaded = false;
     lastUsedAt = null;
     unloadCount += 1;
-    if (typeof onUnload === 'function') onUnload({ reason, unloadedAt: now, unloadCount });
+    if (typeof onUnload === 'function') onUnload({ reason, unloadedAt: ts, unloadCount });
     return true;
   }
 
@@ -375,7 +388,7 @@ export function createVisionRouter({
     timer = setTimeout(() => {
       timer = null;
       if (!loaded || lastUsedAt === null) return;
-      const now = nowFn();
+      const now = safeNow();
       const elapsed = now - lastUsedAt;
       if (elapsed >= normalizedIdleMs) unload('idle_timeout', now);
       else scheduleIdleTimer(Math.max(1, normalizedIdleMs - elapsed));
@@ -383,9 +396,10 @@ export function createVisionRouter({
     if (typeof timer.unref === 'function') timer.unref();
   }
 
-  function tick(now = nowFn()) {
+  function tick(now) {
     if (!loaded || lastUsedAt === null) return false;
-    return now - lastUsedAt >= normalizedIdleMs ? unload('idle_timeout', now) : false;
+    const ts = safeNow(now);
+    return ts - lastUsedAt >= normalizedIdleMs ? unload('idle_timeout', ts) : false;
   }
 
   function route(request = {}) {
@@ -398,7 +412,7 @@ export function createVisionRouter({
       ...safeRequest,
     });
     if (decision.route === 'mode_a_cpu_vision') {
-      const now = nowFn();
+      const now = safeNow();
       if (!loaded) { loaded = true; loadCount += 1; }
       lastUsedAt = now;
       scheduleIdleTimer(normalizedIdleMs);
@@ -406,8 +420,9 @@ export function createVisionRouter({
     return { ...decision, loaded };
   }
 
-  function getStatus(now = nowFn()) {
-    const idleMs = loaded && lastUsedAt !== null ? Math.max(0, now - lastUsedAt) : 0;
+  function getStatus(now) {
+    const ts = safeNow(now);
+    const idleMs = loaded && lastUsedAt !== null ? Math.max(0, ts - lastUsedAt) : 0;
     const residentRamMib = loaded ? MODE_A_ESTIMATED_RAM_MIB : 0;
     const nativeVisionPolicy = evaluateNativeVisionPolicy();
     return {

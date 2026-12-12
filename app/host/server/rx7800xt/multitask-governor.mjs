@@ -21,6 +21,7 @@
  * Automatically recovers step-by-step once heavy foreground workloads finish
  * and hysteresis recovery margins + hold duration are satisfied.
  */
+import fs from 'node:fs';
 import os from 'node:os';
 
 const GIB = 1024 ** 3;
@@ -75,6 +76,7 @@ export const HYSTERESIS_BANDS_GIB = Object.freeze({
 
 export const DEFAULT_RECOVERY_HOLD_MS = 5_000;
 export const DEFAULT_MAX_HISTORY_ENTRIES = 512;
+export const DEFAULT_MAX_TRACKED_RESOURCES = 1024;
 
 const HEAVY_DEV_CATEGORIES = new Set(['ide', 'gradle_neoforge', 'rimworld_csharp']);
 const HEAVY_FOREGROUND_CATEGORIES = new Set([
@@ -104,7 +106,7 @@ const WORKLOAD_PATTERNS = Object.freeze([
   },
   {
     category: 'browser',
-    pattern: /\b(chrome|msedge|edge|firefox|brave|vivaldi|opera|browser)\b/i,
+    pattern: /\b(chrome|chromium|msedge|edge|firefox|brave|vivaldi|opera|browser)\b/i,
   },
   {
     category: 'voice_ocr',
@@ -154,7 +156,38 @@ function deterministicLruSort(items) {
 /**
  * Sample host RAM using Node's standard `node:os` API.
  */
-export function sampleHostMemoryGiB() {
+export function parseLinuxMeminfoGiB(content) {
+  if (typeof content !== 'string' || content.length === 0) return null;
+  const totalMatch = /^MemTotal:\s+(\d+)\s+kB$/m.exec(content);
+  const availMatch = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(content);
+  if (!totalMatch || !availMatch) return null;
+  const totalKb = Number(totalMatch[1]);
+  const availKb = Number(availMatch[1]);
+  if (!Number.isFinite(totalKb) || totalKb <= 0 || !Number.isFinite(availKb) || availKb < 0) return null;
+  const totalRamGiB = round2((totalKb * 1024) / GIB);
+  const freeRamGiB = round2(Math.min((availKb * 1024) / GIB, totalRamGiB));
+  return {
+    totalRamGiB,
+    freeRamGiB,
+    ramUsedGiB: round2(Math.max(0, totalRamGiB - freeRamGiB)),
+    source: 'proc_meminfo',
+  };
+}
+
+export function sampleHostMemoryGiB(options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const platform = safeOpts.platform ?? process.platform;
+  if (platform === 'linux') {
+    try {
+      const content = typeof safeOpts.readMeminfoFn === 'function'
+        ? safeOpts.readMeminfoFn()
+        : fs.readFileSync('/proc/meminfo', 'utf8');
+      const parsed = parseLinuxMeminfoGiB(content);
+      if (parsed) return parsed;
+    } catch {
+      // Fall back to os.totalmem() / os.freemem()
+    }
+  }
   const totalGiB = round2(os.totalmem() / GIB);
   const freeGiB = round2(os.freemem() / GIB);
   return {
@@ -234,12 +267,13 @@ export function analyzeForegroundWorkloads(foregroundTasks = [], previousForegro
 /**
  * Resolve the required reserved free RAM target (6.50 GiB default / 8.50 GiB heavy-dev).
  */
-export function resolveReservedFreeRamGiB({
-  profile = 'auto',
-  foregroundAnalysis = null,
-  defaultReserveGiB = DEFAULT_RESERVED_FREE_RAM_GIB,
-  heavyDevReserveGiB = HEAVY_DEV_RESERVED_FREE_RAM_GIB,
-} = {}) {
+export function resolveReservedFreeRamGiB(options = {}) {
+  const {
+    profile = 'auto',
+    foregroundAnalysis = null,
+    defaultReserveGiB = DEFAULT_RESERVED_FREE_RAM_GIB,
+    heavyDevReserveGiB = HEAVY_DEV_RESERVED_FREE_RAM_GIB,
+  } = options && typeof options === 'object' ? options : {};
   const def = Math.max(DEFAULT_RESERVED_FREE_RAM_GIB, parseFiniteNonNegative(defaultReserveGiB) ?? DEFAULT_RESERVED_FREE_RAM_GIB);
   const heavy = Math.max(def, parseFiniteNonNegative(heavyDevReserveGiB) ?? HEAVY_DEV_RESERVED_FREE_RAM_GIB);
   const mode = String(profile ?? 'auto').toLowerCase();
@@ -368,16 +402,17 @@ export function checkInvariants(telemetry, reservedFreeRamGiB = DEFAULT_RESERVED
  * Recovery requires both wider hysteresis margins and holding those margins for `recoveryHoldMs`,
  * stepping down one state at a time to prevent oscillation.
  */
-export function evaluateHysteresisState({
-  currentState = GOVERNOR_STATES.NORMAL,
-  telemetry,
-  invariants,
-  foregroundAnalysis,
-  nowMs = 0,
-  recoveryCandidateSinceMs = null,
-  recoveryHoldMs = DEFAULT_RECOVERY_HOLD_MS,
-  bands = HYSTERESIS_BANDS_GIB,
-} = {}) {
+export function evaluateHysteresisState(options = {}) {
+  const {
+    currentState = GOVERNOR_STATES.NORMAL,
+    telemetry,
+    invariants,
+    foregroundAnalysis,
+    nowMs = 0,
+    recoveryCandidateSinceMs = null,
+    recoveryHoldMs = DEFAULT_RECOVERY_HOLD_MS,
+    bands = HYSTERESIS_BANDS_GIB,
+  } = options && typeof options === 'object' ? options : {};
   const state = STATE_ORDER.includes(currentState) ? currentState : GOVERNOR_STATES.NORMAL;
 
   const safeNowMs = Number(nowMs);
@@ -511,21 +546,22 @@ export function evaluateHysteresisState({
  * Step 3: Propose 512K KV format switch `k8v4` -> `Block-GTQ 3.5b`
  * Step 4: Throttle CPU worker threads `6 -> 4`
  */
-export function planDegradationLadder({
-  state,
-  telemetry,
-  reservedFreeRamGiB,
-  foregroundAnalysis,
-  voiceOcrWorkers = [],
-  conversationSlots = [],
-  ctxTokens = KV_512K_CTX_TOKENS,
-  kvFormat = KV_FORMAT_K8V4,
-  cpuWorkers = DEFAULT_CPU_WORKERS,
-  snapDir = 'snapshots',
-  alreadyReleasedWorkerIds = new Set(),
-  alreadyOffloadedSlotIds = new Set(),
-  kvSwitchProposed = false,
-} = {}) {
+export function planDegradationLadder(options = {}) {
+  const {
+    state,
+    telemetry,
+    reservedFreeRamGiB,
+    foregroundAnalysis,
+    voiceOcrWorkers = [],
+    conversationSlots = [],
+    ctxTokens = KV_512K_CTX_TOKENS,
+    kvFormat = KV_FORMAT_K8V4,
+    cpuWorkers = DEFAULT_CPU_WORKERS,
+    snapDir = 'snapshots',
+    alreadyReleasedWorkerIds = new Set(),
+    alreadyOffloadedSlotIds = new Set(),
+    kvSwitchProposed = false,
+  } = options && typeof options === 'object' ? options : {};
   const actions = [];
   let projectedFreeRamGiB = telemetry?.valid ? telemetry.freeRamGiB : 0;
   let projectedVramGiB = telemetry?.valid ? telemetry.vramUsedGiB : VRAM_CAP_GIB;
@@ -667,19 +703,23 @@ export function planDegradationLadder({
 /**
  * Create the stateful RX 7800 XT Multitask RAM/VRAM Governor.
  */
-export function createMultitaskGovernor({
-  totalRamGiB = TOTAL_DDR5_GIB,
-  defaultReserveGiB = DEFAULT_RESERVED_FREE_RAM_GIB,
-  heavyDevReserveGiB = HEAVY_DEV_RESERVED_FREE_RAM_GIB,
-  recoveryHoldMs = DEFAULT_RECOVERY_HOLD_MS,
-  initialCpuWorkers = DEFAULT_CPU_WORKERS,
-  initialKvFormat = KV_FORMAT_K8V4,
-  snapDir = 'snapshots',
-  nowFn = () => Date.now(),
-  sampleMemoryFn = sampleHostMemoryGiB,
-  bands = HYSTERESIS_BANDS_GIB,
-  maxHistoryEntries = DEFAULT_MAX_HISTORY_ENTRIES,
-} = {}) {
+export function createMultitaskGovernor(options = {}) {
+  const {
+    totalRamGiB = TOTAL_DDR5_GIB,
+    defaultReserveGiB = DEFAULT_RESERVED_FREE_RAM_GIB,
+    heavyDevReserveGiB = HEAVY_DEV_RESERVED_FREE_RAM_GIB,
+    recoveryHoldMs = DEFAULT_RECOVERY_HOLD_MS,
+    initialCpuWorkers = DEFAULT_CPU_WORKERS,
+    initialKvFormat = KV_FORMAT_K8V4,
+    snapDir = 'snapshots',
+    nowFn = () => Date.now(),
+    sampleMemoryFn = sampleHostMemoryGiB,
+    bands = HYSTERESIS_BANDS_GIB,
+    maxHistoryEntries = DEFAULT_MAX_HISTORY_ENTRIES,
+    maxTrackedResources = DEFAULT_MAX_TRACKED_RESOURCES,
+  } = options && typeof options === 'object' ? options : {};
+  if (typeof nowFn !== 'function') throw new TypeError('nowFn must be a function');
+  const safeMaxTracked = parsePositiveInt(maxTrackedResources, DEFAULT_MAX_TRACKED_RESOURCES);
   const safeTotalRamGiB = (() => {
     const parsed = parseFiniteNonNegative(totalRamGiB);
     return parsed !== null && parsed > 0 ? parsed : TOTAL_DDR5_GIB;
@@ -713,7 +753,8 @@ export function createMultitaskGovernor({
     history.length = 0;
   }
 
-  function evaluate(input = {}) {
+  function evaluate(rawInput = {}) {
+    const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const nowMs = input.nowMs !== undefined ? Number(input.nowMs) : Number(nowFn());
     if (!Number.isFinite(nowMs)) {
       throw new RangeError('nowMs must be a finite number');
@@ -793,8 +834,16 @@ export function createMultitaskGovernor({
       for (const act of degradation.actions) {
         actions.push(act);
         if (act.action === 'release_idle_voice_ocr' && act.targetId !== null) {
+          if (!releasedWorkerIds.has(act.targetId) && releasedWorkerIds.size >= safeMaxTracked) {
+            const oldestWorker = releasedWorkerIds.values().next().value;
+            releasedWorkerIds.delete(oldestWorker);
+          }
           releasedWorkerIds.add(act.targetId);
         } else if (act.action === 'evict_inactive_slot_to_strata_snap' && act.targetId !== null) {
+          if (!offloadedSlots.has(act.targetId) && offloadedSlots.size >= safeMaxTracked) {
+            const oldestSlot = offloadedSlots.keys().next().value;
+            offloadedSlots.delete(oldestSlot);
+          }
           offloadedSlots.set(act.targetId, act.snapPath);
         } else if (act.action === 'propose_kv_format_switch') {
           kvSwitchProposed = true;

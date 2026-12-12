@@ -29,6 +29,7 @@
 //        - Top-1 confidence gate (STRATA_SPEC_PROB_GATE=top) for tau > 0.
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -109,14 +110,44 @@ inline GuardrailStatus check_guardrails(float tau = 0.0f) noexcept {
     st.guardrails_ok = true;
 
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    struct DeviceCapsCache {
+        std::atomic<uint8_t> state{0};  // 0=uninit, 1=populating, 2=valid, 3=failed
+        bool wave32_ok = false;
+        bool gfx1101_ok = false;
+    };
+    static DeviceCapsCache dev_cache[64];
     int dev = 0;
-    hipDeviceProp_t prop{};
-    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
         st.reason = "hipGetDeviceProperties failed";
         return st;
     }
-    st.wave32_ok = (prop.warpSize == 32);
-    st.gfx1101_ok = (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0);
+    DeviceCapsCache& ce = dev_cache[dev];
+    uint8_t cs = ce.state.load(std::memory_order_acquire);
+    if (cs == 0u) {
+        uint8_t expected = 0u;
+        if (ce.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+                ce.wave32_ok = (prop.warpSize == 32);
+                ce.gfx1101_ok = (std::strncmp(prop.gcnArchName, "gfx1101", 7) == 0);
+                ce.state.store(2u, std::memory_order_release);
+                cs = 2u;
+            } else {
+                ce.state.store(3u, std::memory_order_release);
+                cs = 3u;
+            }
+        } else {
+            while ((cs = ce.state.load(std::memory_order_acquire)) == 1u) {}
+        }
+    } else if (cs == 1u) {
+        while ((cs = ce.state.load(std::memory_order_acquire)) == 1u) {}
+    }
+    if (cs != 2u) {
+        st.reason = "hipGetDeviceProperties failed";
+        return st;
+    }
+    st.wave32_ok = ce.wave32_ok;
+    st.gfx1101_ok = ce.gfx1101_ok;
     if (!st.wave32_ok) {
         st.reason = "device is not Wave32";
         return st;
@@ -236,61 +267,74 @@ __device__ __forceinline__ void gfx11_lds_barrier() {
 #endif
 }
 
-__device__ __forceinline__ float w32_sum_f32(float v) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
-    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
-    return v;
+template <int O>
+__device__ __forceinline__ int w32_shfl_xor_i32(int v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
 #else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-    return v;
+    return __shfl_xor(v, O, 32);
 #endif
+}
+
+template <int O>
+__device__ __forceinline__ float w32_shfl_xor_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    return __int_as_float(w32_shfl_xor_i32<O>(__float_as_int(v)));
+#else
+    return __shfl_xor(v, O, 32);
+#endif
+}
+
+__device__ __forceinline__ float w32_sum_f32(float v) {
+    v += w32_shfl_xor_f32<16>(v);
+    v += w32_shfl_xor_f32<8>(v);
+    v += w32_shfl_xor_f32<4>(v);
+    v += w32_shfl_xor_f32<2>(v);
+    v += w32_shfl_xor_f32<1>(v);
+    return v;
 }
 
 __device__ __forceinline__ float w32_max_f32(float v) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
-    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
+    v = fmaxf(v, w32_shfl_xor_f32<16>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<8>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<4>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<2>(v));
+    v = fmaxf(v, w32_shfl_xor_f32<1>(v));
     return v;
-#else
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
-    return v;
-#endif
 }
 
-// Exact FP64 Wave32 reduction via lo/hi 32-bit shuffles (portable across all ROCm LLVM versions).
+// Exact FP64 Wave32 reduction via lo/hi 32-bit DPP (or __shfl_xor fallback).
 __device__ __forceinline__ double w32_sum_f64(double v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const int lo = __shfl_xor(__double2loint(v), o, 32);
-        const int hi = __shfl_xor(__double2hiint(v), o, 32);
+    auto step = [&](auto tag) {
+        constexpr int O = decltype(tag)::value;
+        const int lo = w32_shfl_xor_i32<O>(__double2loint(v));
+        const int hi = w32_shfl_xor_i32<O>(__double2hiint(v));
         v += __hiloint2double(hi, lo);
-    }
+    };
+    step(std::integral_constant<int, 16>{});
+    step(std::integral_constant<int, 8>{});
+    step(std::integral_constant<int, 4>{});
+    step(std::integral_constant<int, 2>{});
+    step(std::integral_constant<int, 1>{});
     return v;
 }
 
 __device__ __forceinline__ void w32_argmax_reduce(float& val, int32_t& idx) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float   ov = __shfl_xor(val, o, 32);
-        const int32_t oi = __shfl_xor(idx, o, 32);
+    auto step = [&](auto tag) {
+        constexpr int O = decltype(tag)::value;
+        const float   ov = w32_shfl_xor_f32<O>(val);
+        const int32_t oi = static_cast<int32_t>(w32_shfl_xor_i32<O>(static_cast<int>(idx)));
         if (ov > val || (ov == val && oi < idx)) {
             val = ov;
             idx = oi;
         }
-    }
+    };
+    step(std::integral_constant<int, 16>{});
+    step(std::integral_constant<int, 8>{});
+    step(std::integral_constant<int, 4>{});
+    step(std::integral_constant<int, 2>{});
+    step(std::integral_constant<int, 1>{});
 }
 
 __device__ __forceinline__ int ld_u16_pair_as_i32(const void* ptr, int i32) {
@@ -460,7 +504,7 @@ verify_mmvq_q4k_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
             if (r0_ok) run_row(wr0, acc0);
             if (r1_ok) run_row(wr1, acc1);
         }
-        gfx11_lds_barrier();
+        if (sb0 + 2 < n_sb) gfx11_lds_barrier();
     }
 
 #pragma unroll
@@ -535,7 +579,7 @@ verify_mmvq_q80_w32_kernel(const uint8_t* __restrict__ W, std::size_t row_bytes,
             if (r0_ok) run_row(wr0, acc0);
             if (r1_ok) run_row(wr1, acc1);
         }
-        gfx11_lds_barrier();
+        if (b0 + 8 < xb) gfx11_lds_barrier();
     }
 
 #pragma unroll
@@ -605,7 +649,7 @@ verify_mmvq_s8k_packed_w32_kernel(const int8_t* __restrict__ q, const float* __r
         };
         if (r0_ok) run_row(row0, acc0);
         if (r1_ok) run_row(row0 + 1, acc1);
-        gfx11_lds_barrier();
+        if (sb + 1 < n_sb) gfx11_lds_barrier();
     }
 
 #pragma unroll
@@ -690,7 +734,7 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
         };
         if (r0_ok) run_row(row0, acc0);
         if (r1_ok) run_row(row0 + 1, acc1);
-        gfx11_lds_barrier();
+        if (sb + 1 < n_sb) gfx11_lds_barrier();
     }
 
 #pragma unroll
@@ -704,379 +748,8 @@ verify_mmvq_s4k_strata_w32_kernel(const uint8_t* __restrict__ W,
     }
 }
 
-// ============================================================================
-// 6. Wave32 Exact Rejection Sampler (Delta-KLD = 0.0, Greedy & Stochastic)
-// ============================================================================
-
-// Mode A: Fused Greedy Verify (temp <= 0) — 1 single-block launch for all N=2..5 rows.
-// Bit-identical tie-breaking to q4_mtp.cu (lowest vocab id wins on equal logit).
-__global__ void __launch_bounds__(512)
-verify_greedy_fused_w32_kernel(const float* __restrict__ logits,
-                               const int32_t* __restrict__ win_ids,
-                               int N, int V, bool compute_top1_conf,
-                               SpecVerifyResult* __restrict__ out) {
-    __shared__ float   sh_val[16];
-    __shared__ int32_t sh_idx[16];
-    __shared__ double  sh_sum[16];
-    __shared__ int32_t sh_am[kMaxSmallBatchN];
-    __shared__ float   sh_conf[kMaxSmallBatchN];
-
-    const int tid  = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int V4   = V >> 2;
-
-    for (int r = 0; r < N; ++r) {
-        const float* row = logits + static_cast<std::size_t>(r) * V;
-        const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
-        float   best_v = -3.402823466e38f;
-        int32_t best_i = 0;
-
-        if (aligned16) {
-            const float4* row4 = reinterpret_cast<const float4*>(row);
-            for (int i4 = tid; i4 < V4; i4 += 512) {
-                const float4 v = row4[i4];
-                const int32_t base = i4 << 2;
-                if (v.x > best_v || (v.x == best_v && base + 0 < best_i)) { best_v = v.x; best_i = base + 0; }
-                if (v.y > best_v || (v.y == best_v && base + 1 < best_i)) { best_v = v.y; best_i = base + 1; }
-                if (v.z > best_v || (v.z == best_v && base + 2 < best_i)) { best_v = v.z; best_i = base + 2; }
-                if (v.w > best_v || (v.w == best_v && base + 3 < best_i)) { best_v = v.w; best_i = base + 3; }
-            }
-            for (int i = (V4 << 2) + tid; i < V; i += 512) {
-                const float x = row[i];
-                if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
-            }
-        } else {
-            for (int i = tid; i < V; i += 512) {
-                const float x = row[i];
-                if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
-            }
-        }
-
-        w32_argmax_reduce(best_v, best_i);
-        if (lane == 0) { sh_val[warp] = best_v; sh_idx[warp] = best_i; }
-        gfx11_lds_barrier();
-
-        if (tid < 32) {
-            float   v = (tid < 16) ? sh_val[tid] : -3.402823466e38f;
-            int32_t i = (tid < 16) ? sh_idx[tid] : 0x7FFFFFFF;
-            w32_argmax_reduce(v, i);
-            if (tid == 0) { sh_val[0] = v; sh_am[r] = i; }
-        }
-        gfx11_lds_barrier();
-
-        if (compute_top1_conf && r < N - 1) {
-            const float mx = sh_val[0];
-            double sum = 0.0;
-            for (int i = tid; i < V; i += 512) {
-                sum += exp(static_cast<double>(row[i]) - static_cast<double>(mx));
-            }
-            sum = w32_sum_f64(sum);
-            if (lane == 0) sh_sum[warp] = sum;
-            gfx11_lds_barrier();
-            if (tid < 32) {
-                double t = (tid < 16) ? sh_sum[tid] : 0.0;
-                t = w32_sum_f64(t);
-                if (tid == 0) sh_conf[r] = static_cast<float>(1.0 / t);
-            }
-            gfx11_lds_barrier();
-        }
-    }
-
-    if (tid == 0) {
-        int keep = 1;
-        int mask = 0;
-        while (keep < N && sh_am[keep - 1] == win_ids[keep]) {
-            mask |= (1 << (keep - 1));
-            ++keep;
-        }
-        out->keep          = keep;
-        out->next_tok      = sh_am[keep - 1];
-        out->accepted_mask = mask;
-        out->n_valid       = N;
-        for (int i = 0; i < kMaxSmallBatchN; ++i) {
-            out->argmax_ids[i]  = (i < N) ? sh_am[i] : 0;
-            out->refresh_ids[i] = (i < keep - 1) ? win_ids[i + 1]
-                                : ((i == keep - 1) ? sh_am[keep - 1] : 0);
-        }
-        for (int i = 0; i < 4; ++i) {
-            out->top1_conf[i] = (compute_top1_conf && i < N - 1) ? sh_conf[i] : 1.0f;
-        }
-    }
-}
-
-// Mode B: Exact Stochastic Rejection Sampler (Delta-KLD = 0.0) in 1 single-block launch.
-// Supports:
-//   - Point-mass greedy drafts (draft_probs == nullptr => q_j(d_j) = 1.0, exact match to q4_mtp.cu)
-//   - General draft distributions (draft_probs != nullptr => q_j(v) for v in [0..V), row-major)
-//   - Full-vocab exact FP64 softmax (when top_k <= 0 && top_p >= 1 && min_p <= 0)
-//   - Exact top-K (<= 64) + min-P + top-P FP64 truncation (identical tie rules to q4_mtp.cu::make_dist)
-__global__ void __launch_bounds__(512)
-verify_stochastic_exact_w32_kernel(const float* __restrict__ target_logits,
-                                   const float* __restrict__ draft_probs,  // nullptr => point-mass
-                                   const int32_t* __restrict__ win_ids,
-                                   int N, int V, SpecSampleParams sp,
-                                   SpecVerifyResult* __restrict__ out) {
-    __shared__ float   sh_max[16];
-    __shared__ double  sh_sum[16];
-    __shared__ int32_t sh_top_id[kMaxTopK];
-    __shared__ float   sh_top_val[kMaxTopK];
-    __shared__ double  sh_top_pr[kMaxTopK];
-    __shared__ int32_t sh_cut;
-    __shared__ int32_t sh_keep;
-    __shared__ int32_t sh_next_tok;
-    __shared__ int32_t sh_mask;
-    __shared__ int32_t sh_done;
-
-    const int tid  = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const double inv_t = 1.0 / static_cast<double>(sp.temperature);
-    const bool use_filtered_topk = (sp.top_k > 0 || sp.top_p < 1.0f || sp.min_p > 0.0f);
-    const int K_cap = (sp.top_k > 0 && sp.top_k < kMaxTopK) ? sp.top_k : kMaxTopK;
-
-    if (tid == 0) {
-        sh_keep     = 1;
-        sh_next_tok = -1;
-        sh_mask     = 0;
-        sh_done     = 0;
-    }
-    gfx11_lds_barrier();
-
-    const int K_drafts = N - 1;
-
-    // Helper: compute exact row max in sh_max[0]
-    auto reduce_row_max = [&](const float* row) {
-        float mx = -3.402823466e38f;
-        for (int i = tid; i < V; i += 512) mx = fmaxf(mx, row[i]);
-        mx = w32_max_f32(mx);
-        if (lane == 0) sh_max[warp] = mx;
-        gfx11_lds_barrier();
-        if (tid < 32) {
-            float v = (tid < 16) ? sh_max[tid] : -3.402823466e38f;
-            v = w32_max_f32(v);
-            if (tid == 0) sh_max[0] = v;
-        }
-        gfx11_lds_barrier();
-    };
-
-    // Helper: exact top-K (<=64) extraction + min_p/top_p normalization in FP64
-    // (iterative parallel argmax for K <= 64 guarantees exact tie-breaking with zero overflow)
-    auto build_exact_topk_dist = [&](const float* row) {
-        if (tid == 0) sh_cut = 0;
-        gfx11_lds_barrier();
-        const int actual_k = (K_cap < V) ? K_cap : V;
-        for (int rank = 0; rank < actual_k; ++rank) {
-            float   best_v = -3.402823466e38f;
-            int32_t best_i = 0x7FFFFFFF;
-            for (int i = tid; i < V; i += 512) {
-                bool taken = false;
-                for (int prev = 0; prev < rank; ++prev) {
-                    if (sh_top_id[prev] == i) { taken = true; break; }
-                }
-                if (taken) continue;
-                const float x = row[i];
-                if (x > best_v || (x == best_v && i < best_i)) { best_v = x; best_i = i; }
-            }
-            w32_argmax_reduce(best_v, best_i);
-            if (lane == 0) { sh_max[warp] = best_v; sh_sum[warp] = static_cast<double>(best_i); }
-            gfx11_lds_barrier();
-            if (tid < 32) {
-                float   v = (tid < 16) ? sh_max[tid] : -3.402823466e38f;
-                int32_t i = (tid < 16) ? static_cast<int32_t>(sh_sum[tid]) : 0x7FFFFFFF;
-                w32_argmax_reduce(v, i);
-                if (tid == 0) { sh_top_val[rank] = v; sh_top_id[rank] = i; }
-            }
-            gfx11_lds_barrier();
-        }
-        if (tid == 0) {
-            double z = 0.0;
-            const double v0 = static_cast<double>(sh_top_val[0]);
-            for (int i = 0; i < actual_k; ++i) {
-                sh_top_pr[i] = exp((static_cast<double>(sh_top_val[i]) - v0) * inv_t);
-                z += sh_top_pr[i];
-            }
-            int cut = actual_k;
-            if (sp.min_p > 0.0f) {
-                int c2 = 1;
-                while (c2 < actual_k && sh_top_pr[c2] >= static_cast<double>(sp.min_p)) ++c2;
-                if (c2 < cut) cut = c2;
-            }
-            if (sp.top_p < 1.0f) {
-                double acc = 0.0;
-                for (int i = 0; i < cut; ++i) {
-                    acc += sh_top_pr[i] / z;
-                    if (acc >= static_cast<double>(sp.top_p)) { cut = i + 1; break; }
-                }
-            }
-            double zc = 0.0;
-            for (int i = 0; i < cut; ++i) zc += sh_top_pr[i];
-            for (int i = 0; i < cut; ++i) sh_top_pr[i] /= zc;
-            sh_cut = cut;
-        }
-        gfx11_lds_barrier();
-    };
-
-    // Helper: full-vocab exact FP64 softmax partition sum Z in sh_sum[0]
-    auto reduce_full_softmax_z = [&](const float* row, double mx) {
-        double s = 0.0;
-        for (int i = tid; i < V; i += 512) {
-            s += exp((static_cast<double>(row[i]) - mx) * inv_t);
-        }
-        s = w32_sum_f64(s);
-        if (lane == 0) sh_sum[warp] = s;
-        gfx11_lds_barrier();
-        if (tid < 32) {
-            double t = (tid < 16) ? sh_sum[tid] : 0.0;
-            t = w32_sum_f64(t);
-            if (tid == 0) sh_sum[0] = t;
-        }
-        gfx11_lds_barrier();
-    };
-
-    // Exact full-vocab residual/bonus draw on thread 0 (only executed ONCE per round: on first
-    // rejection or on bonus row; zero extra launches, exact FP64 CDF, Delta-KLD = 0.0).
-    auto draw_full_vocab_exact = [&](const float* row, double mx, double Z,
-                                     const float* q_row, int32_t skip_id,
-                                     double u_draw) -> int32_t {
-        double res_z = 0.0;
-        for (int i = 0; i < V; ++i) {
-            if (i == skip_id && q_row == nullptr) continue;
-            const double pv = exp((static_cast<double>(row[i]) - mx) * inv_t) / Z;
-            const double qv = (q_row != nullptr) ? static_cast<double>(q_row[i]) : 0.0;
-            const double diff = pv - qv;
-            if (diff > 0.0) res_z += diff;
-        }
-        if (res_z <= 0.0) return (skip_id >= 0 && skip_id < V) ? skip_id : 0;
-        double r = u_draw * res_z;
-        int32_t last = 0;
-        for (int i = 0; i < V; ++i) {
-            if (i == skip_id && q_row == nullptr) continue;
-            const double pv = exp((static_cast<double>(row[i]) - mx) * inv_t) / Z;
-            const double qv = (q_row != nullptr) ? static_cast<double>(q_row[i]) : 0.0;
-            const double diff = pv - qv;
-            if (diff <= 0.0) continue;
-            last = i;
-            r -= diff;
-            if (r <= 0.0) return i;
-        }
-        return last;
-    };
-
-    // Main rejection loop over K_drafts = N - 1 positions
-    for (int j = 0; j < K_drafts; ++j) {
-        if (sh_done) break;
-        const float* row   = target_logits + static_cast<std::size_t>(j) * V;
-        const float* q_row = draft_probs ? (draft_probs + static_cast<std::size_t>(j) * V) : nullptr;
-        const int32_t d    = win_ids[1 + j];
-
-        if (use_filtered_topk) {
-            build_exact_topk_dist(row);
-            if (tid == 0) {
-                const int cut = sh_cut;
-                double p_d = 0.0;
-                for (int i = 0; i < cut; ++i) {
-                    if (sh_top_id[i] == d) { p_d = sh_top_pr[i]; break; }
-                }
-                const double q_d = q_row ? static_cast<double>(q_row[d]) : 1.0;
-                const double alpha = (q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
-                const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));
-                if (u_acc < alpha) {
-                    sh_mask |= (1 << j);
-                    sh_keep += 1;
-                } else {
-                    const double u_res = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j + 1));
-                    double z_res = 0.0;
-                    for (int i = 0; i < cut; ++i) {
-                        const int32_t vid = sh_top_id[i];
-                        const double qv = q_row ? static_cast<double>(q_row[vid]) : ((vid == d) ? 1.0 : 0.0);
-                        const double diff = sh_top_pr[i] - qv;
-                        if (diff > 0.0) z_res += diff;
-                    }
-                    int32_t picked = sh_top_id[0];
-                    if (z_res > 0.0) {
-                        double r = u_res * z_res;
-                        for (int i = 0; i < cut; ++i) {
-                            const int32_t vid = sh_top_id[i];
-                            const double qv = q_row ? static_cast<double>(q_row[vid]) : ((vid == d) ? 1.0 : 0.0);
-                            const double diff = sh_top_pr[i] - qv;
-                            if (diff <= 0.0) continue;
-                            picked = vid;
-                            r -= diff;
-                            if (r <= 0.0) break;
-                        }
-                    }
-                    sh_next_tok = picked;
-                    sh_done     = 1;
-                }
-            }
-            gfx11_lds_barrier();
-        } else {
-            reduce_row_max(row);
-            const double mx = static_cast<double>(sh_max[0]);
-            reduce_full_softmax_z(row, mx);
-            if (tid == 0) {
-                const double Z   = sh_sum[0];
-                const double p_d = exp((static_cast<double>(row[d]) - mx) * inv_t) / Z;
-                const double q_d = q_row ? static_cast<double>(q_row[d]) : 1.0;
-                const double alpha = (q_d > 0.0) ? ((p_d < q_d) ? (p_d / q_d) : 1.0) : 0.0;
-                const double u_acc = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j));
-                if (u_acc < alpha) {
-                    sh_mask |= (1 << j);
-                    sh_keep += 1;
-                } else {
-                    const double u_res = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * j + 1));
-                    sh_next_tok = draw_full_vocab_exact(row, mx, Z, q_row, d, u_res);
-                    sh_done     = 1;
-                }
-            }
-            gfx11_lds_barrier();
-        }
-    }
-
-    // All K drafts accepted -> sample exact bonus token from row N - 1
-    if (!sh_done) {
-        const float* bonus_row = target_logits + static_cast<std::size_t>(K_drafts) * V;
-        if (use_filtered_topk) {
-            build_exact_topk_dist(bonus_row);
-            if (tid == 0) {
-                const int cut = sh_cut;
-                const double u_b = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * K_drafts));
-                double r = u_b;
-                int32_t picked = sh_top_id[0];
-                for (int i = 0; i < cut; ++i) {
-                    picked = sh_top_id[i];
-                    r -= sh_top_pr[i];
-                    if (r <= 0.0) break;
-                }
-                sh_next_tok = picked;
-            }
-        } else {
-            reduce_row_max(bonus_row);
-            const double mx = static_cast<double>(sh_max[0]);
-            reduce_full_softmax_z(bonus_row, mx);
-            if (tid == 0) {
-                const double u_b = uniform_u01(sp.seed, sp.round_idx, static_cast<uint64_t>(2 * K_drafts));
-                sh_next_tok = draw_full_vocab_exact(bonus_row, mx, sh_sum[0], nullptr, -1, u_b);
-            }
-        }
-        gfx11_lds_barrier();
-    }
-
-    if (tid == 0) {
-        const int keep = sh_keep;
-        out->keep          = keep;
-        out->next_tok      = sh_next_tok;
-        out->accepted_mask = sh_mask;
-        out->n_valid       = N;
-        for (int i = 0; i < kMaxSmallBatchN; ++i) {
-            out->argmax_ids[i]  = (i < keep - 1) ? win_ids[i + 1]
-                                : ((i == keep - 1) ? sh_next_tok : 0);
-            out->refresh_ids[i] = out->argmax_ids[i];
-        }
-        for (int i = 0; i < 4; ++i) out->top1_conf[i] = 1.0f;
-    }
-}
+// Section 6 (Wave32 Exact Rejection Sampler kernels) split into companion header to stay <= 52 KB.
+#include "gfx1101_spec_verify_smallbatch_sampler.cuh"
 
 }  // namespace detail
 

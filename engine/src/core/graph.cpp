@@ -22,8 +22,11 @@ bool hip_graph_blocked(std::string& err) {
     err = "HIP graphs are strictly disabled on Windows 11 ROCm 10 (STRATA_HIP_GRAPH=0)";
     return true;
 #else
-    const char* v = std::getenv("STRATA_HIP_GRAPH");
-    if (v != nullptr && v[0] == '0' && v[1] == '\0') {
+    static const bool disabled = [] {
+        const char* v = std::getenv("STRATA_HIP_GRAPH");
+        return v != nullptr && v[0] == '0' && v[1] == '\0';
+    }();
+    if (disabled) {
         err = "HIP graph capture/launch is disabled by STRATA_HIP_GRAPH=0";
         return true;
     }
