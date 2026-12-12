@@ -22,6 +22,7 @@
 #include "mix_auto_sam.hpp"
 #include "mix_mtp_drafter.hpp"
 #include "mix_track1_4_runtime_facade.hpp"
+#include "strata/core/entropy_adaptive_spec_depth.hpp"
 #include "mix_spec_prob.hpp"
 #include "mix_l2_pf.hpp"
 
@@ -826,6 +827,16 @@ int main(int argc, char** argv) {
     long spec_k_hist[5] = {};
     int cur_k = spec_k;
     float ema_acc = 0.65f;
+    const bool use_entropy_spec = (spec_auto && strata::core::entropy_spec_depth_enabled());
+    strata::core::EntropyAdaptiveSpecConfig entropy_spec_cfg{};
+    entropy_spec_cfg.min_depth = 1u;
+    entropy_spec_cfg.max_depth = 4u;
+    entropy_spec_cfg.min_beam_width = 1u;
+    entropy_spec_cfg.max_beam_width = 1u;
+    entropy_spec_cfg.verify_base_latency_us = 15500.0;
+    entropy_spec_cfg.draft_step_latency_us = 1800.0;
+    entropy_spec_cfg.verify_node_latency_us = 1400.0;
+    strata::core::EntropyAdaptiveSpecController entropy_spec_ctrl(entropy_spec_cfg);
 
     const bool use_autosam = (enable_spec && getenv_int("STRATA_MTP_AUTOSAM", 0) != 0);
     strata::mix::AutoSamMatcher autosam;
@@ -967,20 +978,37 @@ int main(int argc, char** argv) {
             if (stopped) break;
 
             if (spec_auto) {
-                const float r = static_cast<float>(keep - 1) / static_cast<float>(std::max(1, active_k));
-                ema_acc = 0.78f * ema_acc + 0.22f * r;
-                if (cur_k == 1 && ema_acc > 0.74f) {
-                    cur_k = 2;
-                } else if (cur_k == 2 && ema_acc > 0.78f) {
-                    cur_k = 3;
-                } else if (cur_k == 3 && ema_acc > 0.92f) {
-                    cur_k = 4;
-                } else if (cur_k == 2 && ema_acc < 0.56f) {
-                    cur_k = 1;
-                } else if (cur_k == 3 && ema_acc < 0.66f) {
-                    cur_k = 2;
-                } else if (cur_k == 4 && ema_acc < 0.84f) {
-                    cur_k = 3;
+                if (use_entropy_spec) {
+                    const std::uint32_t d_cnt = static_cast<std::uint32_t>(std::max(1, active_k));
+                    const std::uint32_t a_cnt = static_cast<std::uint32_t>(std::max(0, keep - 1));
+                    entropy_spec_ctrl.record_verify_outcome(d_cnt, a_cnt);
+                    const double ema_p = entropy_spec_ctrl.ema_acceptance_rate();
+                    strata::core::DraftLogitEntropyMetrics m{};
+                    m.valid = true;
+                    m.status = strata::core::EntropySpecNumericStatus::Ok;
+                    m.normalized_entropy = std::clamp(1.0 - ema_p, 0.01, 0.99);
+                    m.shannon_entropy = m.normalized_entropy * 3.0;
+                    m.top1_prob = std::clamp(ema_p, 0.05, 0.99);
+                    m.top2_prob = std::clamp((1.0 - ema_p) * 0.5, 0.0, 0.45);
+                    m.top1_top2_margin = std::max(0.0, m.top1_prob - m.top2_prob);
+                    const auto plan = entropy_spec_ctrl.plan_step(m);
+                    cur_k = std::clamp(static_cast<int>(plan.target_depth), 1, 4);
+                } else {
+                    const float r = static_cast<float>(keep - 1) / static_cast<float>(std::max(1, active_k));
+                    ema_acc = 0.78f * ema_acc + 0.22f * r;
+                    if (cur_k == 1 && ema_acc > 0.74f) {
+                        cur_k = 2;
+                    } else if (cur_k == 2 && ema_acc > 0.78f) {
+                        cur_k = 3;
+                    } else if (cur_k == 3 && ema_acc > 0.92f) {
+                        cur_k = 4;
+                    } else if (cur_k == 2 && ema_acc < 0.56f) {
+                        cur_k = 1;
+                    } else if (cur_k == 3 && ema_acc < 0.66f) {
+                        cur_k = 2;
+                    } else if (cur_k == 4 && ema_acc < 0.84f) {
+                        cur_k = 3;
+                    }
                 }
             }
 
