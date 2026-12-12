@@ -2,8 +2,9 @@
 # ==============================================================================
 # Strata RX 7800 XT (gfx1101 / ROCm 10.2) — One-Shot Detailed Benchmark Runner
 # Runs ALL unmeasured real-hardware optimization suites (single primary model,
-# ~30-45 min standard run) + ALL 62-module C++20 unit tests & wiring inventory +
-# Desktop UI/Telemetry checks, and writes ONE detailed agy-ready report:
+# with thermal cooldown + live sysfs GPU telemetry per stage for accurate A/B) +
+# ALL 62-module C++20 unit tests & wiring callsite audit + Desktop UI/Telemetry
+# checks, and writes ONE detailed agy-ready report:
 #   bench_results/AGY_LATEST_UNMEASURED_BENCH_REPORT.md
 #
 # Usage:
@@ -27,7 +28,9 @@ RUN_BUILD=0
 QUICK_MODE=0
 INCLUDE_SUSTAINED=0
 SKIP_CPP_TESTS=0
-STAGE_TIMEOUT_SEC="${STRATA_BENCH_STAGE_TIMEOUT:-900}"
+STAGE_TIMEOUT_SEC="${STRATA_BENCH_STAGE_TIMEOUT:-1800}"
+COOLDOWN_MAX_SEC="${STRATA_BENCH_COOLDOWN_SEC:-20}"
+COOLDOWN_TARGET_TMEM_C="${STRATA_BENCH_COOLDOWN_TMEM_C:-82}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -60,11 +63,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --timeout)
-      STAGE_TIMEOUT_SEC="${2:-900}"
+      STAGE_TIMEOUT_SEC="${2:-1800}"
       shift 2
       ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -97,6 +100,74 @@ detect_strata_bin() {
     fi
   done
   return 1
+}
+
+# --- Auto-detect RX 7800 XT (AMD 0x1002 / 0x747e) sysfs device dir ---
+detect_rx7800xt_sysfs() {
+  local card dev ven did
+  for card in /sys/class/drm/card[0-9]*; do
+    dev="$card/device"
+    [[ -r "$dev/vendor" && -r "$dev/device" ]] || continue
+    ven="$(tr -d '[:space:]' < "$dev/vendor" 2>/dev/null || true)"
+    did="$(tr -d '[:space:]' < "$dev/device" 2>/dev/null || true)"
+    if [[ "$ven" == "0x1002" && "$did" == "0x747e" ]]; then
+      echo "$dev"
+      return 0
+    fi
+  done
+  return 1
+}
+
+RX7800XT_SYSFS="$(detect_rx7800xt_sysfs || true)"
+
+read_sysfs_gpu_trio() {
+  # Prints: "<vram_mib>|<tmem_c>|<power_w>"
+  if [[ -z "$RX7800XT_SYSFS" ]]; then
+    echo "—|—|—"
+    return 0
+  fi
+  local vram_b vram_mib="—" tmem_c="—" pwr_w="—" hwmon
+  if [[ -r "$RX7800XT_SYSFS/mem_info_vram_used" ]]; then
+    vram_b="$(cat "$RX7800XT_SYSFS/mem_info_vram_used" 2>/dev/null || echo 0)"
+    vram_mib="$(awk -v b="$vram_b" 'BEGIN { printf "%.0f MiB", b / 1048576.0 }' 2>/dev/null || echo "—")"
+  fi
+  hwmon="$(ls -d "$RX7800XT_SYSFS"/hwmon/hwmon* 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$hwmon" ]]; then
+    if [[ -r "$hwmon/temp3_input" ]]; then
+      local tm_raw
+      tm_raw="$(cat "$hwmon/temp3_input" 2>/dev/null || echo 0)"
+      tmem_c="$(awk -v t="$tm_raw" 'BEGIN { printf "%.1f C", t / 1000.0 }' 2>/dev/null || echo "—")"
+    fi
+    if [[ -r "$hwmon/power1_average" ]]; then
+      local pw_raw
+      pw_raw="$(cat "$hwmon/power1_average" 2>/dev/null || echo 0)"
+      pwr_w="$(awk -v p="$pw_raw" 'BEGIN { printf "%.1f W", p / 1000000.0 }' 2>/dev/null || echo "—")"
+    elif [[ -r "$hwmon/power1_input" ]]; then
+      local pw_raw
+      pw_raw="$(cat "$hwmon/power1_input" 2>/dev/null || echo 0)"
+      pwr_w="$(awk -v p="$pw_raw" 'BEGIN { printf "%.1f W", p / 1000000.0 }' 2>/dev/null || echo "—")"
+    fi
+  fi
+  echo "${vram_mib}|${tmem_c}|${pwr_w}"
+}
+
+thermal_cooldown_if_hot() {
+  [[ -z "$RX7800XT_SYSFS" ]] && return 0
+  local hwmon tm_raw tm_c waited=0
+  hwmon="$(ls -d "$RX7800XT_SYSFS"/hwmon/hwmon* 2>/dev/null | head -n 1 || true)"
+  [[ -n "$hwmon" && -r "$hwmon/temp3_input" ]] || return 0
+  while (( waited < COOLDOWN_MAX_SEC )); do
+    tm_raw="$(cat "$hwmon/temp3_input" 2>/dev/null || echo 0)"
+    tm_c="$(( tm_raw / 1000 ))"
+    if (( tm_c < COOLDOWN_TARGET_TMEM_C )); then
+      break
+    fi
+    if (( waited == 0 )); then
+      echo "[COOLDOWN] RX 7800 XT T_mem=${tm_c}C >= ${COOLDOWN_TARGET_TMEM_C}C; waiting up to ${COOLDOWN_MAX_SEC}s for accurate A/B..."
+    fi
+    sleep 2
+    waited=$(( waited + 2 ))
+  done
 }
 
 RUN_T0="$(date +%s)"
@@ -162,9 +233,9 @@ read_nvidia_snapshot() {
 }
 
 append_stage_jsonl() {
-  python3 - "$STAGES_JSONL" "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY'
+  python3 - "$STAGES_JSONL" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" <<'PY'
 import json, sys
-out, sid, label, status, dur, swap_delta, log_file, log_rel = sys.argv[1:9]
+out, sid, label, status, dur, swap_delta, log_file, log_rel, vram_end, tmem_end, pwr_end = sys.argv[1:12]
 with open(out, "a", encoding="utf-8") as f:
     f.write(json.dumps({
         "id": sid,
@@ -174,6 +245,9 @@ with open(out, "a", encoding="utf-8") as f:
         "swap_delta_mib": swap_delta,
         "log_file": log_file,
         "log_rel": log_rel,
+        "gpu_vram_end_mib": vram_end,
+        "gpu_tmem_end_c": tmem_end,
+        "gpu_power_end_w": pwr_end,
     }, ensure_ascii=False) + "\n")
 PY
 }
@@ -197,11 +271,15 @@ run_stage() {
 
   if [[ "$requires_model" -eq 1 && ( -z "$MODEL_PATH" || ! -e "$MODEL_PATH" ) ]]; then
     echo "[SKIP] Model path not set or missing (--model /path/to/model.gguf)"
-    append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no model)" "0s" "0.0" "" ""
+    append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no model)" "0s" "0.0" "" "" "—" "—" "—"
     return 0
   fi
 
-  local swap_before swap_after swap_delta t0 t1 dur rc status
+  if [[ "$requires_model" -eq 1 ]]; then
+    thermal_cooldown_if_hot
+  fi
+
+  local swap_before swap_after swap_delta t0 t1 dur rc status gpu_end vram_end tmem_end pwr_end
   swap_before="$(read_swap_used_mib)"
   t0="$(date +%s)"
 
@@ -217,6 +295,8 @@ run_stage() {
   dur="$((t1 - t0))s"
   swap_after="$(read_swap_used_mib)"
   swap_delta="$(awk -v a="$swap_after" -v b="$swap_before" 'BEGIN { printf "%.1f", (a - b) }' 2>/dev/null || echo "0.0")"
+  gpu_end="$(read_sysfs_gpu_trio)"
+  IFS='|' read -r vram_end tmem_end pwr_end <<< "$gpu_end"
 
   if [[ "$rc" -eq 0 ]]; then
     status="PASS"
@@ -226,8 +306,8 @@ run_stage() {
     status="FAIL(rc=$rc)"
   fi
 
-  echo "[RESULT $stage_id] $status in $dur (swap delta: ${swap_delta} MiB)"
-  append_stage_jsonl "$stage_id" "$stage_label" "$status" "$dur" "$swap_delta" "$log_file" "$log_rel"
+  echo "[RESULT $stage_id] $status in $dur (swap Δ=${swap_delta} MiB, VRAM=${vram_end}, T_mem=${tmem_end}, Power=${pwr_end})"
+  append_stage_jsonl "$stage_id" "$stage_label" "$status" "$dur" "$swap_delta" "$log_file" "$log_rel" "$vram_end" "$tmem_end" "$pwr_end"
 }
 
 run_script_if_exists() {
@@ -238,7 +318,7 @@ run_script_if_exists() {
   shift 4
 
   if [[ ! -f "$REPO_ROOT/$script_rel" ]]; then
-    append_stage_jsonl "$stage_id" "$stage_label" "SKIP (missing script)" "0s" "0.0" "" ""
+    append_stage_jsonl "$stage_id" "$stage_label" "SKIP (missing script)" "0s" "0.0" "" "" "—" "—" "—"
     return 0
   fi
 
@@ -264,7 +344,6 @@ skip_tests = int(sys.argv[4]) == 1
 core_dir = repo_root / "engine" / "include" / "strata" / "core"
 tests_dir = repo_root / "engine" / "tests"
 
-# Collect SOTA/Novel/Runtime headers via include closure from bridges + Wave 9 + sota_*
 seed_names = [
     "sota_common_primitives.hpp",
     "sota_runtime_orchestrator.hpp",
@@ -287,7 +366,6 @@ for p in sorted(core_dir.glob("sota_*.hpp")):
     if p not in queue:
         queue.append(p)
 
-# Also include any header that includes sota_common_primitives.hpp
 for p in sorted(core_dir.glob("*.hpp")):
     try:
         if "sota_common_primitives.hpp" in p.read_text(encoding="utf-8", errors="replace"):
@@ -393,14 +471,14 @@ if [[ "$QUICK_MODE" -eq 0 ]]; then
   run_script_if_exists "S6b" "Multi-Turn 20T Bench" "tools/BENCH-MULTITURN-20T-LINUX.sh" 1
   run_script_if_exists "S7"  "Japanese Quality Gate Bench" "tools/BENCH-JAPANESE-QUALITY-LINUX.sh" 1
 else
-  append_stage_jsonl "S6a-S7" "LongCtx / MultiTurn-20T / JA Quality" "SKIP (--quick)" "0s" "0.0" "" ""
+  append_stage_jsonl "S6a-S7" "LongCtx / MultiTurn-20T / JA Quality" "SKIP (--quick)" "0s" "0.0" "" "" "—" "—" "—"
 fi
 
 # Stage 8: Optional 10-Min Sustained Thermal/Power Run
 if [[ "$INCLUDE_SUSTAINED" -eq 1 ]]; then
   run_script_if_exists "S8" "Sustained 10-Min Thermal/Power Bench" "tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh" 1
 else
-  append_stage_jsonl "S8" "Sustained 10-Min Thermal/Power" "SKIP (opt-in)" "0s" "0.0" "" ""
+  append_stage_jsonl "S8" "Sustained 10-Min Thermal/Power" "SKIP (opt-in)" "0s" "0.0" "" "" "—" "—" "—"
 fi
 
 # Stage 9: Desktop Linux ROCm Telemetry Node Tests
