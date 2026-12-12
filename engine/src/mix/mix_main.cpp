@@ -2200,18 +2200,19 @@ struct MixRuntime {
                 }
 
                 // Router + grouped WMMA MoE
+                const int pf_top_k = runtime_top_k(il);
                 if (use_pf_wmma_router && n >= 64) {
                     strata::kernels::mix_f32_to_f16_f32(L.moe.gate, p_w_bf16, kNExp * kD, stream);
                     strata::kernels::mix_f32_to_f16_f32(p_x, p_x_bf16, n * kD, stream);
                     f16_gemm_pre(p_w_bf16, p_x_bf16, p_rlog, n, kNExp, kD);
                     strata::kernels::mix_router_topk_sg_f32(
-                        p_rlog, p_x, L.moe.sh_gate_w, p_sg, p_ridx, p_rw, n, kNExp, kD, kTopK, /*norm_topk=*/true, stream);
+                        p_rlog, p_x, L.moe.sh_gate_w, p_sg, p_ridx, p_rw, n, kNExp, kD, pf_top_k, /*norm_topk=*/true, stream);
                 } else {
                     strata::q4lite::gpu::router_fused(L.moe.gate, p_x, L.moe.sh_gate_w,
-                                                      kNExp, kD, kTopK, /*norm_topk=*/true, n,
+                                                      kNExp, kD, pf_top_k, /*norm_topk=*/true, n,
                                                       p_rlog, p_sg, p_ridx, p_rw, p_rctr, stream);
                 }
-                const int M_slots = n * kTopK;
+                const int M_slots = n * pf_top_k;
                 check_hip(hipMemcpyAsync(h_ridx_p, p_ridx, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyDeviceToHost, stream), "pf ridx D2H");
                 if (!use_pf_combine) {
                     check_hip(hipMemcpyAsync(h_rw_p, p_rw, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyDeviceToHost, stream), "pf rw D2H");
@@ -2228,7 +2229,7 @@ struct MixRuntime {
                 for (int s = 0; s < M_slots; ++s) {
                     const int e = h_ridx_p[s];
                     const int dst = exp_cur[e]++;
-                    h_gather_p[dst] = s / kTopK;
+                    h_gather_p[dst] = s / pf_top_k;
                     h_tok_slots_p[s] = dst;
                     if (!use_pf_combine) h_scatter_w_p[dst] = h_rw_p[s];
                     if (has_layer_lora) h_slot_eid_p[dst] = e;
@@ -2298,11 +2299,11 @@ struct MixRuntime {
                         L.d_down_table, p_tasks, n_tasks, p_x_bf16, p_dn_out, kD, kIMoe, kMadA, kMadB, stream);
                 }
                 if (pf_need_moe_dn) {
-                    apply_moe_down_lora(layer_loras[il], p_gu, p_slot_eid, p_dn_out, n, kTopK, stream);
+                    apply_moe_down_lora(layer_loras[il], p_gu, p_slot_eid, p_dn_out, n, pf_top_k, stream);
                 }
                 if (use_pf_combine) {
                     strata::kernels::mix_pf_moe_combine_hc_inject_f32(
-                        p_h, p_dn_out, p_tok_slots, p_rw, p_shy, p_sg, p_raw, n, kTopK, kHc, kD, stream);
+                        p_h, p_dn_out, p_tok_slots, p_rw, p_shy, p_sg, p_raw, n, pf_top_k, kHc, kD, stream);
                 } else {
                     strata::kernels::mix_scatter_add_weighted_f32(p_dn_out, p_gather, p_scatter_w, p_moe_out, M_slots, kD, stream);
                     strata::kernels::mix_moe_add_shared_hc_inject_batch_f32(p_h, p_moe_out, p_shy, p_sg, p_raw, n, kHc, kD, stream);
