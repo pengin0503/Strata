@@ -285,7 +285,7 @@ export function maskQuotes(text, quoted) {
  */
 export function isReadOnlyShell(command) {
   const text = String(command ?? '').trim();
-  if (!text || text.length > 600) return false;
+  if (!text || text.length > 600 || text.includes('\0')) return false;
   if (SAFE_VERSION.test(text)) return true;
   const quoted = [];
   const masked = maskQuotes(text, quoted);
@@ -322,7 +322,7 @@ export const WEB_REFUSAL = 'The person did not allow web access, so nothing was 
  */
 export function webDecision(exec, options = {}) {
   const tool = String(exec?.name ?? '');
-  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const args = exec?.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments) ? exec.arguments : {};
   if (tool === 'web_search') {
     const queries = Array.isArray(args.queries) ? args.queries : [args.query ?? args.q];
     const words = clip(queries.filter(q => typeof q === 'string' && q.trim()).join('; '), 160);
@@ -339,7 +339,7 @@ export function webDecision(exec, options = {}) {
  */
 export function manualDecision(exec, options = {}) {
   const tool = String(exec?.name ?? '');
-  const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+  const args = exec?.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments) ? exec.arguments : {};
   if (WEB_TOOLS.has(tool)) return webDecision(exec, options);
   if (READ_ONLY_TOOLS.has(tool)) return null;
   if (SHELL_TOOLS.has(tool)) {
@@ -405,13 +405,19 @@ export function planDecision(exec) {
 export const BLOCKED_REASON = 'This folder is blocked in Settings → Tools. Do not try to reach it another way; tell the person it is blocked.';
 /** A string as the matcher reads it: lower case, forward slashes, no doubled slashes, no "/./", "dir/../" folded once per level. */
 export function pathForm(text) {
-  let s = String(text).toLowerCase().replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/\.(?=\/|$)/g, '');
+  let s = String(text ?? '').replace(/\0/g, '').toLowerCase().replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/\.(?=\/|$)/g, '');
   for (let i = 0; i < 20 && /\/[^/]+\/\.\.(?=\/|$)/.test(s); i++) s = s.replace(/\/(?!\.\.\/)[^/]+\/\.\.(?=\/|$)/, '');
   return s;
 }
 const strings = (value, out = [], depth = 0) => {
+  if (out.length >= 512) return out;
   if (typeof value === 'string') out.push(value);
-  else if (value && typeof value === 'object' && depth < 6) for (const v of Object.values(value)) strings(v, out, depth + 1);
+  else if (value && typeof value === 'object' && depth < 6) {
+    for (const v of Object.values(value)) {
+      if (out.length >= 512) break;
+      strings(v, out, depth + 1);
+    }
+  }
   return out;
 };
 /** The blocked folder a call names, or null. A spelling matches at a word start and ends at the end, a slash, a quote, a space or a `;`. */
@@ -444,12 +450,14 @@ export function blockedDecision(exec, blocked) {
  *        `web.skipAsk`: the person's switch in Settings -> Tools, "search the web without asking" (off unless they turned it on)
  */
 export function apply(ctx, config = {}) {
-  const web = config.web ?? {};
+  const cfg = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
+  const web = cfg.web && typeof cfg.web === 'object' ? cfg.web : {};
   /** Chats (their first session) where the person said yes to the web. One yes holds for the rest of the chat. */
   const webAllowed = new Set();
   /** A question already on the screen for a chat, so two searches started together share one card. */
   const webAsking = new Map();
   const chatOf = (session, depth = 0) => {
+    if (!session || typeof session !== 'object') return '';
     const parentId = session.header?.parentSession;
     if (session.header?.origin === 'subagent' && parentId && depth < 6) {
       const parent = ctx.sessions.get(parentId);
@@ -463,6 +471,7 @@ export function apply(ctx, config = {}) {
     if (!question) {
       question = ctx.approval.request({ agent, toolName: exec.name, callId: exec.callId, reason: gate.reason, displayReason: { en: gate.reason }, signal: exec.signal });
       webAsking.set(chat, question);
+      if (webAsking.size > 256) webAsking.delete(webAsking.keys().next().value);
       const forget = () => { if (webAsking.get(chat) === question) webAsking.delete(chat); };
       question.then(forget, forget);
     }
@@ -474,6 +483,7 @@ export function apply(ctx, config = {}) {
 
   /** The preset a session is really working under: a child follows the chat that started it. */
   const effectivePreset = (session, depth = 0) => {
+    if (!session || typeof session !== 'object') return MANUAL_PRESET;
     const parentId = session.header?.parentSession;
     if (session.header?.origin === 'subagent' && parentId && depth < 6) {
       const parent = ctx.sessions.get(parentId);
@@ -485,7 +495,7 @@ export function apply(ctx, config = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec.agent;
     // Blocked folders hold in every mode, for every tool (run_code included) and for helpers, before anything else decides.
-    const blocked = blockedDecision(exec, config.blocked);
+    const blocked = blockedDecision(exec, cfg.blocked);
     if (blocked) return blocked;
     if (!agent || exec.name === 'run_code') return next();
     // Fail closed (T4): a session whose preset cannot be read (a reset in progress, a helper whose chat is gone) is treated as Manual, so

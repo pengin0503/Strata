@@ -129,7 +129,7 @@ Verifier::~Verifier() {
             if (kv.second) cudaGraphExecDestroy(kv.second);
     if (dc_arena_) cudaFree(dc_arena_);
     if (h_commitd_) cudaFreeHost(h_commitd_);
-    if (qcnt_) cudaFree(qcnt_);
+    qcnt_ = nullptr;   // carved in arena_
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
@@ -160,9 +160,9 @@ Verifier::~Verifier() {
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
-    if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+    hcount_d_ = nullptr;   // carved in arena_
+    // h_tok_..h_ymiss_ (17 staging buffers) are coalesced into one mapped allocation rooted at h_tok_.
+    void* hosts[] = {h_tok_, h_plan_, herr_h_, hdrop_h_, h_bal_, trace_h_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -274,12 +274,20 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     }
     if (bias != logit_bias_host_ && !bias.empty()) {
         const size_t bytes = bias.size() * sizeof(float);
-        if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
-            cudaMemcpy(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) {
             err = "cannot upload logit_bias"; return false;
         }
+        logit_bias_host_ = bias;
+        const cudaError_t ce = cs_ != nullptr
+            ? cudaMemcpyAsync(logit_bias_device_, logit_bias_host_.data(), bytes, cudaMemcpyHostToDevice, cs_)
+            : cudaMemcpy(logit_bias_device_, logit_bias_host_.data(), bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            logit_bias_host_.clear();
+            err = "cannot upload logit_bias"; return false;
+        }
+    } else {
+        logit_bias_host_ = bias;
     }
-    logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
 }
@@ -369,26 +377,53 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
-    // ---- mapped staging
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
-              mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
-              mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
-                     (void**) &m_nf_) &&
-              mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
-              mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
-              mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
-    if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+    // ---- mapped staging: coalesce all 17 staging buffers into one 64-byte cache-line-aligned allocation
+    // (saves 16 ROCm GPUVM mappings and keeps handshake flags on separate cache lines on Ryzen 7 9700X).
+    {
+        struct MappedBump {
+            uint8_t* h = nullptr;
+            uint8_t* m = nullptr;
+            size_t used = 0;
+            template <typename U> void take(size_t bytes, U*& hp, U*& mp) {
+                if (h != nullptr) {
+                    hp = reinterpret_cast<U*>(h + used);
+                    mp = reinterpret_cast<U*>(m + used);
+                }
+                used += (bytes + 63u) & ~size_t(63u);
+            }
+        };
+        auto carve_mapped = [&](MappedBump& mb) {
+            mb.take(T * 4, h_tok_, m_tok_);
+            mb.take(T * strata::kernels::kStepCount * 4, h_step_, m_step_);
+            mb.take(T * (NH + NKV + IQ) * 4, h_pos_, m_pos_);
+            mb.take((2 + T) * 4 + 16, h_commit_, m_commit_);
+            mb.take(T * N * 4, h_ple_, m_ple_);
+            mb.take(T * 4 + 16, h_out_, m_out_);
+            mb.take((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, h_nf_, m_nf_);
+            mb.take(T * N * 4, h_x_, m_x_);
+            mb.take(T * K * 4, h_ids_, m_ids_);
+            mb.take(T * K * 4, h_w_, m_w_);
+            mb.take(64, h_seq_, m_seq_);
+            mb.take(64, h_flag_, m_flag_);
+            mb.take(64, h_flagA_, m_flagA_);
+            mb.take(64, h_flagB_, m_flagB_);
+            mb.take(64, h_plan_err_, m_plan_err_);
+            mb.take(64, h_mk_stall_, m_mk_stall_);
+            mb.take(T * K * N * 4, h_ymiss_, m_ymiss_);
+        };
+        MappedBump mc;
+        carve_mapped(mc);
+        void* h_base = nullptr;
+        void* m_base = nullptr;
+        if (!mapped(mc.used, &h_base, &m_base)) {
+            err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint();
+            return false;
+        }
+        MappedBump mr;
+        mr.h = static_cast<uint8_t*>(h_base);
+        mr.m = static_cast<uint8_t*>(m_base);
+        carve_mapped(mr);
+    }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -515,7 +550,110 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
     }
-    // ---- the device arena: the same sequence counted, then carved
+    // ---- streams & events first so arena initialization and uploads run stream-asynchronously on cs_
+    auto make_stream = [&](cudaStream_t* s) -> cudaError_t {
+        return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+    };
+    bool copy_made = false;
+#if defined(STRATA_USE_HIP)
+    // engine-latency, STRATA_COPY_HIP_PRIO=1 (opt-in): the copy stream at high priority, so it gets a hardware queue of
+    // its own (ROCm hands queues out per priority).  Sharing one with the window's stream, --pcie-mode dma's copies and
+    // their host function queue behind the window's graph, which spins on the flag they raise (a timeout at layer 1).
+    {
+        static const bool cp = [] { const char* v = std::getenv("STRATA_COPY_HIP_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
+        int lo = 0, hi = 0;
+        if (cp && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
+            copy_made = hipStreamCreateWithPriority(&copy_, hipStreamNonBlocking, hi) == hipSuccess;
+        (void) cudaGetLastError();
+    }
+#endif
+    if (!copy_made && make_stream(&copy_) != cudaSuccess) {
+        err = "verify: copy stream create failed";
+        return false;
+    }
+    if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
+    else if (make_stream(&cs_) != cudaSuccess) cs_ = nullptr;
+    if (cs_ == nullptr || make_stream(&sh_cs_) != cudaSuccess) {
+        err = "verify: stream create failed";
+        return false;
+    }
+    if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "verify: event create failed";
+        return false;
+    }
+    {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.
+        static const bool df_br_env = [] { const char* v = std::getenv("STRATA_DF_BRANCH"); return v != nullptr && std::atoi(v) != 0; }();
+        df_branch_ = df_br_env;
+        if (df_branch_ && df_fork_ == nullptr) {
+            bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
+            for (int i = 0; i < 2 && okb; ++i)
+                okb = cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking) == cudaSuccess &&
+                      cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
+            if (!okb) { cudaGetLastError(); df_branch_ = false; }
+        }
+    }
+    if (g_side_mixer() > 0 &&
+        (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
+        err = "verify: the mixer branch's stream / events could not be created";
+        return false;
+    }
+
+    // ---- compute arena-resident optional feature flags before carving so all scratch buffers coalesce into arena_
+    static const bool prof_env = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    static const bool rs_env = [] { const char* rs = std::getenv("STRATA_ROUTE_STATS"); return rs != nullptr && rs[0] == '1'; }();
+    prof_on_ = prof_env;
+    rs_on_ = rs_env;
+    const size_t nrs = rs_on_ ? (size_t) 17 * (size_t) g.n_layers * 16 : 0;
+    const size_t np  = prof_on_ ? (size_t) g.n_layers * kProfPer + 4 : 0;
+
+    // Check whether 100% of experts across [lb_, le_) are resident in this stage's VRAM cache.
+    all_resident_ = false;
+    ar_off_ = false;
+    h_res_ = hits.h_res;
+    if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
+        strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
+    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
+        static const bool ar_env = [] { const char* v = std::getenv("STRATA_VERIFY_ALL_RESIDENT"); return v == nullptr || std::atoi(v) != 0; }();
+        if (ar_env) {
+            bool all_ok = true;
+            for (int64_t l = lb_; l < le_ && all_ok; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    if (hits.h_res[l * g.n_expert + e] < 0) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            all_resident_ = all_ok;
+            if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+            else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
+        } else
+            strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
+    }
+    // E-6: device-side planning / hit-group planning (read dynamically so tests can toggle env vars)
+    {
+        const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
+        if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
+        device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
+                       (device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) ||
+                        strata::core::is_zero_copy_moe_mailbox_enabled());
+        if (device_hits_) device_plan_ = false;
+    }
+    const bool need_hcount   = (hflag_out_d_ != nullptr && hcount_d_ == nullptr);
+    const bool need_qcnt     = (g_qfuse() || g_qfuse_hc());
+    const bool need_skip     = (all_resident_ || device_plan_ || device_hits_) && device_plan_;
+    const bool need_slot_off = (all_resident_ || device_plan_ || device_hits_) && hits.slot_off != nullptr && hits.n_slots > 0;
+
+    // ---- the device arena: the same sequence counted, then carved (coalescing all small scratch cudaMallocs)
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
@@ -559,6 +697,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+        if (need_hcount)   hcount_d_   = b.take<uint32_t>(16);
+        if (rs_on_)        rs_dev_     = b.take<unsigned long long>(nrs);
+        if (prof_on_)      prof_       = b.take<unsigned long long>(np);
+        if (need_qcnt)     qcnt_       = b.take<unsigned>((uint64_t) (g.n_embd / 32));
+        if (need_skip)     skip_       = b.take<uint32_t>(16);
+        if (need_slot_off) slot_off_d_ = b.take<unsigned long long>((uint64_t) hits.n_slots);
     };
     Bump count;
     carve(count);
@@ -566,11 +710,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
-    cudaMemset(arena_, 0, count.used);
-    if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
-        if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
-        cudaMemset(hcount_d_, 0, 64);
-        if (!mapped(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) { err = "verify: hand-off test word allocation failed"; return false; }
+    if (cudaMemsetAsync(arena_, 0, count.used, cs_) != cudaSuccess) {
+        err = "verify: the device arena memset failed";
+        return false;
+    }
+    Bump real;
+    real.base = (uint8_t*) arena_;
+    carve(real);
+    if (prof_on_) prof_h_.assign(np, 0);
+    if (need_hcount && !mapped(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) {
+        err = "verify: hand-off test word allocation failed";
+        return false;
     }
     if (hflag_in_d_ != nullptr && herr_h_ == nullptr &&
         !mapped(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
@@ -581,41 +731,31 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             trace_h_ = trace_m_ = nullptr;
             trace_n_ = 0;
         }
-#if defined(STRATA_USE_HIP)
         std::fprintf(stderr, "strata verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
                              "HSA_ENABLE_SDMA=%s GPU_MAX_HW_QUEUES=%s\n", g_coherent ? "explicit" : "default",
                      g_doorbell_store ? "stored" : "incremented", std::getenv("HIP_HOST_COHERENT") ? std::getenv("HIP_HOST_COHERENT") : "-",
                      std::getenv("HSA_ENABLE_SDMA") ? std::getenv("HSA_ENABLE_SDMA") : "-",
                      std::getenv("GPU_MAX_HW_QUEUES") ? std::getenv("GPU_MAX_HW_QUEUES") : "-");
-#else
-        std::fprintf(stderr, "strata verify trace (#649): on\n");
-#endif
     }
-    prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
-    if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
-        const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
-        if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
-            cudaMemset(rs_dev_, 0, nrs * 8);
-            rs_on_ = true;
-        } else {
-            rs_dev_ = nullptr;
-            cudaGetLastError();
-        }
-    }
-    if (prof_on_) {
-        const size_t np = (size_t) g.n_layers * kProfPer + 4;
-        if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
-        else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
-    }
-    Bump real;
-    real.base = (uint8_t*) arena_;
-    carve(real);
     {
-        const int32_t one = 1;
-        if (cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice) != cudaSuccess) {
+        static constexpr int32_t kOne = 1;
+        if (cudaMemcpyAsync(one_, &kOne, sizeof kOne, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "verify: the arena could not be set";
             return false;
         }
+    }
+    if (need_slot_off) {
+        if (cudaMemcpyAsync(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
+                            cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            cudaGetLastError();
+            all_resident_ = false;
+            device_plan_ = false;
+            device_hits_ = false;
+        }
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: arena initialization sync failed";
+        return false;
     }
     {   // APR (prism.hadamard, hadamard.txt): the sign vectors on this device, before any graph capture
         had_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) g.n_embd), (int) g.n_embd);
@@ -624,162 +764,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     sink_.staging = (unsigned long long) staging_;
     sink_.staging_cap = kStagingBlobs;
     (void) TS;
-    // STRATA_GRAPH_PRIO=1 (opt-in): the window's streams carry priorities that their captured kernel
-    // nodes keep (the window graph is instantiated with cudaGraphInstantiateFlagUseNodePriority): the GDN gates / QSA
-    // indexer branch (side_) at the device's highest, cs_ and side2_ in the middle, the shared expert (sh_cs_) at the
-    // lowest (= the default).  The indexer chain's 1-block kernels are then dispatched ahead of the q GEMV's queued
-    // blocks, and the shared expert behind the experts.  Unset: every stream at the default priority, as before.
-    int gp_lo = 0, gp_hi = 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    const bool gprio = graph_prio_on() && cudaDeviceGetStreamPriorityRange(&gp_lo, &gp_hi) == cudaSuccess && gp_lo != gp_hi;
-    if (graph_prio_on() && !gprio) (void) cudaGetLastError();   // (only a failed range query's error: unset clears nothing)
-#else
-    const bool gprio = false;   // (HIP: the default priority, as make_stream's below)
-#endif
-    const int gp_mid = gprio ? (gp_lo + gp_hi) / 2 : 0;
-    if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side %d, cs / side2 %d, shared expert %d\n",
-                            gp_hi, gp_mid, gp_lo);
-    // STRATA_PIPED_CONCURRENT=1 (opt-in): a prompt can run on the same GPU while the batch windows run, so the windows'
-    // streams get the device's highest priority (HIP: the default priority, as the drafter's)
-    auto make_stream = [&](cudaStream_t* s, int gp = 0) -> cudaError_t {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        static const bool hi = [] {   // (STRATA_PIPED_CONCURRENT_PRIO=0: the default priority)
-            const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
-            const char* p = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
-            return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
-        }();
-        int lo = 0, top = 0;
-        if (hi) {
-            if (cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess &&
-                cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, top) == cudaSuccess)
-                return cudaSuccess;
-            cudaGetLastError();   // (only the failed priority call's error: the default path clears nothing)
-        }
-        if (gprio) {   // STRATA_GRAPH_PRIO: this stream's own priority (gp)
-            if (cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, gp) == cudaSuccess) return cudaSuccess;
-            cudaGetLastError();
-        }
-#else
-        (void) gp;
-#endif
-        return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
-    };
-    bool copy_made = false;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // engine-latency, STRATA_COPY_HIP_PRIO=1 (opt-in): the copy stream at high priority, so it gets a hardware queue of
-    // its own (ROCm hands queues out per priority).  Sharing one with the window's stream, --pcie-mode dma's copies and
-    // their host function queue behind the window's graph, which spins on the flag they raise (a timeout at layer 1).
-    {
-        static const bool cp = [] { const char* v = std::getenv("STRATA_COPY_HIP_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
-        int lo = 0, hi = 0;
-        if (cp && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
-            copy_made = hipStreamCreateWithPriority(&copy_, hipStreamNonBlocking, hi) == hipSuccess;
-        (void) cudaGetLastError();
-    }
-#endif
-    if (!copy_made && make_stream(&copy_) != cudaSuccess) {
-        err = "verify: copy stream create failed";
-        return false;
-    }
-    if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
-    else if (make_stream(&cs_, gp_mid) != cudaSuccess) cs_ = nullptr;
-    if (cs_ == nullptr || make_stream(&sh_cs_, gp_lo) != cudaSuccess) {
-        err = "verify: stream create failed";
-        return false;
-    }
-    if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "verify: event create failed";
-        return false;
-    }
-    {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
-        // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
-        // requests (2x RTX 3090 and 2x RTX 2080 Ti, #905); never seen on Windows.  0 / unset: one stream, as before
-        const char* v = std::getenv("STRATA_DF_BRANCH");
-        df_branch_ = v != nullptr && std::atoi(v) != 0;
-        if (df_branch_ && df_fork_ == nullptr) {
-            bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
-            for (int i = 0; i < 2 && okb; ++i)
-                okb = cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking) == cudaSuccess &&
-                      cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
-            if (!okb) { cudaGetLastError(); df_branch_ = false; }
-        }
-    }
-    // Check whether 100% of experts across [lb_, le_) are resident in this stage's VRAM cache.
-    // When true, every layer plans on device and writes directly into parts_ without any CPU doorbells,
-    // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
-    all_resident_ = false;
-    ar_off_ = false;
-    h_res_ = hits.h_res;
-    if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
-        strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
-    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
-        const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
-        if (v_ar == nullptr || std::atoi(v_ar) != 0) {
-            bool all_ok = true;
-            for (int64_t l = lb_; l < le_ && all_ok; ++l) {
-                for (int64_t e = 0; e < g.n_expert; ++e) {
-                    if (hits.h_res[l * g.n_expert + e] < 0) {
-                        all_ok = false;
-                        break;
-                    }
-                }
-            }
-            all_resident_ = all_ok;
-            if (all_ok) strata::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
-            else strata::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
-        } else
-            strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
-    }
-    if (g_side_mixer() > 0 &&
-        ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
-        cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
-        (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
-        err = "verify: the mixer branch's stream / events could not be created";
-        return false;
-    }
-    // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
-    // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
-    // also plans every layer's resident hit groups on-device when --pcie-frac 0 (set_no_pcie_share), avoiding host flag spins.
-    {
-        const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-        if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        // (not with set_always_publish: the device table may lag the host's while windows are in flight)
-        device_plan_ = !all_resident_ && !always_publish_ && (v != nullptr && std::atoi(v) != 0);
-#if defined(STRATA_GPU_METAL)
-        device_hits_ = false;
-#else
-        device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       (device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) ||
-                        strata::core::is_zero_copy_moe_mailbox_enabled());
-#endif
-        if (device_hits_) device_plan_ = false;
-    }
-    // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
-    if (g_qfuse() || g_qfuse_hc()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
-        if (cudaMalloc((void**) &qcnt_, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != cudaSuccess ||
-            cudaMemset(qcnt_, 0, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != cudaSuccess) {
-            cudaGetLastError();
-            if (qcnt_) cudaFree(qcnt_);
-            qcnt_ = nullptr;
-        }
-    }
-    if (all_resident_ || device_plan_ || device_hits_) {
-        bool ok2 = true;
-        if (device_plan_)
-            ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
-        if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
-            ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
-                  cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
-                             cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
-    }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");

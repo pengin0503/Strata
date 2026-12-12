@@ -13,40 +13,57 @@ bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
-// ---- HIP / Wave32 portability & opt-in gfx1101 Wave32 toggle (default OFF, ΔKLD = 0.0 when unset)
+// ---- RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) helpers & opt-in Wave32 toggle (default OFF, ΔKLD = 0.0 when unset)
+inline bool mtp_dev_is_warp32(int dev) {
+    static std::atomic<int> cache[64];
+    const int d = dev < 0 ? 0 : dev;
+    if (d < 64) {
+        const int c = cache[d].load(std::memory_order_relaxed);
+        if (c != 0) return c == 2;
+    }
+    cudaDeviceProp prop{};
+    const bool ok = cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.warpSize == 32;
+    if (d < 64) cache[d].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
+
 inline bool mtp_wave32_enabled() {
-    static const bool on = [] {
-        return env_is_one("STRATA_Q4_MTP_WAVE32");
-    }();
-    return on;
+    static const bool env_on = env_is_one("STRATA_Q4_MTP_WAVE32");
+    if (!env_on) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    return mtp_dev_is_warp32(dev);
 }
 
 inline bool is_aligned16(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
 }
 
-#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_MTP_DPP_W32 1
+__device__ __forceinline__ void mtp_lds_barrier() {
+#if defined(STRATA_HIP_LDS_BARRIER)
+    STRATA_HIP_LDS_BARRIER();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
-#define STRATA_Q4_MTP_DPP_W32 0
-#endif
-
-template <int M>
-__device__ __forceinline__ float mtp_shfl_xor_f32(float v) {
-#if STRATA_Q4_MTP_DPP_W32
-    const int x = __float_as_int(v);
-    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+    __syncthreads();
 #endif
 }
 
-// 32-lane sub-wave reduction: Wave32 DPP (permlanex16 + row_xmask) on gfx11/gfx12, warp shuffle on CUDA, 32-lane partitioned shuffle on Wave64 HIP.
+template <int M>
+__device__ __forceinline__ float mtp_shfl_xor_f32(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int x = __float_as_int(v);
+    if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
+#else
+    return v;
+#endif
+}
+
+// Pure gfx1101 Wave32 DPP reduction (permlanex16 + row_xmask).
 __device__ __forceinline__ float mtp_warp32_reduce_sum(float v) {
     v += mtp_shfl_xor_f32<16>(v);
     v += mtp_shfl_xor_f32<8>(v);
@@ -58,14 +75,14 @@ __device__ __forceinline__ float mtp_warp32_reduce_sum(float v) {
 
 // ---- small kernels
 // out[r][i] = x[r][i] * rsqrt(mean_i x[r][i]^2 + eps) * w[i]   (w = 1 + raw weight; one block per row, any dim)
-__global__ void __launch_bounds__(256) rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
-    __shared__ float sh[32];
+__global__ void __launch_bounds__(256, 4) rms_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
+    __shared__ float sh[8];
     const float* xr = x + static_cast<size_t>(blockIdx.x) * dim;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) acc += xr[i] * xr[i];
     acc = mtp_warp32_reduce_sum(acc);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
-    __syncthreads();
+    mtp_lds_barrier();
     float tot = 0.0f;
     for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];
     const float inv = rsqrtf(tot / static_cast<float>(dim) + eps);
@@ -73,7 +90,7 @@ __global__ void __launch_bounds__(256) rms_rows_kernel(const float* __restrict__
     for (int i = threadIdx.x; i < dim; i += blockDim.x) o[i] = xr[i] * inv * w[i];
 }
 // Opt-in Wave32 vectorized RMSNorm (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 I/O; single-pass register-cached for dim == 2048 (zero local-array spills).
-__global__ void __launch_bounds__(256) rms_rows_w32_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
+__global__ void __launch_bounds__(256, 4) rms_rows_w32_kernel(const float* __restrict__ x, const float* __restrict__ w, int dim, float eps, float* __restrict__ out) {
     __shared__ float sh[8];
     const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.x) * dim);
     const float4* w4 = reinterpret_cast<const float4*>(w);
@@ -86,7 +103,7 @@ __global__ void __launch_bounds__(256) rms_rows_w32_kernel(const float* __restri
                   + (v1.x * v1.x + v1.y * v1.y) + (v1.z * v1.z + v1.w * v1.w);
         acc = mtp_warp32_reduce_sum(acc);
         if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
-        __syncthreads();
+        mtp_lds_barrier();
         float tot = 0.0f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) tot += sh[i];
@@ -104,7 +121,7 @@ __global__ void __launch_bounds__(256) rms_rows_w32_kernel(const float* __restri
     }
     acc = mtp_warp32_reduce_sum(acc);
     if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
-    __syncthreads();
+    mtp_lds_barrier();
     float tot = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) tot += sh[i];
@@ -116,14 +133,14 @@ __global__ void __launch_bounds__(256) rms_rows_w32_kernel(const float* __restri
     }
 }
 // R[t][c][d] = h2[t][c][d] + e2[t][d]      grid (ceil(hc*D/256), n)
-__global__ void __launch_bounds__(256) add_bcast_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
+__global__ void __launch_bounds__(256, 4) add_bcast_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= hc * D) return;
     const size_t at = static_cast<size_t>(t) * hc * D + i;
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
 // Opt-in Wave32 vectorized broadcast add (STRATA_Q4_MTP_WAVE32=1): removes runtime % D, reuses e2[t][d4] across hc streams, 128-bit float4 I/O.
-__global__ void __launch_bounds__(256) add_bcast_w32_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
+__global__ void __launch_bounds__(256, 4) add_bcast_w32_kernel(const float* __restrict__ h2, const float* __restrict__ e2, int hc, int D, float* __restrict__ R) {
     const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int D4 = D >> 2;
     if (d4 >= D4) return;
@@ -136,18 +153,18 @@ __global__ void __launch_bounds__(256) add_bcast_w32_kernel(const float* __restr
         reinterpret_cast<float4*>(R + off)[d4] = make_float4(hv.x + ev.x, hv.y + ev.y, hv.z + ev.z, hv.w + ev.w);
     }
 }
-__global__ void __launch_bounds__(256) clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
+__global__ void __launch_bounds__(256, 2) clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
 }
-__global__ void __launch_bounds__(32) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
+__global__ void __launch_bounds__(32, 1) gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
 }
-__global__ void __launch_bounds__(256) swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
+__global__ void __launch_bounds__(256, 4) swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
 }
 // Opt-in Wave32 vectorized SwiGLU (STRATA_Q4_MTP_WAVE32=1): 128-bit float4 loads/stores, bit-identical math.
-__global__ void __launch_bounds__(256) swiglu_w32_kernel(const float* __restrict__ g, const float* __restrict__ u, int n4, float* __restrict__ out) {
+__global__ void __launch_bounds__(256, 4) swiglu_w32_kernel(const float* __restrict__ g, const float* __restrict__ u, int n4, float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 gv = reinterpret_cast<const float4*>(g)[i];
@@ -160,7 +177,7 @@ __global__ void __launch_bounds__(256) swiglu_w32_kernel(const float* __restrict
 }
 // Opt-in Wave32 fused hc_down_act + w_up GEMV + hc_mix (STRATA_Q4_MTP_WAVE32=1):
 // 1 Wave32 per output feature d, coalesced reads of w_up along hc_rank, zero LDS bank conflicts on st[256], eliminates u[n, hc*D] global traffic (3 launches -> 1).
-__global__ void __launch_bounds__(256) hc_up_mix_f32_w32_kernel(
+__global__ void __launch_bounds__(256, 4) hc_up_mix_f32_w32_kernel(
     const float* __restrict__ w_up, const float* __restrict__ t_in, const float* __restrict__ hn,
     int hc, int D, int hc_rank, float* __restrict__ xout) {
     __shared__ float st[256];
@@ -171,7 +188,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_f32_w32_kernel(
         const float v = t_row[r] * inv_hc;
         st[r] = v / (1.0f + expf(-v));
     }
-    __syncthreads();
+    mtp_lds_barrier();
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int d = blockIdx.x * 8 + wid;
@@ -273,9 +290,11 @@ struct Q4Mtp::Impl {
     int* d_aux = nullptr;           // [2]: position of the first tail row, rows kept among the T
     int gstate_step[9] = {0}, gstate_ref[17] = {0};
 
-    bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err);
+    template <class SecFn>
+    bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, SecFn&& sec, std::string& err);
     bool draft_step(int j, std::string& err);
-    bool run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err);
+    template <class BodyFn>
+    bool run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err);
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
@@ -537,7 +556,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         const int rows = std::min(c.V, 65536);
         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
-            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
+            !cu_ok(cudaMemcpyAsync(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice, I.s), "MTP embedding rows H2D", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
             return fail_init();
         I.emb_rows = rows;
@@ -553,7 +572,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
 void Q4Mtp::destroy() {
     if (!p_) return;
     Impl& I = *p_;
-    cudaDeviceSynchronize();
+    if (I.s) cudaStreamSynchronize(I.s); else cudaDeviceSynchronize();
     if (I.have_gw) { gpu::grouped_free(I.gw); I.have_gw = false; }
     for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
@@ -629,7 +648,8 @@ const float* Q4Mtp::last_stream() const { return p_->last_n > 0 ? p_->Rsel : nul
 //   mode 1   : attn_window_dev at the device positions set by the caller (draft steps: the indexer tail is not advanced)
 //   mode 2   : mode 1 + the commit with *keep_dev rows (the refresh window of a speculative round)
 //   afterwards Rsel = row (keep_dev ? *keep_dev - 1 : n - 1) of the drafter's streams; head: its greedy token -> d_tok_out (device int)
-bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err) {
+template <class SecFn>
+bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, SecFn&& sec, std::string& err) {
     const Q4Cfg& c = this->c;
     cudaStream_t s = this->s;
     const int D = c.D, HD = c.hcD();

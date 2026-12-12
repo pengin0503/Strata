@@ -54,8 +54,8 @@ bool pr18_maybe_apply_remoe_logits(Pr18RuntimeHooks& hooks, int64_t layer, int64
     }
     auto& sc = pr18_route_scratch();
     const std::size_t ne = static_cast<std::size_t>(n_expert);
-    sc.host_logits.resize(ne);
-    sc.hot_mask.assign(ne, 0u);
+    if (sc.host_logits.size() < ne) sc.host_logits.resize(ne);
+    if (sc.hot_mask.size() < ne) sc.hot_mask.resize(ne);
 
     if (cudaMemcpyAsync(sc.host_logits.data(), d_logits, ne * sizeof(float),
                         cudaMemcpyDeviceToHost, (cudaStream_t) stream) != cudaSuccess ||
@@ -125,7 +125,9 @@ void pr18_maybe_track_hotset(Pr18RuntimeHooks& hooks, int64_t layer, int64_t n_e
     if (sc.prev_active.size() <= ulayer) {
         sc.prev_active.resize(ulayer + 1);
     }
-    sc.prev_active[ulayer].assign(ne, 0u);
+    auto& prev_layer = sc.prev_active[ulayer];
+    if (prev_layer.size() != ne) prev_layer.assign(ne, 0u);
+    else if (ne > 0) std::memset(prev_layer.data(), 0, ne);
     for (std::size_t i = 0; i < kk; ++i) {
         if (h_ids[i] >= 0 && static_cast<std::size_t>(h_ids[i]) < ne) {
             sc.prev_active[ulayer][static_cast<std::size_t>(h_ids[i])] = 1u;
@@ -220,25 +222,7 @@ void project_bf16(const float* x, const uint16_t* x_bf16, const uint16_t* weight
     else if (split) bf16_gemv_split(x_bf16, weights, out, n_in, n_out, TPR, stream);
     else bf16_gemv(x_bf16, weights, out, n_in, n_out, stream);
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)
-// TWO BF16 projections of the SAME x in ONE kernel (`ssm_alpha`/`ssm_beta`, `indexer.q`/`indexer.k`).
-// `bf16_gemv_pair` reproduces the warp-per-row accumulation, which is what `bf16_gemv_split` at TPR 32
-// always runs and what plain `bf16_gemv` runs at n_out >= 64 - below that the plain entry uses the naive
-// one-thread-per-row sum and the pair would round differently, so those shapes keep two calls.
-void project_bf16_pair(const float* x, const uint16_t* x_bf16, const uint16_t* w1, float* o1, int64_t n_out1,
-                       const uint16_t* w2, float* o2, int64_t n_out2, int64_t n_in, bool split, void* stream) {
-    using namespace strata::kernels;
-    if (native_bf16_projections) {
-        bf16_gemv_fp32_mmvf(x, w1, o1, n_in, n_out1, stream);
-        bf16_gemv_fp32_mmvf(x, w2, o2, n_in, n_out2, stream);
-    } else if (split || (n_out1 >= 64 && n_out2 >= 64)) {
-        bf16_gemv_pair(x_bf16, w1, o1, n_out1, w2, o2, n_out2, n_in, stream);
-    } else {
-        bf16_gemv(x_bf16, w1, o1, n_in, n_out1, stream);
-        bf16_gemv(x_bf16, w2, o2, n_in, n_out2, stream);
-    }
-}
-#endif
+
 ///< threads per row for the row-split GEMVs.
 /// **MEASURED, NOT ASSUMED, AND 64 IS NOT BETTER.**  `dense_pass.exe` drives the same split kernels at
 /// threads_per_row 64 and reports 248.5 GB/s, so matching it looked like free performance.  It is not:
@@ -358,7 +342,17 @@ q8k_bytes(V),
 uint64_t gdn_buffers_init(const ModelGeometry& g, void* base, GdnBuffers& b) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd), (uint64_t) (g.n_embd / 32) * 34, (uint64_t) g.n_embd * 2, (uint64_t) C * 4,        (uint64_t) C * 4, (uint64_t) C * 4,        (uint64_t) g.ssm_v_heads * 4, (uint64_t) g.ssm_v_heads * 4, (uint64_t) g.ssm_v_heads * 4,        (uint64_t) g.ssm_v_heads * g.ssm_state_size * 4, (uint64_t) V * 4, (uint64_t) V * 4, q8k_bytes(V),        (uint64_t) (V / 32) * 34,
         (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size * 4, (uint64_t) C * (g.ssm_d_conv - 1) * 4,
     };    uint8_t* p = (uint8_t*) base;    void* ptr[16];    uint64_t total = 0;    for (int i = 0; i < 16; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_q8k = (uint8_t*) ptr[0];    b.x_q8_0 = (uint8_t*) ptr[1];    b.x_bf16 = (uint16_t*) ptr[2];    b.qkv = (float*) ptr[3];    b.conv_out = (float*) ptr[4];    b.h = (float*) ptr[5];    b.alpha = (float*) ptr[6];    b.beta = (float*) ptr[7];    b.gate = (float*) ptr[8];    b.o = (float*) ptr[9];    b.z = (float*) ptr[10];    b.y = (float*) ptr[11];    b.y_q8k = (uint8_t*) ptr[12];    b.y_q8_0 = (uint8_t*) ptr[13];    b.state = (float*) ptr[14];    b.conv_state = (float*) ptr[15];    return total;}
-void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* stream) {    const uint64_t st = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size * sizeof(float);    const uint64_t cs = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * sizeof(float);    cudaMemsetAsync(b.state, 0, st, (cudaStream_t) stream);    cudaMemsetAsync(b.conv_state, 0, cs, (cudaStream_t) stream);}
+void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* stream) {
+    const uint64_t st = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size * sizeof(float);
+    const uint64_t st_al = (st + 15) & ~(uint64_t) 15;
+    const uint64_t cs = (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * sizeof(float);
+    if (reinterpret_cast<const uint8_t*>(b.conv_state) == reinterpret_cast<const uint8_t*>(b.state) + st_al) {
+        cudaMemsetAsync(b.state, 0, st_al + cs, (cudaStream_t) stream);
+    } else {
+        cudaMemsetAsync(b.state, 0, st, (cudaStream_t) stream);
+        cudaMemsetAsync(b.conv_state, 0, cs, (cudaStream_t) stream);
+    }
+}
 // Forward-declared because `gdn_layer` and `qsa_layer` are both defined above the timer's own definition, and
 // the sub-stage marks live inside them.
 static void st_begin(int64_t layer, int slot, void* stream);
@@ -374,17 +368,15 @@ const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm
 //         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
 //         layer - producing only the "right" one is how the per-role assumption gets baked back in.
 st_begin(layer, 8, stream);
-    // Plan v0.3 P3: the canonical activation images only when a canonical projection reads them.
+    // Plan v0.3 P3: only launch the canonical activation quantize kernels actually consumed by this layer's weights.
+    const bool native_gdn = native_gdn_enabled();
     if (!w_qkv->native_data || !w_gate->native_data) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    if (strata::kernels::fuse_decode()) {
-        quantize_act_images(mixed, g.n_embd, b.x_q8_0, b.x_q8k, nullptr, stream);   // ONE pass, was two kernels
-    } else
-#endif
-    {
-        quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
-        quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
-    }
+        const bool need_q8_0 = (!w_qkv->native_data && (w_qkv->code_bits == 2 || !w_qkv->wants_q8k())) ||
+                               (!w_gate->native_data && (w_gate->code_bits == 2 || !w_gate->wants_q8k()));
+        const bool need_q8_k = (!w_qkv->native_data && w_qkv->code_bits != 2 && w_qkv->wants_q8k()) ||
+                               (!w_gate->native_data && w_gate->code_bits != 2 && w_gate->wants_q8k());
+        if (need_q8_k) quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
+        if (need_q8_0) quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
     }
     st_end(layer, 8, stream);
 // ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
@@ -394,13 +386,13 @@ st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_
 st_begin(layer, 10, stream);
 // Plan v0.3 P3: under the native contract, conv + SiLU + both L2 norms are one kernel, and alpha/beta with their
 // epilogues another (`fused_gdn.hpp`).
-const bool fused_pre = g_fused_gdn && native_gdn_enabled() && native_bf16_projections && g.ssm_d_conv == 4 &&
+const bool fused_pre = g_fused_gdn && native_gdn && native_bf16_projections && g.ssm_d_conv == 4 &&
                        g.ssm_state_size == 128;
 if (fused_pre) {
     fused_gdn_conv_l2(b.conv_state, b.qkv, conv_kernel, b.h, (int) C, (int) (2 * g.ssm_k_heads), RMS_EPS, stream);
 } else
 try {
-    if (native_gdn_enabled()) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel, b.conv_out, b.h, C, g.ssm_d_conv, stream);
+    if (native_gdn) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel, b.conv_out, b.h, C, g.ssm_d_conv, stream);
     else {
         gdn_conv_step(b.conv_state, b.qkv, conv_kernel, b.conv_out, C, g.ssm_d_conv, stream);
         cudaMemcpyAsync(b.h, b.conv_out, (size_t) C * 4, cudaMemcpyDeviceToDevice, st);
@@ -412,7 +404,7 @@ st_end(layer, 10, stream);
 //         q at [0, 2048), k at [2048, 4096), v at [4096, 10240), each 128-wide heads.    const
 st_begin(layer, 11, stream);    int64_t qk = g.ssm_state_size * g.ssm_k_heads;
 if (!fused_pre) try {
-    if (native_gdn_enabled()) {
+    if (native_gdn) {
         native_gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
         native_gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
     } else {
@@ -421,9 +413,9 @@ if (!fused_pre) try {
     }
 } catch (const std::exception& error) { err = v.name("gdn_l2_norm") + ": " + error.what(); return false; }
 // The recurrence needs another 1/sqrt(S) beyond Q/K normalization. The legacy
-// recurrence consumes prescaled Q; pinned CUDA applies it after the readout dot.
+// recurrence consumes prescaled Q; native path applies it after the readout dot.
 // Keep the scale at that backend-specific boundary to preserve rounding order.
-if (!native_gdn_enabled()) scale_inplace(b.h, qk, 1.0f / std::sqrt((float) g.ssm_state_size), stream);
+if (!native_gdn) scale_inplace(b.h, qk, 1.0f / std::sqrt((float) g.ssm_state_size), stream);
 st_end(layer, 11, stream);
 // ---- 5. beta and the gate. The weights are BF16. Native single-token CUDA MMVF
 //         consumes F32 activations; the legacy path rounds them to BF16 first.
@@ -438,19 +430,11 @@ st_begin(layer, 12, stream);
                      (int) g.n_embd, (int) g.ssm_v_heads, stream);
     } else {
     if (!native_bf16_projections) f32_to_bf16_bulk(mixed, b.x_bf16, g.n_embd, stream);
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    if (strata::kernels::fuse_decode()) {
-    project_bf16_pair(mixed, b.x_bf16, (const uint16_t*) w_alpha->data, b.alpha, g.ssm_v_heads,
-                      (const uint16_t*) w_beta->data, b.beta, g.ssm_v_heads, g.n_embd, true, stream);
-    } else
-#endif
-    {
     project_bf16(mixed, b.x_bf16, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, true, stream);
     project_bf16(mixed, b.x_bf16, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, true, stream);
     }
-    }
     if (!fused_pre) try {
-        if (native_gdn_enabled()) {
+        if (native_gdn) {
             native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
             native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
         } else {
@@ -461,9 +445,9 @@ st_begin(layer, 12, stream);
     st_end(layer, 12, stream); st_begin(layer, 13, stream);
     GdnShapes gs{g.ssm_state_size, g.ssm_k_heads, g.ssm_v_heads};
     // Plan v0.3 P3: with the native contract the step and the output norm are one kernel (after the z GEMV).
-    const bool fused_gdn = g_fused_gdn && native_gdn_enabled() && g.ssm_state_size == 128;
+    const bool fused_gdn = g_fused_gdn && native_gdn && g.ssm_state_size == 128;
     if (!fused_gdn) try {
-        if (native_gdn_enabled()) native_gdn_step(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.o, gs, stream);
+        if (native_gdn) native_gdn_step(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.o, gs, stream);
         else gdn_step(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.o, gs, stream);
     } catch (const std::exception& error) {
         err = v.name("gdn_step") + ": " + error.what();
@@ -479,22 +463,17 @@ if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
-    else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
+    else if (native_gdn) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
 } catch (const std::exception& error) { err = v.name("gdn_out_norm") + ": " + error.what(); return false; }
 st_end(layer, 14, stream);
 // ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
 st_begin(layer, 15, stream);
     if (!w_out->native_data) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    if (strata::kernels::fuse_decode()) {
-        quantize_act_images(b.y, g.ssm_value_dim, b.y_q8_0, b.y_q8k, nullptr, stream);   // ONE pass, was two
-    } else
-#endif
-    {
-        quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
-        quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
-    }
+        if (w_out->code_bits == 2 || !w_out->wants_q8k())
+            quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
+        else
+            quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
     }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        {v, "ssm_out.weight"}, stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
@@ -607,19 +586,14 @@ if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_s
 // and each projection takes the one its own form asks for.
 // ONE pass over `x` produces the bf16 image and both quantized images (was three kernels): which quantized
 // one is wanted is a property of the TENSOR and the pack mixes them by layer, so both are produced.
+    f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
     if (!w_sgate->native_data || !w_sup->native_data) {
-#if defined(STRATA_EXPERIMENTAL_SM60)
-    if (strata::kernels::fuse_decode()) {
-        quantize_act_images(x, g.n_embd, b.x_q8_0, b.x_q8k, b.x_bf16, stream);   // ONE pass, was three kernels
-    } else
-#endif
-    {
-        f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
-        quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
-        quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
-    }
-    } else {
-        f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
+        const bool need_q8_0 = (!w_sgate->native_data && (w_sgate->code_bits == 2 || !w_sgate->wants_q8k())) ||
+                               (!w_sup->native_data && (w_sup->code_bits == 2 || !w_sup->wants_q8k()));
+        const bool need_q8_k = (!w_sgate->native_data && w_sgate->code_bits != 2 && w_sgate->wants_q8k()) ||
+                               (!w_sup->native_data && w_sup->code_bits != 2 && w_sup->wants_q8k());
+        if (need_q8_k) quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
+        if (need_q8_0) quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
     NativeSharedWeights native;
     native.gate_type = w_sgate->native_type; native.gate_data = w_sgate->native_data;

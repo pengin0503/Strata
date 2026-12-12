@@ -5,11 +5,14 @@
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+const bool nat_qsa = native_qsa_enabled();
+const bool nat_rope = native_rope_enabled();
+const auto rscale = rope_scaling();
 const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
     try {
-        if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);
+        if (nat_qsa) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);
         else rms_norm_weighted(data, (const float*) norm->data, rows, cols, RMS_EPS, stream);
-        if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), st.pos_dev, stream);
+        if (nat_rope) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rscale, st.pos_dev, stream);
         else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, st.pos_dev, stream);
         return true;
     } catch (const std::exception& error) {
@@ -23,22 +26,18 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // THE TWO BF16 PROJECTIONS: the arena holds them re-rounded to 2 B/elem, which is what `bf16_gemv` wants.
 // Reading one as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
-// ---- 1. the three activation formats, once each
-bool images_fused = false;
-#if defined(STRATA_EXPERIMENTAL_SM60)
-if (strata::kernels::fuse_decode() && (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data)) {
-    quantize_act_images(x, g.n_embd, b.x_q8_0, b.x_q8k,
-                        native_bf16_projections ? nullptr : b.x_bf16, stream);   // ONE pass, was two or three
-    images_fused = true;
+// ---- 1. activation formats: launch only what this layer's weights actually consume
+if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+    const bool need_q8_0 = (!w_attnk->native_data && (w_attnk->code_bits == 2 || !w_attnk->wants_q8k())) ||
+                           (!w_attnv->native_data && (w_attnv->code_bits == 2 || !w_attnv->wants_q8k())) ||
+                           (!w_attnq->native_data && (w_attnq->code_bits == 2 || !w_attnq->wants_q8k()));
+    const bool need_q8_k = (!w_attnk->native_data && w_attnk->code_bits != 2 && w_attnk->wants_q8k()) ||
+                           (!w_attnv->native_data && w_attnv->code_bits != 2 && w_attnv->wants_q8k()) ||
+                           (!w_attnq->native_data && w_attnq->code_bits != 2 && w_attnq->wants_q8k());
+    if (need_q8_k) quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
+    if (need_q8_0) quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
 }
-#endif
-if (!images_fused) {
-    if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
-        quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
-        quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
-    }
-    if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
-}
+if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 // ---- 2. the step state: ONE H2D carries every per-token count the kernels need.  Nothing below passes a
 // per-token scalar as an argument, which is what keeps this layer capturable.
 //
@@ -55,20 +54,8 @@ if (!images_fused) {
             strata::kernels::copy_i32_from_mapped(st.pos_dev, m_pos, g.n_head, stream);
         } else
         if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }    }
-// ---- 3. the indexer's RAW key (and, with the V100 switch, its QUERY in the same kernel; was two launches)
-bool idx_pair = false;
-#if defined(STRATA_EXPERIMENTAL_SM60)
-if (strata::kernels::fuse_decode()) {
-    // two BF16 projections of the same x in ONE kernel: the query is needed only at step 7 and nothing in between
-    // touches it, so computing it here changes no order that matters; `idx_raw` is still appended at step 5.
-    project_bf16_pair(x, b.x_bf16, (const uint16_t*) w_idxk->data, b.idx_raw, g.idx_key_dim,
-                      (const uint16_t*) w_idxq->data, b.q_idx, g.idx_q_heads * g.idx_key_dim, g.n_embd,
-                      false, stream);
-    idx_pair = true;
-}
-#endif
-if (!idx_pair)
-    project_bf16(x, b.x_bf16, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, false, stream);
+// ---- 3. the indexer's RAW key
+project_bf16(x, b.x_bf16, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, false, stream);
 // ---- 4. K and V, in Q8_K, then norm and rotate K only
 SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, {v, "attn_k.weight"}, err)) return false;    if (!sform_of(*w_attnv, f_v, {v, "attn_v.weight"}, err)) return false;    if (!sform_of(*w_attno, f_o, {v, "attn_output.weight"}, err)) return false;    if (!sform_of(*w_attnq, f_q, {v, "attn_q.weight"}, err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, {v, "attn_k.weight"}, p_k, err)) return false;    if (!plane_ptrs(*w_attnv, {v, "attn_v.weight"}, p_v, err)) return false;    if (!plane_ptrs(*w_attno, {v, "attn_output.weight"}, p_o, err)) return false;    if (!plane_ptrs(*w_attnq, {v, "attn_q.weight"}, p_q, err)) return false;
 // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
@@ -107,7 +94,7 @@ if (st.kv_q4) {
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
-            (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
+            (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rscale, stream);
     } catch (const std::exception& error) { err = v.name("native_indexer") + ": " + error.what(); return false; }
 } else indexer_key_append(b.idx_raw, st.pos_dev, pos_base, (const float*) w_ikn->data, RMS_EPS, ib, s,
                           st.cos_tab, st.sin_tab, stream);    }
@@ -122,9 +109,8 @@ if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
 if (cudaMemcpy2DAsync(b.qcur, (size_t) g.head_dim * 4, b.q_full, (size_t) g.head_dim * 2 * 4,                          (size_t) g.head_dim * 4, (size_t) g.n_head, cudaMemcpyDeviceToDevice,                          (cudaStream_t) stream) != cudaSuccess) {        err = "qsa_layer: the q/gate split failed";        return false;    }    if (!normalize_rotate(b.qcur, w_qn, (int) g.n_head, (int) g.head_dim)) return false;
-// ---- 7. the indexer's query: with the V100 switch it was projected at step 3 (paired with the raw key);
-// the trunk projects it here.  Either way, norm and rotate it now.
-if (!idx_pair) project_bf16(x, b.x_bf16, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd, g.idx_q_heads * g.idx_key_dim,
+// ---- 7. the indexer's query, then norm and rotate it
+project_bf16(x, b.x_bf16, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd, g.idx_q_heads * g.idx_key_dim,
              false, stream);
 if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim)) return false;
 // ---- 8. score, select, gather, attend.  `max_blocks` and `cap` are CAPACITIES from the state, not this
@@ -175,7 +161,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 // sigmoid/multiply arithmetic and uses Q8_1 for the native quantized projection.
 // The canonical fallback retains its prior FP64 gate and Q8_K projection.
 try {
-    if (native_qsa_enabled()) native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
+    if (nat_qsa) native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
     else qsa_gate_apply_f32(b.attn, b.q_full, s, b.attn32, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
     if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
@@ -189,12 +175,44 @@ try {
 // ================================ THE DOORBELL ================================
 namespace {}
 // namespace
-uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {    db.n_embd = g.n_embd;    db.k = k;    uint64_t bytes = 0;
-// ONE region per field, each MAPPED PINNED, so the device and the host have different pointers to the same
-// bytes and no copy is needed to publish them.
-auto alloc = [&](size_t n, void** h, void** d, const char* what) {        if (cudaHostAlloc(h, n, cudaHostAllocMapped) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostAlloc(%s) failed\n", what);            return false;        }
-        if (cudaHostGetDevicePointer(d, *h, 0) != cudaSuccess) {            std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(%s) failed\n", what);            return false;        }        std::memset(*h, 0, n);        bytes += n;        return true;    };    if (!alloc((size_t) g.n_embd * 4, (void**) &db.h_x_f, (void**) &db.d_x_f, "x_f")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_ids, (void**) &db.d_ids, "ids")) return 0;    if (!alloc((size_t) k * 4, (void**) &db.h_weights, (void**) &db.d_weights, "weights")) return 0;    if (!alloc(4, (void**) &db.h_seq, (void**) &db.d_seq, "seq")) return 0;    if (!alloc(4, (void**) &db.h_flag, (void**) &db.d_flag, "flag")) return 0;    return bytes;}
-void doorbell_free(Doorbell& db) {    if (db.h_x_f) (void) cudaFreeHost(db.h_x_f);    if (db.h_ids) (void) cudaFreeHost(db.h_ids);    if (db.h_weights) (void) cudaFreeHost(db.h_weights);    if (db.h_seq) (void) cudaFreeHost(db.h_seq);    if (db.h_flag) (void) cudaFreeHost(db.h_flag);    db = Doorbell{};}
+uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db) {
+    db = Doorbell{};
+    db.n_embd = g.n_embd;
+    db.k = k;
+    // Coalesce all 5 mapped pinned fields into a single cache-line-aligned allocation (saves 4 ROCm GPUVM mappings
+    // and keeps h_seq / h_flag on separate 64-byte cache lines on Ryzen 7 9700X).
+    auto align64 = [](size_t n) noexcept -> size_t { return (n + 63u) & ~size_t(63u); };
+    const size_t off_x   = 0;
+    const size_t off_ids = off_x + align64((size_t) g.n_embd * 4);
+    const size_t off_w   = off_ids + align64((size_t) k * 4);
+    const size_t off_seq = off_w + align64((size_t) k * 4);
+    const size_t off_flg = off_seq + 64u;
+    const size_t total   = off_flg + 64u;
+    void* h_base = nullptr;
+    void* d_base = nullptr;
+    if (cudaHostAlloc(&h_base, total, cudaHostAllocMapped) != cudaSuccess) {
+        std::fprintf(stderr, "doorbell_init: cudaHostAlloc(coalesced %zu B) failed\n", total);
+        return 0;
+    }
+    if (cudaHostGetDevicePointer(&d_base, h_base, 0) != cudaSuccess) {
+        std::fprintf(stderr, "doorbell_init: cudaHostGetDevicePointer(coalesced) failed\n");
+        (void) cudaFreeHost(h_base);
+        return 0;
+    }
+    std::memset(h_base, 0, total);
+    auto* hb = static_cast<uint8_t*>(h_base);
+    auto* dbp = static_cast<uint8_t*>(d_base);
+    db.h_x_f = reinterpret_cast<float*>(hb + off_x);        db.d_x_f = reinterpret_cast<float*>(dbp + off_x);
+    db.h_ids = reinterpret_cast<int32_t*>(hb + off_ids);    db.d_ids = reinterpret_cast<int32_t*>(dbp + off_ids);
+    db.h_weights = reinterpret_cast<float*>(hb + off_w);    db.d_weights = reinterpret_cast<float*>(dbp + off_w);
+    db.h_seq = reinterpret_cast<uint32_t*>(hb + off_seq);   db.d_seq = reinterpret_cast<uint32_t*>(dbp + off_seq);
+    db.h_flag = reinterpret_cast<uint32_t*>(hb + off_flg);  db.d_flag = reinterpret_cast<uint32_t*>(dbp + off_flg);
+    return (uint64_t) total;
+}
+void doorbell_free(Doorbell& db) {
+    if (db.h_x_f) (void) cudaFreeHost(db.h_x_f);
+    db = Doorbell{};
+}
 void doorbell_reset(const Doorbell& db) {
     if (db.h_seq) *db.h_seq = 0;
     if (db.h_flag) *(volatile uint32_t*) db.h_flag = 0;

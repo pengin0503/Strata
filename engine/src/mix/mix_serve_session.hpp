@@ -73,6 +73,46 @@ class GdnTurnCheckpointRing {
     return true;
   }
 
+  /// Copies a GDN state span into the ring, recycling an evicted/replaced buffer
+  /// when available to avoid 61.4 MiB mmap/munmap page-fault churn per turn.
+  bool save_turn_from_span(std::uint64_t turn_id,
+                           std::size_t token_pos,
+                           const std::uint8_t* data,
+                           std::size_t size) {
+    if (max_turns_ == 0 || size > max_ram_bytes_ || (size > 0 && data == nullptr)) {
+      return false;
+    }
+
+    std::vector<std::uint8_t> recycled;
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+      if (it->turn_id == turn_id) {
+        current_ram_bytes_ -= it->state_bytes.size();
+        recycled = std::move(it->state_bytes);
+        entries_.erase(it);
+        break;
+      }
+    }
+
+    while (!entries_.empty() &&
+           (entries_.size() >= max_turns_ ||
+            size > max_ram_bytes_ - current_ram_bytes_)) {
+      current_ram_bytes_ -= entries_.front().state_bytes.size();
+      if (recycled.capacity() < size && entries_.front().state_bytes.capacity() > recycled.capacity()) {
+        recycled = std::move(entries_.front().state_bytes);
+      }
+      entries_.pop_front();
+      ++evicted_count_;
+    }
+
+    recycled.resize(size);
+    if (size > 0) {
+      std::memcpy(recycled.data(), data, size);
+    }
+    current_ram_bytes_ += size;
+    entries_.push_back(GdnTurnCheckpoint{turn_id, token_pos, std::move(recycled)});
+    return true;
+  }
+
   /// Finds the checkpoint with the largest token_pos <= common_prefix_len.
   /// Ties are broken in favor of the most recently saved checkpoint.
   /// Returns nullptr if no eligible checkpoint exists.
@@ -159,10 +199,14 @@ class StrictResumePlanner {
   using TokenId = std::int32_t;
 
   static std::size_t longest_common_prefix(
-      const std::vector<TokenId>& cached_tokens,
-      const std::vector<TokenId>& request_tokens) noexcept {
-    const std::size_t limit =
-        std::min(cached_tokens.size(), request_tokens.size());
+      const TokenId* cached_tokens,
+      std::size_t cached_len,
+      const TokenId* request_tokens,
+      std::size_t request_len) noexcept {
+    if (cached_tokens == nullptr || request_tokens == nullptr) {
+      return 0;
+    }
+    const std::size_t limit = std::min(cached_len, request_len);
     std::size_t i = 0;
     while (i < limit && cached_tokens[i] == request_tokens[i]) {
       ++i;
@@ -170,28 +214,37 @@ class StrictResumePlanner {
     return i;
   }
 
-  static ResumePlan plan(
+  static std::size_t longest_common_prefix(
       const std::vector<TokenId>& cached_tokens,
-      const std::vector<TokenId>& request_tokens,
+      const std::vector<TokenId>& request_tokens) noexcept {
+    return longest_common_prefix(cached_tokens.data(), cached_tokens.size(),
+                                 request_tokens.data(), request_tokens.size());
+  }
+
+  static ResumePlan plan(
+      const TokenId* cached_tokens,
+      std::size_t cached_len,
+      const TokenId* request_tokens,
+      std::size_t request_len,
       const GdnTurnCheckpointRing* checkpoints = nullptr) noexcept {
     ResumePlan result;
-    result.cached_len = cached_tokens.size();
-    result.request_len = request_tokens.size();
-    result.common_prefix_len =
-        longest_common_prefix(cached_tokens, request_tokens);
+    result.cached_len = cached_len;
+    result.request_len = request_len;
+    result.common_prefix_len = longest_common_prefix(
+        cached_tokens, cached_len, request_tokens, request_len);
 
-    if (cached_tokens.empty()) {
+    if (cached_len == 0) {
       result.action = ResumeAction::ColdPrefill;
       result.resume_token_pos = 0;
-      result.tokens_to_prefill = request_tokens.size();
+      result.tokens_to_prefill = request_len;
       return result;
     }
 
     // Strict RESUME n: exact prefix extension (or exact match) allows live reuse.
-    if (result.common_prefix_len == cached_tokens.size()) {
+    if (result.common_prefix_len == cached_len) {
       result.action = ResumeAction::ResumeLive;
-      result.resume_token_pos = cached_tokens.size();
-      result.tokens_to_prefill = request_tokens.size() - cached_tokens.size();
+      result.resume_token_pos = cached_len;
+      result.tokens_to_prefill = request_len - cached_len;
       return result;
     }
 
@@ -203,7 +256,7 @@ class StrictResumePlanner {
       if (ckpt != nullptr) {
         result.action = ResumeAction::RollbackAndResume;
         result.resume_token_pos = ckpt->token_pos;
-        result.tokens_to_prefill = request_tokens.size() - ckpt->token_pos;
+        result.tokens_to_prefill = request_len - ckpt->token_pos;
         result.rollback_checkpoint = ckpt;
         return result;
       }
@@ -212,9 +265,17 @@ class StrictResumePlanner {
     // Strict RESUME n rejects live state reuse when no matching checkpoint exists.
     result.action = ResumeAction::ResetFullPrefill;
     result.resume_token_pos = 0;
-    result.tokens_to_prefill = request_tokens.size();
+    result.tokens_to_prefill = request_len;
     result.strict_divergence_rejected = true;
     return result;
+  }
+
+  static ResumePlan plan(
+      const std::vector<TokenId>& cached_tokens,
+      const std::vector<TokenId>& request_tokens,
+      const GdnTurnCheckpointRing* checkpoints = nullptr) noexcept {
+    return plan(cached_tokens.data(), cached_tokens.size(),
+                request_tokens.data(), request_tokens.size(), checkpoints);
   }
 };
 
@@ -230,10 +291,20 @@ class MixServeSession {
       : checkpoints_(max_checkpoint_turns, max_checkpoint_ram_bytes) {}
 
   ResumePlan plan_request(
-      const std::vector<TokenId>& request_tokens) const noexcept {
-    return StrictResumePlanner::plan(cached_tokens_, request_tokens,
-                                     &checkpoints_);
+      const TokenId* request_tokens,
+      std::size_t request_len) const noexcept {
+    return StrictResumePlanner::plan(cached_tokens_.data(), cached_tokens_.size(),
+                                     request_tokens, request_len, &checkpoints_);
   }
+
+  ResumePlan plan_request(
+      const std::vector<TokenId>& request_tokens) const noexcept {
+    return plan_request(request_tokens.data(), request_tokens.size());
+  }
+
+  void reserve_tokens(std::size_t capacity) { cached_tokens_.reserve(capacity); }
+
+  void append_cached_token(TokenId token) { cached_tokens_.push_back(token); }
 
   /// Commits the completed turn's token history and saves its GDN checkpoint.
   bool commit_turn(std::uint64_t turn_id,
@@ -319,31 +390,50 @@ class StartupSlabCoalescer {
 
   CoalesceResult coalesce(const std::vector<TensorUploadDesc>& uploads,
                           bool pack_buffers = false) const {
-    std::vector<std::vector<std::size_t>> by_layer(max_layers_);
+    std::vector<std::size_t> layer_counts(max_layers_, 0);
     for (std::size_t i = 0; i < uploads.size(); ++i) {
       if (uploads[i].layer_index >= max_layers_) {
         throw std::out_of_range("tensor layer_index exceeds max_layers");
       }
-      by_layer[uploads[i].layer_index].push_back(i);
+      ++layer_counts[uploads[i].layer_index];
+    }
+
+    std::vector<std::size_t> layer_offsets(static_cast<std::size_t>(max_layers_) + 1u, 0);
+    std::size_t non_empty_layers = 0;
+    for (std::uint32_t layer = 0; layer < max_layers_; ++layer) {
+      layer_offsets[layer + 1u] = layer_offsets[layer] + layer_counts[layer];
+      if (layer_counts[layer] > 0) {
+        ++non_empty_layers;
+      }
+    }
+
+    std::vector<std::size_t> write_pos(layer_offsets.begin(), layer_offsets.begin() + max_layers_);
+    std::vector<std::size_t> flat_indices(uploads.size());
+    for (std::size_t i = 0; i < uploads.size(); ++i) {
+      flat_indices[write_pos[uploads[i].layer_index]++] = i;
     }
 
     CoalesceResult result;
     result.input_copy_calls = uploads.size();
     result.placements.resize(uploads.size());
+    result.slabs.reserve(non_empty_layers);
 
     for (std::uint32_t layer = 0; layer < max_layers_; ++layer) {
-      const auto& indices = by_layer[layer];
-      if (indices.empty()) {
+      const std::size_t begin_idx = layer_offsets[layer];
+      const std::size_t end_idx = layer_offsets[layer + 1u];
+      const std::size_t layer_n = end_idx - begin_idx;
+      if (layer_n == 0) {
         continue;
       }
 
       const std::size_t slab_idx = result.slabs.size();
       CoalescedSlab slab;
       slab.layer_index = layer;
-      slab.tensors.reserve(indices.size());
+      slab.tensors.reserve(layer_n);
 
       std::size_t cursor = 0;
-      for (std::size_t upload_idx : indices) {
+      for (std::size_t p = begin_idx; p < end_idx; ++p) {
+        const std::size_t upload_idx = flat_indices[p];
         const TensorUploadDesc& desc = uploads[upload_idx];
         const std::size_t aligned_offset = align_up(cursor, alignment_bytes_);
 
@@ -376,8 +466,8 @@ class StartupSlabCoalescer {
 
       if (pack_buffers && slab.total_bytes > 0) {
         slab.host_slab_buffer.assign(slab.total_bytes, 0);
-        for (std::size_t j = 0; j < indices.size(); ++j) {
-          const TensorUploadDesc& desc = uploads[indices[j]];
+        for (std::size_t j = 0; j < layer_n; ++j) {
+          const TensorUploadDesc& desc = uploads[flat_indices[begin_idx + j]];
           const PlacedTensor& placed = slab.tensors[j];
           if (desc.host_ptr != nullptr && desc.size_bytes > 0) {
             std::memcpy(slab.host_slab_buffer.data() + placed.offset_bytes,

@@ -1,5 +1,30 @@
 // Split from engine/src/kernels/cuda/iq_kernels.cu (Wave 20 modular split: grouped native expert kernels).
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive optimizations:
+// WGP-safe lgkmcnt(0)-only LDS barriers, pure Wave32 DPP Hadamard butterflies,
+// 128-bit int4 vectorized LDS staging, and tuned __launch_bounds__.
 namespace {
+
+// RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
+__device__ __forceinline__ void iq_grp_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// 128-bit int4 vectorized LDS staging when both pointers are 16-byte aligned and word count is a multiple of 4.
+__device__ __forceinline__ void iq_grp_stage_words_256(uint32_t* __restrict__ dst,
+                                                       const uint32_t* __restrict__ src,
+                                                       int words) {
+    if ((((uintptr_t) dst & 15u) == 0u) && (((uintptr_t) src & 15u) == 0u) && ((words & 3) == 0)) {
+        const int4* src4 = reinterpret_cast<const int4*>(src);
+        int4* dst4 = reinterpret_cast<int4*>(dst);
+        const int n4 = words >> 2;
+        for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = src4[i];
+    } else {
+        for (int i = threadIdx.x; i < words; i += 256) dst[i] = src[i];
+    }
+}
 
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
@@ -11,12 +36,12 @@ constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 // instead.  Each group's rows are computed by the same warp code in the same order either way, so the results do
 // not depend on gridDim.y (gridDim.y = cap_groups is the one-row-per-group launch).
 template<int TG>
-__global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                        const int32_t* __restrict__ grp_start,
-                                                        const int32_t* __restrict__ n_groups,
-                                                        const int32_t* __restrict__ ent_tok,
-                                                        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                        float* __restrict__ gate, float* __restrict__ up) {
+__global__ void __launch_bounds__(256, 2) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                           const int32_t* __restrict__ grp_start,
+                                                           const int32_t* __restrict__ n_groups,
+                                                           const int32_t* __restrict__ ent_tok,
+                                                           const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                           float* __restrict__ gate, float* __restrict__ up) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
     if (row >= 2 * L.n_ff) return;
@@ -45,16 +70,16 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 
 // native_gu_kernel with the group's entries taken GRP_NC at a time, each weight part decoded once per pass.
 // A group has at most one entry per token of the window (kVerifyMaxT = 8; setup writes --spec 4, and a split window
-// has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
+// has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48.
 constexpr int GRP_NC = 4;
 
 template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
-__global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                              const int32_t* __restrict__ grp_start,
-                                                              const int32_t* __restrict__ n_groups,
-                                                              const int32_t* __restrict__ ent_tok,
-                                                              const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                              float* __restrict__ gate, float* __restrict__ up) {
+__global__ void __launch_bounds__(256, 2) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups,
+                                                                 const int32_t* __restrict__ ent_tok,
+                                                                 const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                                 float* __restrict__ gate, float* __restrict__ up) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
@@ -188,29 +213,25 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         }
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    // cc 6.0 trellis experts (staged codebook): a block takes the row chunks blockIdx.x, + gridDim.x, ... so the 4 KB
+    // Trellis experts (staged codebook): a block takes the row chunks blockIdx.x, + gridDim.x, ... so the 4 KB
     // codebook staging above is paid once for several chunks (the launch shrinks the grid to match); every other
-    // launch has one chunk per block and this is the single pass it always was
+    // launch has one chunk per block and this is the single pass it always was.
     constexpr bool kRowLoop = kTqType<TG> && STAGE_GRID;
     if constexpr (kRowLoop) {
-        // cc 6.0 trellis gate/up: the group's entries (GRP_NC at a time) are copied once to shared memory by the block, and the
-        // block's row chunks all apply them from there: the apply reads each entry's q8_1 block with five 4-byte loads per
-        // lane, which from global memory is what an extra entry costs on this card.  The same words, the same operations
-        // in the same order (row_dot_multi), so the same sums.
         if (xb <= 80) {
-            __shared__ uint32_t s_x[GRP_NC * 80 * 9];
+            STRATA_SHARED_ALIGN16_U32(s_x, GRP_NC * 80 * 9);
             const block_q8_1* xs = reinterpret_cast<const block_q8_1*>(s_x);
             for (int g = blockIdx.y; g < ng; g += gridDim.y) {
                 const uint8_t* gp = (const uint8_t*) grp_ptr[g];
                 const int e0 = grp_start[g], e1 = grp_start[g + 1];
                 for (int e = e0; e < e1; e += GRP_NC) {
                     const int n = min(GRP_NC, e1 - e);
-                    __syncthreads();
+                    iq_grp_lds_barrier();
                     for (int i = 0; i < n; ++i) {
                         const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + i] * xb);
-                        for (int j = threadIdx.x; j < xb * 9; j += 256) s_x[i * xb * 9 + j] = src[j];
+                        iq_grp_stage_words_256(s_x + i * xb * 9, src, xb * 9);
                     }
-                    __syncthreads();
+                    iq_grp_lds_barrier();
                     for (int rc = blockIdx.x; rc * GU_ROWS < 2 * L.n_ff; rc += gridDim.x) {
                         const int row = rc * GU_ROWS + warp;
                         if (row >= 2 * L.n_ff) continue;
@@ -291,8 +312,8 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
 }
 
 // APR (prism.hadamard): y = H_block (signs * x) per block of each row, block = blockDim.x (a power of two <= 1024),
-// one thread block per (row block, row).  The butterflies are the CPU's (hadamard.cpp) in the same order, so the
-// rotated values are the same floats.
+// one thread block per (row block, row). First 5 stages (len = 1, 2, 4, 8, 16) run purely in Wave32 DPP registers
+// (mov_dpp + permlanex16), eliminating 5 LDS round-trips and 5 barriers; bitwise identical to CPU hadamard.cpp.
 template<typename T> __device__ __forceinline__ float ld_f(const T* p) { return (float) *p; }
 template<> __device__ __forceinline__ float ld_f<__half>(const __half* p) { return __half2float(*p); }
 template<typename T> __device__ __forceinline__ void st_f(T* p, float v) { *p = v; }
@@ -305,20 +326,46 @@ __global__ void __launch_bounds__(1024, 1) hadamard_rows_kernel(const T* __restr
     const int64_t col = (int64_t) blockIdx.x * n + i, at = (int64_t) blockIdx.y * width + col;
     float v = ld_f<T>(x + at);
     if (signs) v *= signs[col];
+
+    if (n > 1) {
+        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
+        v = (i & 1) == 0 ? (v + p) : (p - v);
+    }
+    if (n > 2) {
+        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
+        v = (i & 2) == 0 ? (v + p) : (p - v);
+    }
+    if (n > 4) {
+        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
+        v = (i & 4) == 0 ? (v + p) : (p - v);
+    }
+    if (n > 8) {
+        const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
+        v = (i & 8) == 0 ? (v + p) : (p - v);
+    }
+    if (n > 16) {
+        const float p = __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+        v = (i & 16) == 0 ? (v + p) : (p - v);
+    }
+    if (n <= 32) {
+        st_f<T>(y + at, v * scale);
+        return;
+    }
+
     hbuf[i] = v;
-    for (int len = 1; len < n; len <<= 1) {
-        __syncthreads();
+    for (int len = 32; len < n; len <<= 1) {
+        iq_grp_lds_barrier();
         if ((i & len) == 0) {
             const float a = hbuf[i], c = hbuf[i + len];
             hbuf[i] = a + c;
             hbuf[i + len] = a - c;
         }
     }
-    __syncthreads();
+    iq_grp_lds_barrier();
     st_f<T>(y + at, hbuf[i] * scale);
 }
 
-__global__ void __launch_bounds__(256) swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+__global__ void __launch_bounds__(256, 4) swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -327,12 +374,12 @@ __global__ void __launch_bounds__(256) swiglu_entries_kernel(const float* __rest
 }
 
 template<int TD>
-__global__ void __launch_bounds__(256) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                          const int32_t* __restrict__ grp_start,
-                                                          const int32_t* __restrict__ n_groups,
-                                                          const int32_t* __restrict__ ent_dst,
-                                                          const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                          float* __restrict__ out) {
+__global__ void __launch_bounds__(256, 2) native_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                             const int32_t* __restrict__ grp_start,
+                                                             const int32_t* __restrict__ n_groups,
+                                                             const int32_t* __restrict__ ent_dst,
+                                                             const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                             float* __restrict__ out) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= L.n_embd) return;
@@ -362,22 +409,20 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 
 // native_down_kernel with the entries taken GRP_NC at a time
 template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
-__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                const int32_t* __restrict__ grp_start,
-                                                                const int32_t* __restrict__ n_groups,
-                                                                const int32_t* __restrict__ ent_dst,
-                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                                float* __restrict__ out) {
+__global__ void __launch_bounds__(256, 2) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                   const int32_t* __restrict__ grp_start,
+                                                                   const int32_t* __restrict__ n_groups,
+                                                                   const int32_t* __restrict__ ent_dst,
+                                                                   const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                   float* __restrict__ out) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // staged trellis codebook, else 4 unused words
     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
     STRATA_SHARED_ALIGN16_U32(s_hq_buf, GRP_NC * 20 * 9);
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
-        // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
-        // block takes the chunks blockIdx.x, + gridDim.x, ... of one staged codebook and one staged set of activations
-        // (the launch shrinks the grid to match).  The sums are row_dot_40_sub8's, as the IQ4_NL rows.
+        // Trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk.
         if (hb == 20) {
             const int t = threadIdx.x & 7;
             const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
@@ -390,9 +435,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    __syncthreads();
-                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    __syncthreads();
+                    iq_grp_lds_barrier();
+                    iq_grp_stage_words_256(s_hq_buf, src, words);
+                    iq_grp_lds_barrier();
                     for (int rc = blockIdx.x; rc * 32 < L.n_embd; rc += gridDim.x) {
                         const int r = rc * 32 + (threadIdx.x >> 3);
                         if (r >= L.n_embd) continue;
@@ -441,9 +486,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    iq_sync_lds();
+                    if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
+                    iq_grp_stage_words_256(s_hq_buf, src, words);
+                    iq_grp_lds_barrier();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -488,9 +533,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    iq_sync_lds();
+                    if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
+                    iq_grp_stage_words_256(s_hq_buf, src, words);
+                    iq_grp_lds_barrier();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -538,16 +583,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     const int n = min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
                     const int words = n * (16 * 9);
-                    if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-                    if (((uintptr_t) src & 15u) == 0u) {
-                        const int4* src4 = reinterpret_cast<const int4*>(src);
-                        int4* dst4 = reinterpret_cast<int4*>(s_hq_buf);
-                        const int n4 = words >> 2;
-                        for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = src4[i];
-                    } else {
-                        for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    }
-                    iq_sync_lds();
+                    if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
+                    iq_grp_stage_words_256(s_hq_buf, src, words);
+                    iq_grp_lds_barrier();
                     if (valid_r) {
                         if (n == 1) {
                             const int off1[1] = { 0 };
@@ -592,9 +630,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                 const int n = min(GRP_NC, e1 - e);
                 const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                 const int words = n * (20 * 9);
-                if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
-                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                iq_sync_lds();
+                if (g > (int) blockIdx.y || e > e0) iq_grp_lds_barrier();
+                iq_grp_stage_words_256(s_hq_buf, src, words);
+                iq_grp_lds_barrier();
                 if (valid_r) {
                     if (n == 1) {
                         const int off1[1] = { 0 };

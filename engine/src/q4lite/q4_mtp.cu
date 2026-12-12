@@ -14,6 +14,7 @@
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -46,11 +47,15 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     if (static_cast<uint64_t>(rows) * (I.c.D / 256) * sk_bytes(4) != th->bytes) { err = "screen head: byte count does not match [rows, D] S4_K"; return false; }
     std::vector<uint8_t> raw;
     if (!f.read_tensor(*ti, 2, raw, err)) return false;
-    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen ids H2D", err) ||
+    if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice, I.s), "screen ids H2D", err) ||
+        !cu_ok(cudaStreamSynchronize(I.s), "screen ids sync", err) ||
         !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
         return false;
     if (!f.read_tensor(*th, 2, raw, err)) return false;
-    if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
+    if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) ||
+        !cu_ok(cudaMemcpyAsync(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice, I.s), "screen head H2D", err) ||
+        !cu_ok(cudaStreamSynchronize(I.s), "screen head sync", err)) return false;
     I.screen.p = static_cast<const uint8_t*>(I.screen_buf);
     I.screen.code = 4;
     I.screen.rows = rows;
@@ -97,19 +102,8 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     return true;
 }
 
-// draft step j (1-based, j >= 1): Rsel + the token d_dr[j - 1] at position (next window start) - 1 + j -> d_dr[j]; graph-captured after one eager call
-bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
-    auto launch = [&](cudaStream_t st) -> bool {
-        gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
-        attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
-        conf_dst = d_conf + j;
-        return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
-    };
-    return run_graph(gstep[j], gstate_step[j], launch, err);
-}
-
-bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err) {
+template <class BodyFn>
+bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, BodyFn&& body_fn, std::string& err) {
     if (state == 0 || !use_graphs) {   // first call: eagerly (kernel warm-up)
         const bool ok = body_fn(s);
         if (ok && use_graphs) state = 1;
@@ -127,6 +121,18 @@ bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function
         state = 2;
     }
     return cu_ok(cudaGraphLaunch(ge, s), "MTP graph launch", err);
+}
+
+// draft step j (1-based, j >= 1): Rsel + the token d_dr[j - 1] at position (next window start) - 1 + j -> d_dr[j]; graph-captured after one eager call
+bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
+    auto launch = [&](cudaStream_t st) -> bool {
+        gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
+        attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
+        auto nosec = [](const char*) {};
+        conf_dst = d_conf + j;
+        return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
+    };
+    return run_graph(gstep[j], gstate_step[j], launch, err);
 }
 
 bool Q4Mtp::set_tail(int T, std::string& err) {
@@ -147,7 +153,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = I.d_conf;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
@@ -158,7 +164,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         const int HD = I.c.hcD();
         gpu::tail_prep(sd.ids, sd.am, sd.keep, sd.R, N, I.tail, HD, sd.p0, I.d_ids, I.d_Rtail, I.d_aux, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
-        const std::function<void(const char*)> nosec = [](const char*) {};
+        auto nosec = [](const char*) {};
         I.conf_dst = I.d_conf;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
@@ -399,14 +405,14 @@ bool SpecDecoder::warm(std::string& err) {
         eng_.reset();
         mtp_.reset();
         int rep[40];
-        std::vector<int> tmp(16);
+        int tmp[16];
         for (int i = 0; i < 16; ++i) tmp[i] = 1000 + 37 * i;
         // a 2-token prefill gives the windows a context; the drafter has no rows (only its warm-up matters)
         int am0 = -1;
-        if (!eng_.forward(tmp.data(), 2, 1, nullptr, err, &am0)) return false;
+        if (!eng_.forward(tmp, 2, 1, nullptr, err, &am0)) return false;
         for (int n = 2; n <= lk_.max_t; ++n) {
             if (!eng_.window_ok(n)) continue;
-            if (!eng_.spec_launch(tmp.data(), n, err)) return false;
+            if (!eng_.spec_launch(tmp, n, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), n, rep, err)) return false;
             eng_.spec_finish(std::max(1, std::min(rep[0], n)));
         }
@@ -432,6 +438,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
+    if (sp.has_penalty() && sp.pen_last_n != 0) {
+        scratch.reserve(static_cast<size_t>(sp.pen_last_n > 0 ? sp.pen_last_n : 256));
+    }
     static const bool lf_env_on = [] {
         const char* e = std::getenv("STRATA_Q4_LOGITS_FILTER_GPU");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -444,6 +453,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     std::vector<gpu::FilteredLogitsRow> win_filt;
     if (use_gpu_filter) win_filt.resize(static_cast<size_t>(maxN));
     if (sampled && !use_gpu_filter) win_lg.resize(static_cast<size_t>(maxN) * V);
+    if (sampled && legacy_spec_sample) hist.reserve(seq.size() + static_cast<size_t>(maxN));
     Dist dist;
     if (host_src) hd_->rebuild(seq);
     auto adapt_w = strata::spec::AdaptiveDraftWidth::from_env(1, K);
@@ -599,6 +609,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     st = SpecStats();
     st.K = K;
     out.clear();
+    out.reserve(static_cast<size_t>(std::max(0, gen)));
     eng.reset();
     mtp.reset();
     const int maxt = eng.opt.max_tokens;
@@ -697,6 +708,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     st = SpecStats();
     st.K = K;
     out.clear();
+    out.reserve(static_cast<size_t>(std::max(0, gen)));
     eng.reset();
     mtp.reset();
     const int V = eng.vocab();

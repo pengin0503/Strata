@@ -1,19 +1,9 @@
 #pragma once
 // src/kernels/cuda/s2_expert_grouped_kernels.cuh
 // Split from engine/src/kernels/cuda/s2_expert_grouped.cu (Wave 24 modular split).
-// Device helpers and __global__ kernels for grouped S2 MoE experts.
-//
-// Wave 24: RDNA3/RDNA4 (gfx11/gfx12) in-register Wave32 DPP (permlanex16 + row_xmask) for warp_sum,
-// warp_max_xor, and row_dot_cpu_order sub-warp reductions (excluding STRATA_HIP_GFX906 / CUDA), plus
-// bank-conflict-free SoA LDS staging for gu_grouped_kernel and down_grouped_kernel.
-
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_S2_GRP_DPP_W32 1
-#else
-#define STRATA_S2_GRP_DPP_W32 0
-#endif
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive device helpers and kernels
+// for grouped S2 MoE experts: pure Wave32 DPP (permlanex16 + mov_dpp), sudot4 (v_dot4_i32_iu8),
+// WGP-safe lgkmcnt(0)-only LDS barriers, tuned __launch_bounds__, and SoA LDS staging.
 
 __device__ __forceinline__ float f16_at(const uint8_t* p) {
     return __half2float(__ushort_as_half((uint16_t) (p[0] | (p[1] << 8))));
@@ -24,46 +14,39 @@ __device__ __forceinline__ float f16_ld(const uint8_t* p) {
     return __half2float(__ushort_as_half(*(const unsigned short*) p));
 }
 
+// RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
 __device__ __forceinline__ void s2_sync_lds() {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#else
-    __syncthreads();
-#endif
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
+// RDNA3 (gfx1101) signed 4xINT8 dot product via sudot4 -> v_dot4_i32_iu8 ... neg_lo:[1,1,0].
+__device__ __forceinline__ int s2_dp4a(int a, int b, int c) {
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+}
+
+// Pure Wave32 DPP reduction (permlanex16 + mov_dpp row_xmask): zero LDS/ds_bpermute traffic.
 __device__ __forceinline__ float warp_sum(float v) {
-#if STRATA_S2_GRP_DPP_W32
-    // Bit-exact with the 16/8/4/2/1 reduction tree for lane 0; replaces ds_bpermute with register DPP.
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
-    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
     return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(kWarpFullMask, v, off);
-    return v;
-#endif
 }
 
 __device__ __forceinline__ float warp_max_xor(float v) {
-#if STRATA_S2_GRP_DPP_W32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false)));
     return v;
-#else
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(kWarpFullMask, v, off));
-    return v;
-#endif
 }
 
-// Expand 4 packed 2-bit codes in one byte into 4 byte lanes for `__dp4a`.
+// Expand 4 packed 2-bit codes in one byte into 4 byte lanes for `s2_dp4a`.
 __device__ __forceinline__ int expand_byte_codes(unsigned cbyte) {
     return (int) ((cbyte & 3u) | (((cbyte >> 2) & 3u) << 8) | (((cbyte >> 4) & 3u) << 16) |
                   (((cbyte >> 6) & 3u) << 24));
@@ -101,8 +84,8 @@ __device__ __forceinline__ float row_dot_s2_q8(const uint8_t* __restrict__ codes
             const int cw = expand_byte_codes(cb[j]);
             int xw;
             memcpy(&xw, xq + 4 * j, 4);
-            s = STRATA_DP4A(cw, xw, s);
-            hx = STRATA_DP4A(ones, xw, hx);
+            s = s2_dp4a(cw, xw, s);
+            hx = s2_dp4a(ones, xw, hx);
         }
         const float dw = f16_at(scales + (size_t) (c >> 1) * 2);
         acc += dw * dx * (float) (s - hx);
@@ -111,7 +94,7 @@ __device__ __forceinline__ float row_dot_s2_q8(const uint8_t* __restrict__ codes
 }
 
 /// GATE AND UP, ONE WARP PER ROW (gate-major output).
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 gu_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ slot_index,
           long long blob_bytes, const uint8_t* __restrict__ x_q8_0,
           const float* __restrict__ x_scales, float* __restrict__ gate_up, int n_hits,
@@ -146,22 +129,22 @@ __device__ __forceinline__ float s2_swiglu_op(float g, float u) {
     return (g / (1.0f + __expf(-g))) * u;
 }
 
-__global__ void __launch_bounds__(THREADS) swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
+__global__ void __launch_bounds__(THREADS, 4) swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pairs) return;
     gate_up[i] = s2_swiglu_op(gate_up[i], gate_up[n_pairs + i]);
 }
 
-__global__ void __launch_bounds__(THREADS) swiglu_vec4_kernel(float4* __restrict__ gate_up4, long long n4) {
+__global__ void __launch_bounds__(THREADS, 4) swiglu_vec4_kernel(float4* __restrict__ gate_up4, long long n4) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
-    const float4 g = __ldg(gate_up4 + i);
-    const float4 u = __ldg(gate_up4 + n4 + i);
+    const float4 g = gate_up4[i];
+    const float4 u = gate_up4[n4 + i];
     gate_up4[i] = make_float4(s2_swiglu_op(g.x, u.x), s2_swiglu_op(g.y, u.y),
                               s2_swiglu_op(g.z, u.z), s2_swiglu_op(g.w, u.w));
 }
 
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 4)
 swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pairs,
                                    uint8_t* __restrict__ blocks, float* __restrict__ scales) {
     const long long n_blocks = n_pairs >> 5;
@@ -174,7 +157,7 @@ swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pair
     uint8_t* out = blocks + b * 34;
 
     const float amax = warp_max_xor(fabsf(xv));
-    const float s = amax > 0.f ? amax / 127.f : 0.f;
+    const float s = amax > 0.f ? amax * (1.0f / 127.0f) : 0.f;
     const float inv = s > 0.f ? 1.f / s : 0.f;
     if (lane == 0) {
         scales[b] = s;
@@ -190,7 +173,7 @@ swiglu_quantize_q8_0_scaled_kernel(float* __restrict__ gate_up, long long n_pair
 }
 
 /// DOWN, ONE WARP PER ROW.
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 down_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ slot_index,
             const int32_t* __restrict__ dst_index, long long blob_bytes,
             const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
@@ -213,7 +196,7 @@ down_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ s
     if (lane == 0) out[(size_t) dst_index[h] * H + r] = s;
 }
 
-// A chunk's two code words as the eight `dp4a` operands that pair with `X[0..7]`.
+// A chunk's two code words as the eight `s2_dp4a` operands that pair with `X[0..7]`.
 __device__ __forceinline__ void expand_codes(uint2 cb, int m[8]) {
     const unsigned M = 0x03030303u;
     m[0] = (int) (cb.x & M);
@@ -227,7 +210,7 @@ __device__ __forceinline__ void expand_codes(uint2 cb, int m[8]) {
 }
 
 // The 32 int8 of the `block_q8_0` at `xb` regrouped into `X[0..7]` and their sum `hx`.
-// Uses 128-bit `uint4` coalesced loads when `p` is 16-byte aligned, falling back to 32-bit `__ldg`.
+// Uses 128-bit `uint4` coalesced loads when `p` is 16-byte aligned, falling back to 32-bit loads.
 __device__ __forceinline__ int load_x_chunk(const uint8_t* __restrict__ xb, int X[8]) {
     const uint8_t* q = xb + 2;
     const int off = (int) ((uintptr_t) q & 3);
@@ -235,21 +218,21 @@ __device__ __forceinline__ int load_x_chunk(const uint8_t* __restrict__ xb, int 
     const unsigned sh = (unsigned) off * 8;
     unsigned v[9];
     if (((uintptr_t) p & 15u) == 0) {
-        const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(p));
-        const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(p + 4));
+        const uint4 v0 = *reinterpret_cast<const uint4*>(p);
+        const uint4 v1 = *reinterpret_cast<const uint4*>(p + 4);
         v[0] = v0.x; v[1] = v0.y; v[2] = v0.z; v[3] = v0.w;
         v[4] = v1.x; v[5] = v1.y; v[6] = v1.z; v[7] = v1.w;
     } else {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = __ldg(p + j);
+        for (int j = 0; j < 8; ++j) v[j] = p[j];
     }
-    v[8] = off != 0 ? __ldg(p + 8) : 0u;
+    v[8] = off != 0 ? p[8] : 0u;
     unsigned n[8];
     int hx = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         n[j] = (unsigned) ((((unsigned long long) v[j + 1] << 32) | v[j]) >> sh);
-        hx = STRATA_DP4A(0x01010101, (int) n[j], hx);
+        hx = s2_dp4a(0x01010101, (int) n[j], hx);
     }
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -268,7 +251,7 @@ __device__ __forceinline__ int load_x_chunk(const uint8_t* __restrict__ xb, int 
 __device__ __forceinline__ int chunk_s(const int m[8], const int X[8]) {
     int s = 0;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) s = STRATA_DP4A(m[j], X[j], s);
+    for (int j = 0; j < 8; ++j) s = s2_dp4a(m[j], X[j], s);
     return s;
 }
 
@@ -278,7 +261,7 @@ __device__ __forceinline__ void load_staged_x(const int* __restrict__ xs_w, int 
 }
 
 /// `gu_kernel`, new: ONE WARP PER (gate, up) PAIR.
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 gu_pair_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ slot_index,
                long long blob_bytes, const uint8_t* __restrict__ x_q8_0,
                const float* __restrict__ x_scales, float* __restrict__ gate_up, int n_hits,
@@ -322,7 +305,7 @@ gu_pair_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict_
 }
 
 /// `down_kernel`, new: ONE WARP PER PAIR OF ROWS `r, r + 1` of one hit.
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 down_pair_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restrict__ slot_index,
                  const int32_t* __restrict__ dst_index, long long blob_bytes,
                  const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
@@ -362,13 +345,19 @@ down_pair_kernel(const uint8_t* __restrict__ blob_base, const int32_t* __restric
     out[o + 1] = s1;
 }
 
-__global__ void __launch_bounds__(THREADS)
-activation_correction_kernel(const uint8_t* q8, const float* scales, float* hx, int chunks) {
+__global__ void __launch_bounds__(THREADS, 4)
+activation_correction_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ scales,
+                             float* __restrict__ hx, int chunks) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= chunks) return;
     const int8_t* q = (const int8_t*) (q8 + (size_t) c * 34 + 2);
     int sum = 0;
-    for (int j = 0; j < 32; ++j) sum += q[j];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int xw;
+        memcpy(&xw, q + 4 * j, 4);
+        sum = s2_dp4a(0x01010101, xw, sum);
+    }
     hx[c] = __fmul_rn(scales[c], (float) sum);
 }
 
@@ -376,7 +365,7 @@ __device__ __forceinline__ int dot4(const uint8_t* codes, const int8_t* q) {
     const int cw = expand_byte_codes(*codes);
     int xw;
     memcpy(&xw, q, sizeof xw);
-    return STRATA_DP4A(cw, xw, 0);
+    return s2_dp4a(cw, xw, 0);
 }
 
 __device__ __forceinline__ float row_dot_cpu_order(const uint8_t* codes, const uint8_t* scales,
@@ -396,20 +385,14 @@ __device__ __forceinline__ float row_dot_cpu_order(const uint8_t* codes, const u
             corr = __fadd_rn(corr, __fmul_rn(d, __fadd_rn(hx[2 * b], hx[2 * b + 1])));
     }
     // _mm_add_ps(low128, high128), then two _mm_hadd_ps. The pair order is 4, 1, 2.
-#if STRATA_S2_GRP_DPP_W32
-    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(acc), 0x164, 0xf, 0xf, false)));
-    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(acc), 0x161, 0xf, 0xf, false)));
-    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(acc), 0x162, 0xf, 0xf, false)));
-#else
-    acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 4, 8));
-    acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 1, 8));
-    acc = __fadd_rn(acc, __shfl_down_sync(kWarpFullMask, acc, 2, 8));
-#endif
+    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x164, 0xf, 0xf, false)));
+    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x161, 0xf, 0xf, false)));
+    acc = __fadd_rn(acc, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(acc), 0x162, 0xf, 0xf, false)));
     return __fsub_rn(acc, corr);  // Only lane zero is consumed.
 }
 
 template <bool DOWN>
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 cpu_order_projection_kernel(const uint8_t* blob_base, const int32_t* slots,
                             const int32_t* destinations, long long blob_bytes,
                             const uint8_t* xq, const float* xs, const float* hx,
@@ -433,7 +416,7 @@ cpu_order_projection_kernel(const uint8_t* blob_base, const int32_t* slots,
     else out[((r & 1) ? (size_t) n_hits * FF : 0) + (size_t) h * FF + (r >> 1)] = value;
 }
 
-__global__ void __launch_bounds__(THREADS) cpu_order_swiglu_kernel(float* gu, int pairs) {
+__global__ void __launch_bounds__(THREADS, 4) cpu_order_swiglu_kernel(float* gu, int pairs) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const float g = gu[i];
@@ -441,7 +424,7 @@ __global__ void __launch_bounds__(THREADS) cpu_order_swiglu_kernel(float* gu, in
     gu[i] = __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, eg)), gu[pairs + i]);
 }
 
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 4)
 cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float* scales, float* hx, int chunks) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= chunks) return;
@@ -466,8 +449,8 @@ cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float* scales, float*
     hx[c] = __fmul_rn(s, (float) sum);
 }
 
-// Plan v0.3 P4 token graph: one warp; k <= 32.
-__global__ void __launch_bounds__(32)
+// Plan v0.3 P4 token graph: one Wave32; k <= 32.
+__global__ void __launch_bounds__(32, 4)
 hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row, int k,
                   int n_expert, int32_t* __restrict__ slot, int32_t* __restrict__ dst,
                   int32_t* __restrict__ count) {
@@ -477,7 +460,7 @@ hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ r
         const int e = ids[lane];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-    const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
+    const unsigned hit = (unsigned) __ballot(s >= 0);
     if (s >= 0) {
         const int at = __popc(hit & ((1u << lane) - 1u));
         slot[at] = s;
@@ -486,10 +469,10 @@ hit_select_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ r
     if (lane == 0) *count = __popc(hit);
 }
 
-// Plan v0.3 P6: up to 128 routed entries; four warps, ballots compacted in entry order.
+// Plan v0.3 P6: up to 128 routed entries; four Wave32s, ballots compacted in entry order.
 static_assert(4u * sizeof(int) <= kGfx1101MaxLdsBytes,
               "hit_select_multi_kernel LDS exceeds gfx1101 65536 B/CU budget");
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row, int n,
                         int n_expert, int32_t* __restrict__ slot, int32_t* __restrict__ dst,
                         int32_t* __restrict__ count) {
@@ -500,7 +483,7 @@ hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restri
         const int e = ids[i];
         if (e >= 0 && e < n_expert) s = res_row[e];
     }
-    const unsigned hit = (unsigned) __ballot_sync(kWarpFullMask, s >= 0);
+    const unsigned hit = (unsigned) __ballot(s >= 0);
     if (lane == 0) warp_count[warp] = __popc(hit);
     s2_sync_lds();
     int before = 0;
@@ -513,7 +496,7 @@ hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restri
     if (i == 0) *count = warp_count[0] + warp_count[1] + warp_count[2] + warp_count[3];
 }
 
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 4)
 add_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
                 const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n_embd) {
     const int h = blockIdx.y;
@@ -523,7 +506,7 @@ add_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
         parts[row + i] += hit_out[row + i];
 }
 
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 4)
 add_hits_vec4_kernel(float4* __restrict__ parts4, const float4* __restrict__ hit_out4,
                      const int32_t* __restrict__ dst, const int32_t* __restrict__ count, int n4) {
     const int h = blockIdx.y;
@@ -531,7 +514,7 @@ add_hits_vec4_kernel(float4* __restrict__ parts4, const float4* __restrict__ hit
     const size_t row4 = (size_t) dst[h] * (size_t) n4;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
         float4 p = parts4[row4 + i];
-        const float4 a = __ldg(hit_out4 + row4 + i);
+        const float4 a = hit_out4[row4 + i];
         p.x += a.x;
         p.y += a.y;
         p.z += a.z;
@@ -559,14 +542,14 @@ __device__ __forceinline__ float chunk_dot_soa(uint2 cb, const int* xw_base, int
     for (int j = 0; j < 8; ++j) {
         const int cw = expand_byte_codes(cbytes[j]);
         const int xw = xw_base[j * nc + c];
-        s = STRATA_DP4A(cw, xw, s);
-        hx = STRATA_DP4A(ones, xw, hx);
+        s = s2_dp4a(cw, xw, s);
+        hx = s2_dp4a(ones, xw, hx);
     }
     return dw * dx * (float) (s - hx);
 }
 
 template <int SKIP>
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                   const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales,
@@ -621,7 +604,7 @@ gu_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
 }
 
 template <int SKIP>
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 down_grouped_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
                     const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
@@ -674,7 +657,7 @@ __device__ __forceinline__ void stage_chunk(const uint8_t* __restrict__ xb, floa
 }
 
 template <int SKIP, int MAX_E = GMAX>
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                     const uint8_t* __restrict__ x_q8_0, const float* __restrict__ x_scales,
@@ -782,7 +765,7 @@ gu_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_
 }
 
 template <int SKIP, int MAX_E = GMAX>
-__global__ void __launch_bounds__(THREADS)
+__global__ void __launch_bounds__(THREADS, 2)
 down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                       const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
                       const uint8_t* __restrict__ h_q8_0, const float* __restrict__ h_scales,
@@ -878,7 +861,7 @@ down_grouped_t_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
 }
 
 // Plan v0.3 P6: groups built on the device when every expert is resident at `base + id * blob` (the MTP layer).
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                       long long blob, unsigned long long* __restrict__ grp_ptr,
                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,

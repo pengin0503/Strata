@@ -1,5 +1,8 @@
 #pragma once
 // Split part of mix_mad1_gfx1101.cu: dedup MoE (with opt-in VGPR128 split) + MTP Q4 kernels.
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive optimizations:
+// pure Wave32 DPP (permlanex16 + mov_dpp), WGP-safe lgkmcnt(0)-only LDS barriers,
+// LDS bank-conflict padding, and tuned __launch_bounds__.
 namespace strata::kernels {
 
 // ============================================================================
@@ -7,7 +10,35 @@ namespace strata::kernels {
 // ============================================================================
 namespace {
 
-__global__ void __launch_bounds__(64)
+// RDNA3 (gfx1101) WGP-safe lgkmcnt(0)-only LDS barrier: avoids draining in-flight VMEM loads.
+__device__ __forceinline__ void mix_dedup_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Pure Wave32 DPP float sum reduction (permlanex16 + mov_dpp row_xmask): zero ds_bpermute traffic.
+__device__ __forceinline__ float mix_dedup_wave32_sum_dpp(float v) {
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+}
+
+// Pure Wave32 DPP int32 max reduction (permlanex16 + mov_dpp row_xmask).
+__device__ __forceinline__ int mix_dedup_wave32_max_i32_dpp(int v) {
+    v = max(v, __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false));
+    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x168, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x164, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x162, 0xf, 0xf, false));
+    v = max(v, __builtin_amdgcn_mov_dpp(v, 0x161, 0xf, 0xf, false));
+    return v;
+}
+
+__global__ void __launch_bounds__(64, 4)
 moe_dedup_plan_kernel(
     const int32_t* __restrict__ top_ids,
     Mix1DedupPlan* __restrict__ plan,
@@ -19,7 +50,7 @@ moe_dedup_plan_kernel(
     __shared__ uint8_t s_rep[64];
     const int32_t my_eid = (tid < M) ? top_ids[tid] : -1;
     s_ids[tid] = my_eid;
-    __syncthreads();
+    mix_dedup_lds_barrier();
 
     bool is_rep = (tid < M);
     if (is_rep) {
@@ -31,7 +62,7 @@ moe_dedup_plan_kernel(
         }
     }
     s_rep[tid] = is_rep ? 1 : 0;
-    __syncthreads();
+    mix_dedup_lds_barrier();
 
     int n_uniq = 0;
     int g = 0;
@@ -161,7 +192,7 @@ __device__ __forceinline__ void mix_mad1_chunk_multi_device(
         for (int c = 0; c < C; ++c) {
             float acc = row_acc[r][c];
             if constexpr (USE_DPP) {
-                acc = wave32_sum_dpp(acc);
+                acc = mix_dedup_wave32_sum_dpp(acc);
             } else {
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
@@ -171,7 +202,7 @@ __device__ __forceinline__ void mix_mad1_chunk_multi_device(
             if (lane == 0) smem[wave_id][r][c] = acc;
         }
     }
-    __syncthreads();
+    mix_dedup_lds_barrier();
 
     if (tid < CHUNK_ROWS) {
         const float sc = f32_scale[chunk_base + tid];
@@ -214,7 +245,7 @@ __device__ __forceinline__ void dispatch_dedup_bits(
 }
 
 template <int MAX_C, bool USE_DPP = false>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 2)
 moe_dedup_gate_up_batch_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const Mix1DedupPlan* __restrict__ plan,
@@ -266,7 +297,7 @@ moe_dedup_gate_up_batch_kernel(
                     d_gu[static_cast<size_t>(grp.slots[1]) * n_out + chunk_base + sub * 8 + tid] = out_vals[1];
                     d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
                 }
-                if (sub == 0) __syncthreads();
+                if (sub == 0) mix_dedup_lds_barrier();
             }
         } else if constexpr (MAX_C >= 4) {
             if (cnt == 4 || MAX_C == 4) {
@@ -284,7 +315,7 @@ moe_dedup_gate_up_batch_kernel(
                         d_gu[static_cast<size_t>(grp.slots[2]) * n_out + chunk_base + sub * 8 + tid] = out_vals[2];
                         d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
                     }
-                    if (sub == 0) __syncthreads();
+                    if (sub == 0) mix_dedup_lds_barrier();
                 }
             } else if constexpr (MAX_C >= 5) {
                 const float* x_ptrs[5] = {
@@ -303,7 +334,7 @@ moe_dedup_gate_up_batch_kernel(
                         d_gu[static_cast<size_t>(grp.slots[3]) * n_out + chunk_base + sub * 8 + tid] = out_vals[3];
                         d_gu[static_cast<size_t>(grp.slots[4]) * n_out + chunk_base + sub * 8 + tid] = out_vals[4];
                     }
-                    if (sub == 0) __syncthreads();
+                    if (sub == 0) mix_dedup_lds_barrier();
                 }
             }
         }
@@ -311,7 +342,7 @@ moe_dedup_gate_up_batch_kernel(
 }
 
 template <int MAX_C, int NUM_WAVES = 4, bool USE_DPP = false>
-__global__ void __launch_bounds__(NUM_WAVES * 32)
+__global__ void __launch_bounds__(NUM_WAVES * 32, 2)
 moe_dedup_down_batch_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const Mix1DedupPlan* __restrict__ plan,
@@ -364,7 +395,7 @@ moe_dedup_down_batch_kernel(
                     d_down_tmp[s1 * n_embd + chunk_base + sub * 8 + tid] = out_vals[1];
                     d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
                 }
-                if (sub == 0) __syncthreads();
+                if (sub == 0) mix_dedup_lds_barrier();
             }
         } else if constexpr (MAX_C >= 4) {
             if (cnt == 4 || MAX_C == 4) {
@@ -382,7 +413,7 @@ moe_dedup_down_batch_kernel(
                         d_down_tmp[s2 * n_embd + chunk_base + sub * 8 + tid] = out_vals[2];
                         d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
                     }
-                    if (sub == 0) __syncthreads();
+                    if (sub == 0) mix_dedup_lds_barrier();
                 }
             } else if constexpr (MAX_C >= 5) {
                 const size_t s0 = grp.slots[0];
@@ -401,14 +432,14 @@ moe_dedup_down_batch_kernel(
                         d_down_tmp[s3 * n_embd + chunk_base + sub * 8 + tid] = out_vals[3];
                         d_down_tmp[s4 * n_embd + chunk_base + sub * 8 + tid] = out_vals[4];
                     }
-                    if (sub == 0) __syncthreads();
+                    if (sub == 0) mix_dedup_lds_barrier();
                 }
             }
         }
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_moe_combine_shared_hc_inject_batch_kernel(
     float* __restrict__ d_h,
     const float* __restrict__ d_down_tmp,
@@ -630,7 +661,7 @@ __device__ __forceinline__ uint32_t quant_q4_nib(int8_t c, float inv) {
     return static_cast<uint32_t>(q + 8);
 }
 
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_quantize_i8_to_q4_kernel(
     const int8_t* __restrict__ i8_codes,
     const uint16_t* __restrict__ i8_scale_bf16,
@@ -661,11 +692,7 @@ mix_quantize_i8_to_q4_kernel(
         int a1 = c1 < 0 ? -static_cast<int>(c1) : static_cast<int>(c1);
         int a2 = c2 < 0 ? -static_cast<int>(c2) : static_cast<int>(c2);
         int a3 = c3 < 0 ? -static_cast<int>(c3) : static_cast<int>(c3);
-        int m = max(max(a0, a1), max(a2, a3));
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            m = max(m, __shfl_xor(m, off, 32));
-        }
+        int m = mix_dedup_wave32_max_i32_dpp(max(max(a0, a1), max(a2, a3)));
 
         const float inv = (m > 0) ? (7.0f / static_cast<float>(m)) : 0.0f;
         if (lane == 0) {
@@ -688,7 +715,7 @@ mix_quantize_i8_to_q4_kernel(
     }
 }
 
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_q4_bf16g_gemv_kernel(
     const uint8_t* __restrict__ q4_codes,
     const uint16_t* __restrict__ q4_scale_bf16,
@@ -729,7 +756,7 @@ mix_q4_bf16g_gemv_kernel(
         sum = fmaf(acc1, gs1, sum);
     }
 
-    sum = wave32_sum_dpp(sum);
+    sum = mix_dedup_wave32_sum_dpp(sum);
     if (lane == 0) {
         y[row] = sum;
     }
@@ -774,7 +801,7 @@ void mix_q4_bf16g_gemv_f32(
 }
 
 namespace {
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_gdn_gates_kernel(
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -816,7 +843,7 @@ void mix_gdn_gates_f32(
 
 namespace {
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 mix_swiglu_fwht128_batch_f32_kernel(
     const float* __restrict__ d_gate,
     const float* __restrict__ d_up,
@@ -838,7 +865,7 @@ mix_swiglu_fwht128_batch_f32_kernel(
     reinterpret_cast<float4*>(d_out_rot + off)[lane] = out4;
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 mix_swiglu_fwht128_batch_f16_kernel(
     const float* __restrict__ d_gate,
     const float* __restrict__ d_up,
@@ -864,7 +891,7 @@ mix_swiglu_fwht128_batch_f16_kernel(
     reinterpret_cast<uint2*>(d_out_rot_f16 + off)[lane] = u2;
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 mix_fwht128_batch_to_f16_kernel(
     const float* __restrict__ d_x,
     float* __restrict__ d_x_rot_f32,
@@ -889,7 +916,7 @@ mix_fwht128_batch_to_f16_kernel(
     reinterpret_cast<uint2*>(d_x_rot_f16 + off)[lane] = u2;
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_gather_rows_f32_to_f16_kernel(
     const float* __restrict__ src,
     const int* __restrict__ idx,
@@ -911,7 +938,7 @@ mix_gather_rows_f32_to_f16_kernel(
 }
 
 template <int T>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_gdn_ab_gates_batch_kernel(
     const float* __restrict__ w_a,
     const float* __restrict__ w_b,
@@ -923,8 +950,9 @@ mix_gdn_ab_gates_batch_kernel(
     int hv,
     int K) {
     // 1 head h per block, 4 Wave32s split K -> 32 blocks, zero d_a/d_b memory traffic!
-    __shared__ float s_a[4][T];
-    __shared__ float s_b[4][T];
+    // Pad inner dim to odd (T | 1) to eliminate LDS bank conflicts across warps at T=2,4.
+    __shared__ float s_a[4][T | 1];
+    __shared__ float s_b[4][T | 1];
     const int h = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -956,11 +984,11 @@ mix_gdn_ab_gates_batch_kernel(
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-        const float sa = wave32_sum_dpp(acc_a[t]);
-        const float sb = wave32_sum_dpp(acc_b[t]);
+        const float sa = mix_dedup_wave32_sum_dpp(acc_a[t]);
+        const float sb = mix_dedup_wave32_sum_dpp(acc_b[t]);
         if (lane == 0) { s_a[warp][t] = sa; s_b[warp][t] = sb; }
     }
-    __syncthreads();
+    mix_dedup_lds_barrier();
     if (tid < T) {
         const float a_val = s_a[0][tid] + s_a[1][tid] + s_a[2][tid] + s_a[3][tid];
         const float b_val = s_b[0][tid] + s_b[1][tid] + s_b[2][tid] + s_b[3][tid];

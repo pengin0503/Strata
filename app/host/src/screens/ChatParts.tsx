@@ -14,7 +14,7 @@ import type { PreviewArtifact } from '../lib/artifacts';
 import type { ChatMessage, Session } from '../lib/types';
 import type { Quote } from '../lib/quotes';
 import type { TimeSkipRun } from '../lib/time-skip';
-import { cleanQuotePreview, formatResponseStatsParts, isFinitePositive, type BranchRequest, type ComposerAttachment, type SelectionPopup } from './ChatHelpers';
+import { cleanQuotePreview, formatResponseStatsParts, isFinitePositive, isImeComposingEvent, type BranchRequest, type ComposerAttachment, type SelectionPopup } from './ChatHelpers';
 
 const TimeSkipWorking = lazyScreen(() => import('../components/TimeSkipWorking'), m => m.TimeSkipWorking);
 
@@ -46,11 +46,11 @@ export function BranchChatDialog({ id, request, onClose }: { id: string; request
           id={id}
           value={title}
           autoFocus
-          onFocus={e => e.currentTarget.select()}
+          onFocus={e => { try { e.currentTarget.select(); } catch { } }}
           onChange={e => setTitle(e.target.value)}
           {...ime.events}
           onKeyDown={e => {
-            if (ime.owns(e)) {
+            if (ime.owns(e) || isImeComposingEvent(e.nativeEvent)) {
               if (e.key === 'Escape') e.stopPropagation();
               return;
             }
@@ -74,7 +74,7 @@ export function QuoteSelectionButton({
   sessionId: string | undefined;
   onQuote: (sessionId: string, sel: SelectionPopup) => void;
 }) {
-  if (!selection || !sessionId) return null;
+  if (!selection || !sessionId || !Number.isFinite(selection.x) || !Number.isFinite(selection.y)) return null;
   return (
     <button
       type="button"
@@ -101,7 +101,8 @@ export function SlashMenuView({
   onPick: (c: SlashMenuItem) => void;
   onHover: (i: number) => void;
 }) {
-  const matches = commands.filter(c => c.label.slice(1).startsWith(query.toLowerCase()));
+  const normalizedQuery = String(query ?? '').toLowerCase();
+  const matches = commands.filter(c => String(c.label ?? '').slice(1).startsWith(normalizedQuery));
   if (!matches.length) {
     return (
       <div className="slashmenu">
@@ -135,8 +136,10 @@ export function QuoteChips({ quotes, session, onRemove }: { quotes: readonly Quo
             title={tr('Go to the quoted message')}
             onClick={() => {
               if (!q.messageId) return;
-              const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(q.messageId) : q.messageId;
-              document.querySelector(`[data-message-id="${escaped}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+              const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(q.messageId) : q.messageId.replace(/["\\]/g, '\\$&');
+              try {
+                document.querySelector(`[data-message-id="${escaped}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+              } catch { }
             }}
           >
             <span className="xs muted">{tr(q.role === 'user' ? 'Quoting you' : 'Quoting the assistant')}</span>
@@ -269,7 +272,7 @@ export function TimeSkipMessageCard({
   }
   if (!timeSkipReal || (timeSkipRun?.job?.files?.length ?? 0) > 0) {
     return (
-      <button className="timeskip-chat-card" onClick={() => onOpenTimeSkip(timeSkipId)}>
+      <button type="button" className="timeskip-chat-card" onClick={() => onOpenTimeSkip(timeSkipId)}>
         <Icon name="branch" size={20} />
         <span><strong>{tr('Time-skip')}</strong><span>{tr(timeSkipDone ? 'Result ready · compare versions' : 'Revising · follow progress')}</span></span>
         <Icon name="chevron" size={16} className="timeskip-card-arrow" />

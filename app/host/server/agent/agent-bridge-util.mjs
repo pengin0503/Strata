@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
  * A cloud route is never forwarded.
  */
 export function agentProvider(route, { budget = 0, sampling = null, forwardAlways = true } = {}) {
+  if (!route || typeof route !== 'object') return '';
   return route.shaped && (forwardAlways || budget || sampling) ? route.shaped[budget] ?? route.route : route.route;
 }
 
@@ -68,14 +69,16 @@ export function agentUnreachable(e) {
  * Create a Harness session, waiting for its plugins to finish starting.
  */
 export async function createSessionWhenReady(create, { readyMs = 60_000, retryMs = 1_500, onWait = () => {}, cancelled = () => false, now = Date.now } = {}) {
-  const until = now() + readyMs;
+  const ready = Number.isFinite(readyMs) && readyMs >= 0 ? readyMs : 60_000;
+  const retry = Number.isFinite(retryMs) && retryMs > 0 ? retryMs : 1_500;
+  const until = now() + ready;
   for (;;) {
     try { return await create(); } catch (e) {
       const text = String(e?.message ?? e ?? '');
       if (!STARTING_UP.test(text)) throw e;
       if (now() >= until) throw new AgentUnavailable('The assistant could not start. Try again in a moment.', 'AGENT_NOT_READY', text);
       onWait();
-      await new Promise(r => setTimeout(r, retryMs));
+      await new Promise(r => setTimeout(r, retry));
       if (cancelled()) return null;
     }
   }
@@ -90,11 +93,11 @@ export function imageParts(images) {
 }
 
 /** A timer that never keeps the process alive by itself. */
-export const after = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
+export const after = (ms, fn) => { const delay = Number.isFinite(ms) && ms >= 0 ? ms : 0; const t = setTimeout(fn, delay); t.unref?.(); return t; };
 
 /** Node 18-compatible AbortSignal combiner (AbortSignal.any requires Node 20.3+) with listener cleanup. */
 export function combineSignals(signals) {
-  const list = (signals ?? []).filter(Boolean);
+  const list = (Array.isArray(signals) ? signals : []).filter(s => s && typeof s.addEventListener === 'function');
   if (list.length === 0) return { signal: new AbortController().signal, cleanup: () => {} };
   if (list.length === 1) return { signal: list[0], cleanup: () => {} };
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
@@ -133,12 +136,14 @@ export function safeParseJsonObject(raw, fallback = null) {
 }
 
 export function beforeAbort(work, signal) {
-  signal.throwIfAborted();
+  if (!signal) return Promise.resolve().then(() => work());
+  if (signal.aborted) return Promise.reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
   return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
+    const abort = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
     signal.addEventListener('abort', abort, { once: true });
     Promise.resolve().then(() => {
-      signal.throwIfAborted();
+      signal.throwIfAborted?.();
+      if (signal.aborted) throw (signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
       return work();
     }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
@@ -165,6 +170,7 @@ function isPidAlive(pid) {
  */
 export async function stopRuntimeCleanly(runtime, { graceMs = 3000, log = () => {} } = {}) {
   if (!runtime) return;
+  const grace = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : 3000;
   try { runtime.events?.close?.(); } catch { /* best effort */ }
   try { runtime.gw?.close?.(); } catch { /* best effort */ }
   const hp = runtime.hp;
@@ -173,8 +179,8 @@ export async function stopRuntimeCleanly(runtime, { graceMs = 3000, log = () => 
     let waitTimer = null;
     try {
       await Promise.race([
-        Promise.resolve(hp.stop({ graceMs })),
-        new Promise(r => { waitTimer = after(graceMs + 2500, r); }),
+        Promise.resolve(hp.stop({ graceMs: grace })),
+        new Promise(r => { waitTimer = after(grace + 2500, r); }),
       ]);
     } catch (e) {
       log(`agent · runtime stop error: ${e?.message ?? e}`);
@@ -204,6 +210,7 @@ export function plainBlocker(reason) {
 
 /** What a goal run says when it ends. */
 export function goalEnding(view) {
+  if (!view || typeof view !== 'object') return '';
   if (view.phase === 'complete') return '\n\n*The goal is complete.*';
   if (view.phase === 'blocked') return `\n\n*The goal stopped: ${plainBlocker(view.blockedReason)}*`;
   if (view.phase === 'paused') return '\n\n*The goal is paused. Type /goal resume to go on.*';
@@ -221,7 +228,8 @@ export function plainGoalError(e) {
 
 /** The Harness session of a chat that existed before the agent did (or moved folders) knows nothing; carry a bounded summary including prior tool actions. */
 export function withEarlierConversation(history, message) {
-  const rows = history.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length))).slice(-12);
+  if (!Array.isArray(history)) return message;
+  const rows = history.filter(m => m && typeof m === 'object' && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length))).slice(-12);
   if (!rows.length) return message;
   const text = rows.map(m => {
     const toolsNote = m.role === 'assistant' && Array.isArray(m.agentTools) && m.agentTools.length

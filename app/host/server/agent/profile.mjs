@@ -87,32 +87,41 @@ export function mcpRows(servers, env, skipped = []) {
   const rows = [];
   const ids = new Set();
   let index = 0;
-  for (const [name, server] of Object.entries(servers ?? {})) {
-    if (!server || server.disabled === true) continue;       // switched off on purpose: not an error
+  const serverEntries = servers && typeof servers === 'object' && !Array.isArray(servers) ? Object.entries(servers) : [];
+  for (const [name, server] of serverEntries) {
+    if (!server || typeof server !== 'object' || Array.isArray(server) || server.disabled === true) continue;       // switched off on purpose: not an error
     // A server that cannot be wired is REPORTED (T6): the model never sees its tools, and a silent drop looked like "the tool does not work".
     if (!validMcpName(name)) { skipped.push({ name, why: 'name' }); continue; }
-    if (!server.command && !server.url) { skipped.push({ name, why: 'address' }); continue; }
+    const command = server.command ? String(server.command).replace(/\0/g, '').trim() : '';
+    const url = server.url ? String(server.url).replace(/\0/g, '').trim() : '';
+    if (!command && !url) { skipped.push({ name, why: 'address' }); continue; }
     if (ids.has(`mcp-${slug(name)}`)) { skipped.push({ name, why: 'duplicate' }); continue; }
     ids.add(`mcp-${slug(name)}`);
     const token = (kind, key, value) => {
       const variable = `STRATA_MCP_${index}_${kind}_${slug(key).replace(/-/g, '_').toUpperCase()}`;
-      env[variable] = String(value);
+      env[variable] = String(value ?? '').replace(/\0/g, '');
       return `@@JS:process.env.${variable}@@`;
     };
     const rawTimeoutSec = server.timeoutSec ?? server.timeout_s ?? server.timeout;
-    const envTimeoutMs = process.env.STRATA_MCP_TIMEOUT_MS && Number(process.env.STRATA_MCP_TIMEOUT_MS) > 0
-      ? Math.round(Number(process.env.STRATA_MCP_TIMEOUT_MS))
+    const envTimeoutNum = Number(process.env.STRATA_MCP_TIMEOUT_MS);
+    const envTimeoutMs = process.env.STRATA_MCP_TIMEOUT_MS && Number.isFinite(envTimeoutNum) && envTimeoutNum > 0
+      ? Math.round(envTimeoutNum)
       : undefined;
-    const timeoutMs = Number(rawTimeoutSec) > 0
-      ? Math.round(Number(rawTimeoutSec) * 1000)
-      : (Number(server.toolCallTimeoutMs) > 0 ? Math.round(Number(server.toolCallTimeoutMs)) : envTimeoutMs);
+    const rawTimeoutNum = Number(rawTimeoutSec);
+    const toolCallTimeoutNum = Number(server.toolCallTimeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeoutNum) && rawTimeoutNum > 0
+      ? Math.round(rawTimeoutNum * 1000)
+      : (Number.isFinite(toolCallTimeoutNum) && toolCallTimeoutNum > 0 ? Math.round(toolCallTimeoutNum) : envTimeoutMs);
+    const cleanCwd = server.cwd ? String(server.cwd).replace(/\0/g, '').trim() : '';
+    const serverEnv = server.env && typeof server.env === 'object' && !Array.isArray(server.env) ? server.env : null;
+    const serverHeaders = server.headers && typeof server.headers === 'object' && !Array.isArray(server.headers) ? server.headers : null;
     const config = {
       serverName: name,
       ...(timeoutMs ? { toolCallTimeoutMs: timeoutMs } : {}),
-      ...(server.command
-        ? { transport: 'stdio', command: String(server.command), args: Array.isArray(server.args) ? server.args.map(String) : [], ...(server.cwd ? { cwd: String(server.cwd) } : {}),
-          ...(server.env && Object.keys(server.env).length ? { env: Object.fromEntries(Object.entries(server.env).map(([k, v]) => [k, token('E', k, v)])) } : {}) }
-        : { transport: 'streamable-http', url: String(server.url), ...(server.headers && Object.keys(server.headers).length ? { headers: Object.fromEntries(Object.entries(server.headers).map(([k, v]) => [k, token('H', k, v)])) } : {}) }),
+      ...(command
+        ? { transport: 'stdio', command, args: Array.isArray(server.args) ? server.args.map(a => String(a).replace(/\0/g, '')) : [], ...(cleanCwd ? { cwd: cleanCwd } : {}),
+          ...(serverEnv && Object.keys(serverEnv).length ? { env: Object.fromEntries(Object.entries(serverEnv).map(([k, v]) => [k, token('E', k, v)])) } : {}) }
+        : { transport: 'streamable-http', url, ...(serverHeaders && Object.keys(serverHeaders).length ? { headers: Object.fromEntries(Object.entries(serverHeaders).map(([k, v]) => [k, token('H', k, v)])) } : {}) }),
     };
     rows.push({ id: `mcp-${slug(name)}`, name: '@deepseek-ai/dsh-mcp-client', config });
     index += 1;
@@ -169,7 +178,8 @@ export function localOutputBudget(context) {
  * of what the window has left after the reply's room works from 16K up to the largest windows. Compaction then starts at about 60 percent.
  */
 export function compactionHeadroom(context, outputBudget, env = process.env) {
-  const room = Math.max(0, (Number.isFinite(context) && context > 0 ? context : 32768) - outputBudget);
+  const out = Number.isFinite(outputBudget) && outputBudget >= 0 ? outputBudget : 0;
+  const room = Math.max(0, (Number.isFinite(context) && context > 0 ? context : 32768) - out);
   return Math.max(512, Math.min(65536, Math.floor(room * headroomFraction(env))));
 }
 
@@ -225,7 +235,8 @@ export function headroomFraction(env = process.env) {
  */
 export function compactionThreshold(context, outputBudget, env = process.env) {
   const w = Number.isFinite(context) && context > 0 ? context : 32768;
-  return Math.floor(Math.min(w * thresholdRatio(env), w - outputBudget - compactionHeadroom(w, outputBudget, env)));
+  const out = Number.isFinite(outputBudget) && outputBudget >= 0 ? outputBudget : 0;
+  return Math.floor(Math.min(w * thresholdRatio(env), w - out - compactionHeadroom(w, out, env)));
 }
 
 /**
@@ -250,7 +261,7 @@ export const REASONING_FORMATS = Object.freeze(['auto', 'default', 'strata', 'de
 /** Whether a connection is OpenRouter (the catalog entry, or its address), whatever address it is reached at. */
 export const isOpenRouter = conn => conn?.provider === 'openrouter' || (() => { try { return /(^|\.)openrouter\.ai$/i.test(new URL(conn.baseUrl).hostname); } catch { return false; } })();
 export function connectionReasoningFormat(conn) {
-  if (conn.protocol !== 'openai-chat') return 'default';
+  if (!conn || conn.protocol !== 'openai-chat') return 'default';
   if (conn.reasoningFormat && conn.reasoningFormat !== 'auto') return conn.reasoningFormat;
   if (isOpenRouter(conn)) return 'openrouter';
   if (conn.provider === 'deepseek') return 'deepseek';
@@ -258,6 +269,7 @@ export function connectionReasoningFormat(conn) {
 }
 
 export function connectionReasoningEfforts(conn, model) {
+  if (!conn || !model) return null;
   const format = connectionReasoningFormat(conn);
   if (model.reasoning === false || (model.reasoning !== true && conn.reasoningFormat !== format)) return null;
   if (/^hy4-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort')) return HY4_LOCAL_EFFORTS;
@@ -366,7 +378,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // pi-ai's OpenAI-compatible client insists on some key before it sends anything. A worker that
     // does not authenticate gets a fixed placeholder; one that does gets its real key, by reference.
     env[keyEnv] = inst.key || 'strata-local';
-    const context = inst.context ?? 32768;
+    const context = Number.isFinite(inst.context) && inst.context > 0 ? inst.context : 32768;
     const isInklingModel = inst.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(inst.modelId ?? ''));
     const isHy4Model = inst.arch === 'hy4flash' || /^hy4-flash/i.test(String(inst.modelId ?? ''));
     providers[route] = {
@@ -405,7 +417,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     const keyless = !conn.apiKey && protocol === 'openai-completions';
     if (conn.apiKey) env[keyEnv] = conn.apiKey;
     else if (keyless) env[keyEnv] = 'not-needed';
-    let baseURL = conn.baseUrl;
+    let baseURL = String(conn.baseUrl ?? '');
     if (protocol === 'anthropic-messages') baseURL = baseURL.replace(/\/v1\/?$/, '');
     const format = connectionReasoningFormat(conn);
     // A private address may opt into local forwarding, but says nothing about its wire format.
@@ -425,11 +437,12 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         ...(format === 'deepseek' ? { thinkingFormat: 'deepseek', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: true } : {}),
         ...(format === 'effort' ? { supportsReasoningEffort: true } : {}),
       } } : {}),
-      models: conn.models.map(m => {
+      models: (Array.isArray(conn.models) ? conn.models : []).map(m => {
         const reasoningEfforts = connectionReasoningEfforts(conn, m);
+        const contextMax = Number.isFinite(m.contextMax) && m.contextMax > 0 ? m.contextMax : ASSUMED_API_CONTEXT;
         return {
           id: m.id, name: m.name || m.id,
-          contextWindow: m.contextMax ?? ASSUMED_API_CONTEXT, maxTokens: reply(m),
+          contextWindow: contextMax, maxTokens: reply(m),
           // Pictures are on unless the model or user explicitly switches them off.
           input: protocol === 'openai-completions' && m.vision !== false ? ['text', 'image'] : ['text'],
           ...(reasoningEfforts ? { reasoning: true, reasoningEfforts } : {}),
@@ -438,8 +451,11 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     };
     const fp = fingerprint(providers[route], conn.apiKey ?? '');
     const shaped = ownServer ? addShaped(route, providers[route], baseURL) : null;
-    for (const m of conn.models) addCompaction(route, m.id, m.contextMax ?? ASSUMED_API_CONTEXT, reply(m));
-    for (const m of conn.models) routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: m.id, name: m.name || m.id, contextWindow: m.contextMax ?? ASSUMED_API_CONTEXT, ...(shaped ? { shaped } : {}) });
+    for (const m of Array.isArray(conn.models) ? conn.models : []) {
+      const contextMax = Number.isFinite(m.contextMax) && m.contextMax > 0 ? m.contextMax : ASSUMED_API_CONTEXT;
+      addCompaction(route, m.id, contextMax, reply(m));
+      routes.push({ route, fp, kind: 'api', connectionId: conn.id, connectionName: conn.name, modelId: m.id, name: m.name || m.id, contextWindow: contextMax, ...(shaped ? { shaped } : {}) });
+    }
   });
 
   // The model the chat really runs on is the default instance, not whichever one was loaded first (T5: with two models loaded, the tool servers of the
@@ -450,7 +466,8 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const mcpSkipped = [];
   // The model's own servers wait as long as its "Tool timeout (seconds)" says (mcp_timeout_s), unless a server names its own (#5788);
   // without either the client keeps its default (60 s).
-  const modelTimeoutS = Number(defaultInstance?.mcpTimeoutS) > 0 ? Number(defaultInstance.mcpTimeoutS) : undefined;
+  const modelTimeoutNum = Number(defaultInstance?.mcpTimeoutS);
+  const modelTimeoutS = Number.isFinite(modelTimeoutNum) && modelTimeoutNum > 0 ? modelTimeoutNum : undefined;
   const modelServers = Object.fromEntries(Object.entries(defaultInstance?.mcpServers ?? {}).map(([name, s]) => [name,
     modelTimeoutS && s && typeof s === 'object' && s.timeoutSec == null && s.timeout_s == null && s.timeout == null && s.toolCallTimeoutMs == null ? { ...s, timeout_s: modelTimeoutS } : s]));
   const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped);
@@ -556,8 +573,10 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
 
 /** Find the route for a chat's model choice. */
 export function routeFor(profile, choice) {
-  if (!choice) return profile.defaultRoute;
-  if (choice.connectionId) return profile.routes.find(r => r.kind === 'api' && r.connectionId === choice.connectionId && r.modelId === choice.modelId) ?? null;
-  if (choice.instanceId) return profile.routes.find(r => r.kind === 'local' && r.instanceId === choice.instanceId) ?? null;
-  return profile.defaultRoute;
+  if (!profile || typeof profile !== 'object') return null;
+  const list = Array.isArray(profile.routes) ? profile.routes : [];
+  if (!choice) return profile.defaultRoute ?? null;
+  if (choice.connectionId) return list.find(r => r.kind === 'api' && r.connectionId === choice.connectionId && r.modelId === choice.modelId) ?? null;
+  if (choice.instanceId) return list.find(r => r.kind === 'local' && r.instanceId === choice.instanceId) ?? null;
+  return profile.defaultRoute ?? null;
 }

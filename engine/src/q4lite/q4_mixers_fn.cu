@@ -66,14 +66,12 @@ constexpr float kMixerFwhtNorm128 = 0.08838834764831845f;
 
 template <int M>
 __device__ __forceinline__ float fwht_shfl_xor(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_DEVICE_COMPILE__)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && (__AMDGCN_WAVEFRONT_SIZE == 64)
-    return __shfl_xor(v, M, 32);
 #else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+    return v;
 #endif
 }
 
@@ -87,7 +85,7 @@ __device__ __forceinline__ void fwht_stage(float v[4], int lane) {
     }
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 fwht128_wave32_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
     const int blk = blockIdx.x;
     const int lane = threadIdx.x;
@@ -228,7 +226,7 @@ public:
                 g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                 float* ssm_a = (float*) take((size_t) gs_.hv * 4);
                 const GdnLayer& L = m.layers[il].gdn;
-                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, 0);
+                gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, own_);
                 g.w = GdnWeights{L.conv, ssm_a, L.dt_bias, L.norm};
                 if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
             } else {
@@ -241,10 +239,10 @@ public:
                 } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
-                attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
-                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, 0);
-                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, 0);
-                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, 0);
+                attn_gamma_1pw(L.q_norm, gam, as_.hd, own_);
+                attn_gamma_1pw(L.k_norm, gam + as_.hd, as_.hd, own_);
+                attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, own_);
+                attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, own_);
                 a.w = AttnWeights{gam, gam + as_.hd, gam + 2 * as_.hd, gam + 2 * as_.hd + as_.ixd};
                 if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
             }
@@ -291,14 +289,16 @@ public:
                 }
             }
         }
-        MX_CK(cudaDeviceSynchronize(), err);
+        MX_CK(cudaStreamSynchronize(own_), err);
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
             int first = -1;
             for (int il = 0; il < nl && first < 0; ++il) if (c.is_full[il]) first = il;
             if (first >= 0) {
-                cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
-                cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
+                cudaMemsetAsync(pj_q_, 0, (size_t) 2 * c.q_dim() * 4, own_);
+                cudaMemsetAsync(pj_k_, 0, (size_t) c.kv_dim() * 4, own_);
+                cudaMemsetAsync(pj_v_, 0, (size_t) c.kv_dim() * 4, own_);
+                cudaMemsetAsync(pj_ix_, 0, (size_t) as_.ix_width() * 4, own_);
                 attn_decode_set_pos(as_, dec_, 0, own_);
                 if (!attn_decode_dev(as_, attn_[first].w, attn_[first].st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, err)) {
                     std::fprintf(stderr, "q4lite: graph-capturable attention decode unavailable (%s): attention layers stay eager\n", err.c_str());
@@ -306,15 +306,17 @@ public:
                     cudaGetLastError();
                     dec_ok_ = false;
                 } else {
-                    MX_CK(cudaDeviceSynchronize(), err);
+                    MX_CK(cudaStreamSynchronize(own_), err);
                 }
                 // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
                 int gfirst = -1;
                 for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
                 const int32_t one = 1;
-                cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
-                cudaMemset(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4); cudaMemset(pj_z_, 0, (size_t) 4 * c.val_dim() * 4);
-                cudaMemset(pj_a_, 0, (size_t) 4 * gs_.hv * 4); cudaMemset(pj_b_, 0, (size_t) 4 * gs_.hv * 4);
+                cudaMemcpyAsync(gsc_.keep, &one, 4, cudaMemcpyHostToDevice, own_);
+                cudaMemsetAsync(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4, own_);
+                cudaMemsetAsync(pj_z_, 0, (size_t) 4 * c.val_dim() * 4, own_);
+                cudaMemsetAsync(pj_a_, 0, (size_t) 4 * gs_.hv * 4, own_);
+                cudaMemsetAsync(pj_b_, 0, (size_t) 4 * gs_.hv * 4, own_);
                 for (int n = 2; n <= 4 && win_ok_; ++n) {
                     std::string e2;
                     attn_win_set_pos(as_, win_, 8, n, own_);
@@ -325,7 +327,7 @@ public:
                              gdn_commit_dev(gs_, g.w, g.st, gsc_, g.vb, n, gsc_.keep, own_, e2);
                     }
                     if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2, /*tail_preserved=*/true);
-                    cudaDeviceSynchronize();
+                    cudaStreamSynchronize(own_);
                     if (!ok || cudaGetLastError() != cudaSuccess) {
                         std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
                         win_ok_ = false;
@@ -334,7 +336,7 @@ public:
             }
         }
         reset();
-        MX_CK(cudaDeviceSynchronize(), err);
+        MX_CK(cudaStreamSynchronize(own_), err);
         return true;
     }
 
@@ -353,11 +355,11 @@ public:
     void reset() override {
         if (!m_) return;
         for (size_t il = 0; il < gdn_.size(); ++il) {
-            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
-            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
+            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, own_); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
+            if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, own_); attn_[il].vb.n = 0; }
             pos_[il] = 0;
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(own_);
         verify_mode_ = false;
         for (KvElastic* k : kes_) if (k) k->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
     }
@@ -369,11 +371,11 @@ public:
         if (!m_ || k < 0 || k >= S_) return;
         const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
         for (int i = lo; i < hi; ++i) {
-            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
-            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
+            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, own_); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
+            if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, own_); attn_[i].vb.n = 0; }
             pos_[i] = 0;
         }
-        cudaDeviceSynchronize();
+        cudaStreamSynchronize(own_);
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
     }

@@ -302,16 +302,18 @@ static inline __m256i iq3xxs_zmm_block_sum(const block_iq3_xxs& bx, const __m512
 // ---- 512-bit ZMM AVX512BW + AVX512_VNNI bit-exact kernels (Arith::Avx2 float order, zero VBMI instructions) ----
 
 void dot_q8_0_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK8_0 == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const block_q8_0* STRATA_RESTRICT x = (const block_q8_0*) vx;
     const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*) vy;
 
-    // 2-way unrolled 256-bit AVX-VNNI: feeds dual execution pipes while preserving exact per-block float FMA order (0 ULP diff).
+    // Native 512-bit Zen 5 ZMM VNNI (2 blocks per vpdpbusd + single vcvtdq2ps), preserving exact per-block float FMA order (0 ULP diff).
+    const __m512i zero512 = _mm512_setzero_si512();
     const __m256i zero256 = _mm256_setzero_si256();
     __m256 acc = _mm256_setzero_ps();
 
@@ -324,16 +326,15 @@ void dot_q8_0_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         const __m256 d0 = _mm256_set1_ps(h2f(x[ib + 0].d) * h2f(y[ib + 0].d));
         const __m256 d1 = _mm256_set1_ps(h2f(x[ib + 1].d) * h2f(y[ib + 1].d));
 
-        const __m256i qx0 = _mm256_loadu_si256((const __m256i*) x[ib + 0].qs);
-        const __m256i qy0 = _mm256_loadu_si256((const __m256i*) y[ib + 0].qs);
-        const __m256i qx1 = _mm256_loadu_si256((const __m256i*) x[ib + 1].qs);
-        const __m256i qy1 = _mm256_loadu_si256((const __m256i*) y[ib + 1].qs);
+        const __m512i qx = zmm_concat_i256(_mm256_loadu_si256((const __m256i*) x[ib + 0].qs),
+                                           _mm256_loadu_si256((const __m256i*) x[ib + 1].qs));
+        const __m512i qy = zmm_concat_i256(_mm256_loadu_si256((const __m256i*) y[ib + 0].qs),
+                                           _mm256_loadu_si256((const __m256i*) y[ib + 1].qs));
 
-        const __m256 q0 = _mm256_cvtepi32_ps(vnni_dot_i8_256(zero256, qx0, qy0));
-        const __m256 q1 = _mm256_cvtepi32_ps(vnni_dot_i8_256(zero256, qx1, qy1));
+        const __m512 qf = _mm512_cvtepi32_ps(vnni_dot_i8_512(zero512, qx, qy));
 
-        acc = _mm256_fmadd_ps(d0, q0, acc);
-        acc = _mm256_fmadd_ps(d1, q1, acc);
+        acc = _mm256_fmadd_ps(d0, _mm512_castps512_ps256(qf), acc);
+        acc = _mm256_fmadd_ps(d1, _mm512_extractf32x8_ps(qf, 1), acc);
     }
     for (; ib < nb; ++ib) {
         const __m256 d = _mm256_set1_ps(h2f(x[ib].d) * h2f(y[ib].d));
@@ -347,11 +348,12 @@ void dot_q8_0_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_mxfp4_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_MXFP4 == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_MXFP4 == 0);
     const int nb = n / QK_MXFP4;
     const block_mxfp4* STRATA_RESTRICT x = (const block_mxfp4*) vx;
     const block_q8_0*  STRATA_RESTRICT y = (const block_q8_0*) vy;
@@ -407,11 +409,12 @@ void dot_mxfp4_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
 }
 
 void dot_q4_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
 
     const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -426,6 +429,7 @@ void dot_q4_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
             _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = y[i].d * h2f(x[i].d);
@@ -447,11 +451,12 @@ void dot_q4_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
 
     const block_q5_K* STRATA_RESTRICT x = (const block_q5_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -469,6 +474,7 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
             _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = y[i].d * h2f(x[i].d);
@@ -489,11 +495,12 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
 }
 
 void dot_q6_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
 
     const block_q6_K* STRATA_RESTRICT x = (const block_q6_K*) vx;
     const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -508,6 +515,7 @@ void dot_q6_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
             _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = y[i].d * h2f(x[i].d);
@@ -515,18 +523,19 @@ void dot_q6_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         __m512i q8v[4];
         load_q8k_qs_zmm4(y[i].qs, q8v);
         const __m256i sumi = q6k_zmm_block_sum(x[i], q8sums, q8v, m15, m48, sperm);
-        acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
     }
 
     *s = hsum_float_8(acc);
 }
 
 void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
 
     const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
     const block_q8_K*   STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -543,6 +552,7 @@ void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
     for (int ibl = 0; ibl < nb; ++ibl) {
         if (ibl + 2 < nb) {
             _mm_prefetch((const char*) &x[ibl + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[ibl + 2] + 64, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[ibl + 2], _MM_HINT_T0);
         }
         __m512i q8v[4];
@@ -555,11 +565,12 @@ void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
 }
 
 void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
 
     const block_iq3_xxs* STRATA_RESTRICT x = (const block_iq3_xxs*) vx;
     const block_q8_K*    STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -570,6 +581,7 @@ void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
             _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = h2f(x[i].d) * y[i].d;
@@ -583,11 +595,12 @@ void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
 }
 
 void dot_iq3_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (s == nullptr) [[unlikely]] return;
+    if (n <= 0 || vx == nullptr || vy == nullptr) [[unlikely]] {
         *s = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
 
     const block_iq3_s* STRATA_RESTRICT x = (const block_iq3_s*) vx;
     const block_q8_K*  STRATA_RESTRICT y = (const block_q8_K*) vy;
@@ -598,6 +611,7 @@ void dot_iq3_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
             _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 2] + 64, _MM_HINT_T0);
             _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
         }
         const float d = h2f(x[i].d) * y[i].d;
@@ -645,11 +659,12 @@ void dot_iq3_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
 // ---- 4-row shared-activation VPDPBUSD/VPDPWSSD (`dot_*_x4`) kernels (MIT, bit-exact to Arith::Avx2 1-row dots) ----
 
 void dot_q4_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK8_0 == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_q4_0* rows[4] = {
@@ -686,10 +701,11 @@ void dot_q4_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
             const __m256i n1 = MM256_SET_M128I(_mm_srli_epi16(raw1, 4), raw1);
             const __m512i u = _mm512_and_si512(zmm_concat_i256(n0, n1), m4_512);
             const __m512i prod = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero512, u, qy), ybias);
+            const __m512 prodf = _mm512_cvtepi32_ps(prod);
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(rows[r][ib + 0].d) * dy0),
-                                     _mm256_cvtepi32_ps(_mm512_castsi512_si256(prod)), acc[r]);
+                                     _mm512_castps512_ps256(prodf), acc[r]);
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(rows[r][ib + 1].d) * dy1),
-                                     _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(prod, 1)), acc[r]);
+                                     _mm512_extractf32x8_ps(prodf, 1), acc[r]);
         }
     }
     for (; ib < nb; ++ib) {
@@ -707,11 +723,12 @@ void dot_q4_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 }
 
 void dot_q8_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK8_0 == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK8_0 == 0);
     const int nb = n / QK8_0;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_q8_0* rows[4] = {
@@ -740,10 +757,11 @@ void dot_q8_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
             const __m512i qx = zmm_concat_i256(_mm256_loadu_si256((const __m256i*) rows[r][ib + 0].qs),
                                                _mm256_loadu_si256((const __m256i*) rows[r][ib + 1].qs));
             const __m512i p32 = vnni_dot_i8_512(zero512, qx, qy);
+            const __m512 pf = _mm512_cvtepi32_ps(p32);
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(rows[r][ib + 0].d) * dy0),
-                                     _mm256_cvtepi32_ps(_mm512_castsi512_si256(p32)), acc[r]);
+                                     _mm512_castps512_ps256(pf), acc[r]);
             acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(rows[r][ib + 1].d) * dy1),
-                                     _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(p32, 1)), acc[r]);
+                                     _mm512_extractf32x8_ps(pf, 1), acc[r]);
         }
     }
     for (; ib < nb; ++ib) {
@@ -759,11 +777,12 @@ void dot_q8_0_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 }
 
 void dot_mxfp4_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_MXFP4 == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK_MXFP4 == 0);
     const int nb = n / QK_MXFP4;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_mxfp4* rows[4] = {
@@ -829,11 +848,12 @@ void dot_mxfp4_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, 
 }
 
 void dot_q4_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_q4_K* rows[4] = {
@@ -852,7 +872,10 @@ void dot_q4_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+                _mm_prefetch((const char*) &rows[r][i + 2] + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m128i q8s = load_q8k_bsums_hadd(y[i].bsums);
@@ -876,11 +899,12 @@ void dot_q4_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 }
 
 void dot_q5_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_q5_K* rows[4] = {
@@ -902,7 +926,10 @@ void dot_q5_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+                _mm_prefetch((const char*) &rows[r][i + 2] + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m128i q8s = load_q8k_bsums_hadd(y[i].bsums);
@@ -925,11 +952,12 @@ void dot_q5_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
 }
 
 void dot_q6_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_q6_K* rows[4] = {
@@ -948,7 +976,10 @@ void dot_q6_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+                _mm_prefetch((const char*) &rows[r][i + 2] + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
@@ -958,18 +989,19 @@ void dot_q6_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
         for (int r = 0; r < 4; ++r) {
             const float d = yd * h2f(rows[r][i].d);
             const __m256i sumi = q6k_zmm_block_sum(rows[r][i], q8sums, q8v, m15, m48, sperm);
-            acc[r] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc[r]);
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[r]);
         }
     }
     for (int r = 0; r < 4; ++r) out[r] = hsum_float_8(acc[r]);
 }
 
 void dot_iq4_xs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_iq4_xs* rows[4] = {
@@ -990,7 +1022,10 @@ void dot_iq4_xs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base,
     __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int ibl = 0; ibl < nb; ++ibl) {
         if (ibl + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][ibl + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                _mm_prefetch((const char*) &rows[r][ibl + 2], _MM_HINT_T0);
+                _mm_prefetch((const char*) &rows[r][ibl + 2] + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[ibl].d;
         __m512i q8v[4];
@@ -1004,11 +1039,12 @@ void dot_iq4_xs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base,
 }
 
 void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
-    assert(n % QK_K == 0);
-    if (n <= 0) {
+    if (out == nullptr) [[unlikely]] return;
+    if (n <= 0 || w_base == nullptr || vy == nullptr) [[unlikely]] {
         out[0] = out[1] = out[2] = out[3] = 0.0f;
         return;
     }
+    assert(n % QK_K == 0);
     const int nb = n / QK_K;
     const uint8_t* wb = (const uint8_t*) w_base;
     const block_iq3_xxs* rows[4] = {
@@ -1023,7 +1059,10 @@ void dot_iq3_xxs_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base
     __m256 accumf[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int i = 0; i < nb; ++i) {
         if (i + 2 < nb) {
-            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+            for (int r = 0; r < 4; ++r) {
+                _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
+                _mm_prefetch((const char*) &rows[r][i + 2] + 64, _MM_HINT_T0);
+            }
         }
         const float yd = y[i].d;
         __m512i q8v[4];

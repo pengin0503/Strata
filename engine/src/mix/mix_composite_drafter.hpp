@@ -55,7 +55,16 @@ class SuffixV3Drafter {
     ngram_index_.clear();
   }
 
-  void reserve(std::size_t capacity) { history_.reserve(capacity); }
+  void reserve(std::size_t capacity) {
+    const std::size_t hist_cap =
+        (config_.max_history_len > 0) ? std::min(capacity, config_.max_history_len) : capacity;
+    history_.reserve(hist_cap);
+    const std::size_t idx_cap =
+        (config_.max_index_keys > 0) ? std::min(hist_cap, config_.max_index_keys) : hist_cap;
+    if (idx_cap > 0) {
+      ngram_index_.reserve(idx_cap);
+    }
+  }
 
   void append_token(TokenId token) {
     if (config_.max_history_len > 0 && history_.size() >= config_.max_history_len) {
@@ -64,22 +73,24 @@ class SuffixV3Drafter {
     const std::size_t pos = history_.size();
     history_.push_back(token);
     if (history_.size() >= config_.min_match_len) {
+      const uint64_t key = hash_suffix_ending_at(pos);
       if (config_.max_index_keys > 0 && ngram_index_.size() >= config_.max_index_keys) {
-        const uint64_t key = hash_suffix_ending_at(pos);
-        if (ngram_index_.find(key) == ngram_index_.end()) {
-          compact_history_and_rebuild_index();
-          const std::size_t new_pos = history_.size() - 1;
-          if (history_.size() >= config_.min_match_len) {
-            const uint64_t new_key = hash_suffix_ending_at(new_pos);
-            if (ngram_index_.size() < config_.max_index_keys ||
-                ngram_index_.find(new_key) != ngram_index_.end()) {
-              ngram_index_[new_key].push(new_pos, config_.bucket_cap);
-            }
-          }
+        auto it = ngram_index_.find(key);
+        if (it != ngram_index_.end()) {
+          it->second.push(pos, config_.bucket_cap);
           return;
         }
+        compact_history_and_rebuild_index();
+        const std::size_t new_pos = history_.size() - 1;
+        if (history_.size() >= config_.min_match_len) {
+          const uint64_t new_key = hash_suffix_ending_at(new_pos);
+          if (ngram_index_.size() < config_.max_index_keys ||
+              ngram_index_.find(new_key) != ngram_index_.end()) {
+            ngram_index_[new_key].push(new_pos, config_.bucket_cap);
+          }
+        }
+        return;
       }
-      const uint64_t key = hash_suffix_ending_at(pos);
       ngram_index_[key].push(pos, config_.bucket_cap);
     }
   }
@@ -111,21 +122,30 @@ class SuffixV3Drafter {
 
   const Config& config() const noexcept { return config_; }
 
-  // Proposes up to max_k continuation tokens from the longest matching
-  // historical suffix. Ties in match length break in favor of the most recent
-  // occurrence in history.
-  MatchResult propose(std::size_t max_k) const {
-    MatchResult result;
+  // Zero-allocation hot-path suffix match into caller-owned buffer.
+  // Returns true if at least one continuation token is proposed.
+  bool propose_into(std::size_t max_k,
+                    TokenId* out_tokens,
+                    std::size_t& out_count,
+                    std::size_t* out_match_len = nullptr,
+                    std::size_t* out_match_end_pos = nullptr) const noexcept {
+    out_count = 0;
+    if (out_match_len != nullptr) {
+      *out_match_len = 0;
+    }
+    if (out_match_end_pos != nullptr) {
+      *out_match_end_pos = 0;
+    }
     const std::size_t n = history_.size();
-    if (max_k == 0 || n <= config_.min_match_len) {
-      return result;
+    if (max_k == 0 || out_tokens == nullptr || n <= config_.min_match_len) {
+      return false;
     }
 
     const std::size_t query_end = n - 1;
     const uint64_t key = hash_suffix_ending_at(query_end);
     const auto it = ngram_index_.find(key);
     if (it == ngram_index_.end()) {
-      return result;
+      return false;
     }
 
     const auto& candidates = it->second;
@@ -177,22 +197,55 @@ class SuffixV3Drafter {
     }
 
     if (!found) {
-      return result;
+      return false;
     }
 
     const std::size_t avail_after = query_end - best_end;
     const std::size_t draft_count = std::min(max_k, avail_after);
     if (draft_count == 0) {
-      return result;
+      return false;
     }
 
-    result.matched = true;
-    result.match_len = best_len;
-    result.match_end_pos = best_end;
-    result.draft_tokens.reserve(draft_count);
-    for (std::size_t i = 1; i <= draft_count; ++i) {
-      result.draft_tokens.push_back(history_[best_end + i]);
+    for (std::size_t i = 0; i < draft_count; ++i) {
+      out_tokens[i] = history_[best_end + 1 + i];
     }
+    out_count = draft_count;
+    if (out_match_len != nullptr) {
+      *out_match_len = best_len;
+    }
+    if (out_match_end_pos != nullptr) {
+      *out_match_end_pos = best_end;
+    }
+    return true;
+  }
+
+  // Reuses result.draft_tokens capacity across steps to avoid per-token heap allocations.
+  bool propose_into(std::size_t max_k, MatchResult& result) const {
+    result.matched = false;
+    result.match_len = 0;
+    result.match_end_pos = 0;
+    result.draft_tokens.clear();
+    if (max_k == 0) {
+      return false;
+    }
+    if (result.draft_tokens.capacity() < max_k) {
+      result.draft_tokens.reserve(max_k);
+    }
+    result.draft_tokens.resize(max_k);
+    std::size_t count = 0;
+    const bool ok = propose_into(
+        max_k, result.draft_tokens.data(), count, &result.match_len, &result.match_end_pos);
+    result.draft_tokens.resize(count);
+    result.matched = ok;
+    return ok;
+  }
+
+  // Proposes up to max_k continuation tokens from the longest matching
+  // historical suffix. Ties in match length break in favor of the most recent
+  // occurrence in history.
+  MatchResult propose(std::size_t max_k) const {
+    MatchResult result;
+    (void)propose_into(max_k, result);
     return result;
   }
 
@@ -246,26 +299,56 @@ class SuffixV3Drafter {
   }
 
   struct BucketRing {
-    std::vector<std::size_t> buf;
-    std::size_t head = 0;  // Next write position when buf.size() == cap
+    static constexpr std::size_t kInlineCap = 8;
+
+    std::array<std::size_t, kInlineCap> inline_buf_{};
+    std::vector<std::size_t> heap_buf_;
+    std::size_t count_ = 0;
+    std::size_t head_ = 0;  // Next write position when full
+    bool spilled_ = false;
 
     void push(std::size_t pos, std::size_t cap) {
-      if (cap == 0 || buf.size() < cap) {
-        buf.push_back(pos);
-        if (cap > 0 && buf.size() == cap) head = 0;
+      if (!spilled_) {
+        if (cap > 0 && count_ >= cap) {
+          inline_buf_[head_] = pos;
+          head_ = (head_ + 1 == cap) ? 0 : (head_ + 1);
+          return;
+        }
+        if (count_ < kInlineCap) {
+          inline_buf_[count_++] = pos;
+          if (cap > 0 && count_ == cap) {
+            head_ = 0;
+          }
+          return;
+        }
+        // Spill to heap once when exceeding kInlineCap.
+        if (cap > 0) {
+          heap_buf_.reserve(cap);
+        }
+        heap_buf_.assign(inline_buf_.begin(), inline_buf_.end());
+        spilled_ = true;
+        head_ = 0;
+      }
+      if (cap == 0 || heap_buf_.size() < cap) {
+        heap_buf_.push_back(pos);
+        count_ = heap_buf_.size();
+        if (cap > 0 && count_ == cap) {
+          head_ = 0;
+        }
       } else {
-        buf[head] = pos;
-        head = (head + 1 == cap) ? 0 : (head + 1);
+        heap_buf_[head_] = pos;
+        head_ = (head_ + 1 == cap) ? 0 : (head_ + 1);
       }
     }
 
-    std::size_t size() const noexcept { return buf.size(); }
+    std::size_t size() const noexcept { return count_; }
 
     // step == 0 returns most recently pushed element; step == size()-1 returns oldest.
     std::size_t newest(std::size_t step) const noexcept {
-      const std::size_t n = buf.size();
-      const std::size_t last = (head == 0) ? (n - 1) : (head - 1);
-      return buf[(last + n - step) % n];
+      const std::size_t n = count_;
+      const std::size_t last = (head_ == 0) ? (n - 1) : (head_ - 1);
+      const std::size_t idx = (last >= step) ? (last - step) : (last + n - step);
+      return spilled_ ? heap_buf_[idx] : inline_buf_[idx];
     }
   };
 
@@ -389,14 +472,21 @@ class CompositeDrafterPolicy {
       return 1.0;
     }
     const double a = clamp_alpha(alpha);
+    if (K <= 16) {
+      // Exact Horner evaluation of sum_{i=0}^{K} a^i: faster than std::pow
+      // and cancellation-free as a -> 1.
+      double sum = 1.0;
+      for (int i = 0; i < K; ++i) {
+        sum = 1.0 + a * sum;
+      }
+      return sum;
+    }
     const double one_minus_a = 1.0 - a;
     if (one_minus_a == 0.0) {
       return static_cast<double>(K) + 1.0;
     }
     if (one_minus_a < 1e-7) {
       if (K <= 1024) {
-        // Direct geometric series evaluation: sum_{i=0}^{K} alpha^i.
-        // Exact to machine precision as alpha -> 1.
         double sum = 1.0;
         double term = 1.0;
         for (int i = 1; i <= K; ++i) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -160,7 +161,10 @@ private:
     void push_ring(int32_t token_id) noexcept {
         const size_t cap = ring_.size();
         ring_[ring_head_] = token_id;
-        ring_head_ = (ring_head_ + 1) % cap;
+        ++ring_head_;
+        if (ring_head_ == cap) {
+            ring_head_ = 0;
+        }
         if (ring_count_ < cap) {
             ++ring_count_;
         }
@@ -169,8 +173,9 @@ private:
     // offset == 0 is the most recently pushed token; offset == ring_count_ - 1 is oldest.
     int32_t ring_from_back(size_t offset) const noexcept {
         const size_t cap = ring_.size();
-        const size_t off = offset % cap;
-        const size_t idx = (ring_head_ + cap - 1u - off) % cap;
+        const size_t off = (offset < cap) ? offset : (offset % cap);
+        const size_t idx = (ring_head_ > off) ? (ring_head_ - 1u - off)
+                                              : (ring_head_ + cap - 1u - off);
         return ring_[idx];
     }
 
@@ -253,7 +258,14 @@ struct LangScanResult {
 
 class LoraAutoLangGate {
 public:
-    explicit LoraAutoLangGate(LoraAutoLangConfig cfg = {}) noexcept : cfg_(cfg) {}
+    explicit LoraAutoLangGate(LoraAutoLangConfig cfg = {}) noexcept : cfg_(cfg) {
+        if (!std::isfinite(cfg_.ja_scale)) {
+            cfg_.ja_scale = 1.0f;
+        }
+        if (!std::isfinite(cfg_.bypass_scale)) {
+            cfg_.bypass_scale = 0.0f;
+        }
+    }
 
     static constexpr bool is_hiragana(uint32_t cp) noexcept {
         return cp >= 0x3040u && cp <= 0x309Fu;
@@ -279,6 +291,12 @@ public:
         size_t i = 0;
         const size_t n = prompt.size();
         while (i < n) {
+            while (i < n && static_cast<uint8_t>(prompt[i]) < 0x80u) {
+                ++i;
+            }
+            if (i >= n) {
+                break;
+            }
             const uint32_t cp = decode_utf8_next(prompt, i);
             if (is_japanese_codepoint(cp)) {
                 return cfg_.ja_scale;
@@ -297,6 +315,12 @@ public:
         size_t i = 0;
         const size_t n = prompt.size();
         while (i < n) {
+            while (i < n && static_cast<uint8_t>(prompt[i]) < 0x80u) {
+                ++i;
+            }
+            if (i >= n) {
+                break;
+            }
             const uint32_t cp = decode_utf8_next(prompt, i);
             if (is_hiragana(cp)) {
                 out.has_hiragana = true;
@@ -480,17 +504,23 @@ public:
         if (candidates == nullptr || logits == nullptr || count == 0) {
             return 0;
         }
+        const float mask_val = std::isnan(neg_inf)
+                                   ? -std::numeric_limits<float>::infinity()
+                                   : neg_inf;
         const size_t limit = std::min(count, kMaxTopK);
         size_t allowed = 0;
         for (size_t i = 0; i < limit; ++i) {
             if (is_token_allowed(candidates[i])) {
+                if (std::isnan(logits[i])) {
+                    logits[i] = mask_val;
+                }
                 ++allowed;
             } else {
-                logits[i] = neg_inf;
+                logits[i] = mask_val;
             }
         }
         for (size_t i = limit; i < count; ++i) {
-            logits[i] = neg_inf;
+            logits[i] = mask_val;
         }
         return allowed;
     }

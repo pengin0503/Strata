@@ -159,6 +159,12 @@ export function isFinitePositive(n: unknown): n is number {
   return typeof n === 'number' && Number.isFinite(n) && n > 0;
 }
 
+export function isImeComposingEvent(
+  e: { isComposing?: boolean; keyCode?: number; which?: number; key?: string } | null | undefined,
+): boolean {
+  return Boolean(e && (e.isComposing || e.keyCode === 229 || e.which === 229 || e.key === 'Process'));
+}
+
 export function formatResponseStatsParts(m: Pick<ChatMessage, 'tokens' | 'tps' | 'durationMs' | 'demo'>): string[] {
   const parts: string[] = [];
   if (isFinitePositive(m.tokens)) parts.push(tr(`${tokens(m.tokens)} tokens`));
@@ -173,9 +179,16 @@ export function formatMessageTimestamp(at: string | undefined, followUp: boolean
   if (!Number.isFinite(ms)) return { title: '', label: sentTime ? tr(sentTime) : '' };
   const date = new Date(ms);
   const tag = localeTag();
+  let titleText = '';
+  let timeText = '';
+  try { titleText = date.toLocaleString(tag); } catch { titleText = date.toLocaleString(); }
+  if (followUp) {
+    try { timeText = date.toLocaleTimeString(tag, { timeStyle: 'medium' }); }
+    catch { try { timeText = date.toLocaleTimeString(tag); } catch { timeText = date.toLocaleTimeString(); } }
+  }
   return {
-    title: tr(date.toLocaleString(tag)),
-    label: followUp ? date.toLocaleTimeString(tag, { timeStyle: 'medium' }) : tr(sentTime),
+    title: tr(titleText),
+    label: followUp ? timeText : tr(sentTime),
   };
 }
 
@@ -183,6 +196,7 @@ export function readSelectionPopup(
   el: HTMLElement | null,
   measure: () => { scale: number; viewport: { width: number; height: number } },
 ): SelectionPopup | null {
+  if (typeof window === 'undefined' || typeof window.getSelection !== 'function') return null;
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount || !el || !el.isConnected) return null;
   let range: Range;
@@ -192,13 +206,18 @@ export function readSelectionPopup(
   const text = sel.toString().trim();
   if (!host || !el.contains(host) || text.length < 2) return null;
   const rect = range.getBoundingClientRect();
-  const { scale, viewport } = measure();
+  const measured = measure();
+  const scale = Number.isFinite(measured?.scale) && measured.scale > 0 ? measured.scale : 1;
+  const vw = Number.isFinite(measured?.viewport?.width) ? measured.viewport.width : 0;
+  const x = Math.min(Math.max(8, vw - 96 * scale), Math.max(8, rect.left)) / scale;
+  const y = Math.max(8, rect.top - 40 * scale) / scale;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
   return {
     text,
     messageId: host.getAttribute('data-message-id') ?? '',
     role: host.classList.contains('st-msg--user') ? 'user' : 'assistant',
-    x: Math.min(viewport.width - 96 * scale, Math.max(8, rect.left)) / scale,
-    y: Math.max(8, rect.top - 40 * scale) / scale,
+    x,
+    y,
   };
 }
 
@@ -224,7 +243,10 @@ export function scrollElementToLastPrompt(el: HTMLElement | null): void {
   const vr = el.getBoundingClientRect();
   const mr = last.getBoundingClientRect();
   const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
-  el.scrollTo({ top: Math.max(0, el.scrollTop + (mr.top - vr.top) - topPad - 16), behavior: scrollBehavior() });
+  const nextTop = Math.max(0, el.scrollTop + (mr.top - vr.top) - topPad - 16);
+  if (!Number.isFinite(nextTop)) return;
+  if (typeof el.scrollTo === 'function') el.scrollTo({ top: nextTop, behavior: scrollBehavior() });
+  else el.scrollTop = nextTop;
 }
 
 export function restoreSessionScroll(
@@ -232,12 +254,13 @@ export function restoreSessionScroll(
   session: Session,
   saved: number | undefined,
 ): { pinned: boolean; awayFromBottom: boolean; lastPromptOff: 'up' | 'down' | null } {
-  el.scrollTop = saved ?? (session.showcase ? 0 : el.scrollHeight);
+  const validSaved = typeof saved === 'number' && Number.isFinite(saved) && saved >= 0 ? saved : undefined;
+  el.scrollTop = validSaved ?? (session.showcase ? 0 : el.scrollHeight);
   const dist = distanceFromBottom(el);
-  const pinned = saved !== undefined ? dist <= FOLLOW_SLACK : !session.showcase;
+  const pinned = validSaved !== undefined ? dist <= FOLLOW_SLACK : !session.showcase;
   return {
     pinned,
-    awayFromBottom: saved !== undefined ? dist > PILL_DISTANCE : false,
+    awayFromBottom: validSaved !== undefined ? dist > PILL_DISTANCE : false,
     lastPromptOff: computePromptOffset(el),
   };
 }
@@ -408,28 +431,36 @@ export function useSelectedPreviewSync(resolvedPreview: string | null, setupVisi
   }, [resolvedPreview, setupVisible]);
 }
 
+function safeRevokeObjectUrl(url: string): void {
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try { URL.revokeObjectURL(url); } catch { }
+  }
+}
+
 export function useBlobUrls() {
   const localUrls = useRef<string[]>([]);
   const revokeAll = useCallback(() => {
-    for (const url of localUrls.current) {
-      try { URL.revokeObjectURL(url); } catch { }
-    }
+    for (const url of localUrls.current) safeRevokeObjectUrl(url);
     localUrls.current = [];
   }, []);
   const revokeUrl = useCallback((url: string | undefined) => {
     if (!url?.startsWith('blob:')) return;
-    try { URL.revokeObjectURL(url); } catch { }
+    safeRevokeObjectUrl(url);
     localUrls.current = localUrls.current.filter(u => u !== url);
   }, []);
   const trackUrl = useCallback((url: string | undefined) => {
-    if (url?.startsWith('blob:') && !localUrls.current.includes(url))
-      localUrls.current.push(url);
+    if (!url?.startsWith('blob:') || localUrls.current.includes(url)) return;
+    localUrls.current.push(url);
+    while (localUrls.current.length > MAX_TRACKED_ENTRIES) {
+      const oldest = localUrls.current.shift();
+      if (oldest) safeRevokeObjectUrl(oldest);
+    }
   }, []);
   const retainOnly = useCallback((keep: ReadonlySet<string>) => {
     const next: string[] = [];
     for (const url of localUrls.current) {
       if (keep.has(url)) next.push(url);
-      else { try { URL.revokeObjectURL(url); } catch { } }
+      else safeRevokeObjectUrl(url);
     }
     localUrls.current = next;
   }, []);
@@ -566,12 +597,14 @@ export function useSplitPane(splitRef: RefObject<HTMLDivElement | null>, session
   const [previewFraction, setPreviewFraction] = useState(() => {
     try {
       const saved = localStorage.getItem(PREVIEW_SPLIT_KEY);
-      return saved && Number.isFinite(Number(saved)) ? Number(saved) : DEFAULT_PREVIEW_FRACTION;
+      const parsed = saved ? Number(saved) : Number.NaN;
+      return Number.isFinite(parsed) && parsed > 0 && parsed < 1 ? parsed : DEFAULT_PREVIEW_FRACTION;
     } catch {
       return DEFAULT_PREVIEW_FRACTION;
     }
   });
   useEffect(() => {
+    if (!Number.isFinite(previewFraction) || previewFraction <= 0 || previewFraction >= 1) return undefined;
     const timer = setTimeout(() => {
       try { localStorage.setItem(PREVIEW_SPLIT_KEY, String(previewFraction)); } catch { }
     }, 180);
@@ -582,7 +615,7 @@ export function useSplitPane(splitRef: RefObject<HTMLDivElement | null>, session
     if (!node || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(entries => {
       const entry = entries[0];
-      if (entry) setSplitWidth(entry.contentRect.width);
+      if (entry && Number.isFinite(entry.contentRect.width)) setSplitWidth(entry.contentRect.width);
     });
     ro.observe(node);
     return () => ro.disconnect();
@@ -592,7 +625,7 @@ export function useSplitPane(splitRef: RefObject<HTMLDivElement | null>, session
   useEffect(() => {
     if (!expanded) return;
     const exit = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposingEvent(e)) return;
       if (e.key === 'Escape') setExpanded(false);
     };
     document.addEventListener('keydown', exit);
@@ -626,7 +659,7 @@ export function useFocusModeNav(
   useEffect(() => {
     if (!focusMode) return undefined;
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposingEvent(e)) return;
       const el = scroller.current;
       if (!el || !el.isConnected) return;
       const atLatest = () => {
@@ -669,14 +702,15 @@ export function useComposerClearance(wrapRef: RefObject<HTMLDivElement | null>) 
     const syncClearance = () => {
       if (!el.isConnected || !host.isConnected) return;
       const wrapBox = el.getBoundingClientRect();
-      const scale = el.offsetWidth > 0 && wrapBox.width > 0 ? wrapBox.width / el.offsetWidth : 1;
+      const rawScale = el.offsetWidth > 0 && wrapBox.width > 0 ? wrapBox.width / el.offsetWidth : 1;
+      const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
       const h = Math.ceil(wrapBox.height / scale);
-      if (h > 0) host.style.setProperty('--st-composer-clearance', `${h + 28}px`);
+      if (Number.isFinite(h) && h > 0) host.style.setProperty('--st-composer-clearance', `${h + 28}px`);
       const capsule = el.querySelector<HTMLElement>('.st-composer');
       if (capsule && wrapBox.height > 0) {
         const capBox = capsule.getBoundingClientRect();
         const under = Math.max(12, Math.ceil((wrapBox.bottom - capBox.bottom) / scale) + 6);
-        host.style.setProperty('--st-under-composer', `${under}px`);
+        if (Number.isFinite(under)) host.style.setProperty('--st-under-composer', `${under}px`);
       }
     };
     syncClearance();
@@ -695,7 +729,8 @@ export function useSlashOutsideClick(
   useEffect(() => {
     if (slashQuery === null) return;
     const outside = (event: PointerEvent) => {
-      if (slashHostRef.current?.contains(event.target as Node) || event.target === textareaRef.current) return;
+      const target = event.target;
+      if ((target instanceof Node && slashHostRef.current?.contains(target)) || target === textareaRef.current) return;
       onDismiss();
     };
     document.addEventListener('pointerdown', outside);

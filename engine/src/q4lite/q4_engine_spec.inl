@@ -17,9 +17,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     cap_.clear();
     auto capture = [&](int il, const char* tag, const float* d, int width) {
         if (!opt.capture) return;
-        cudaStreamSynchronize(s);
         std::vector<float> v(static_cast<size_t>(N) * width);
-        cudaMemcpy(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpyAsync(v.data(), d, v.size() * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
         cap_["L" + std::to_string(il) + "." + tag] = std::move(v);
     };
     auto tprev = std::chrono::steady_clock::now();
@@ -96,11 +96,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !one_stream_env;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-#if defined(STRATA_USE_HIP)
-        const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // HIP: only the shared expert uses the int8 WMMA GEMM (the trunk projections stay on Ling's fp16 WMMA GEMM, which is faster there: R9700)
-#else
-        const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-#endif
+        const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // ROCm/HIP gfx1101: shared expert uses int8 WMMA GEMM at N >= 32; trunk stays on fp16 WMMA GEMM
         const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         static const bool sh_fwht_fuse = env_starts_one("STRATA_Q4_D_SH_FWHT");
@@ -280,7 +276,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, HD, c.ple_conv_k, c.ngram, st);
             return true;
         };
-        auto capture_graph = [&](cudaGraphExec_t& ge, const std::function<bool(cudaStream_t)>& body) -> bool {
+        auto capture_graph = [&](cudaGraphExec_t& ge, auto&& body) -> bool {
             if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "window graph begin", err)) return false;
             const bool bok = body(s);
             cudaGraph_t g = nullptr;
@@ -322,7 +318,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
         int seg = 0;
         bool ok = true;
-        auto run_seg = [&](const std::function<bool(cudaStream_t)>& body) -> bool {
+        auto run_seg = [&](auto&& body) -> bool {
             std::vector<cudaGraphExec_t>& gxv = I.gx();   // the current slot's graphs
             if (static_cast<int>(gxv.size()) <= seg) gxv.resize(seg + 1, nullptr);
             if (!gxv[seg]) {
@@ -470,11 +466,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
             capture(il, "moe_y", I.y, D);
-            cudaStreamSynchronize(s);
             std::vector<int> ri(static_cast<size_t>(N) * c.top_k);
             std::vector<float> rwv(ri.size());
-            cudaMemcpy(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost);
-            cudaMemcpy(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpyAsync(ri.data(), I.ridx, ri.size() * sizeof(int), cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(rwv.data(), I.rw, rwv.size() * sizeof(float), cudaMemcpyDeviceToHost, s);
+            cudaStreamSynchronize(s);
             std::vector<float> rf(ri.begin(), ri.end());
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);

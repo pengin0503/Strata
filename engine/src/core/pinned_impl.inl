@@ -132,23 +132,31 @@ uint64_t free_ram_room() {
         }
         std::fclose(f);
     }
-    std::string cg;
+    char cg[512] = {0};
     if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
         char line[512];
-        while (std::fgets(line, sizeof line, f) != nullptr)
-            if (std::strncmp(line, "0::", 3) == 0) { cg = line + 3; break; }
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            if (std::strncmp(line, "0::", 3) == 0) {
+                std::snprintf(cg, sizeof cg, "%s", line + 3);
+                break;
+            }
+        }
         std::fclose(f);
     }
-    while (!cg.empty() && (cg.back() == '\n' || cg.back() == '\r')) cg.pop_back();
-    if (!cg.empty()) {
+    size_t cgl = std::strlen(cg);
+    while (cgl > 0 && (cg[cgl - 1] == '\n' || cg[cgl - 1] == '\r')) cg[--cgl] = '\0';
+    if (cgl > 0) {
         unsigned long long lim = 0, cur = 0;
         bool have_lim = false;
-        if (std::FILE* f = std::fopen(("/sys/fs/cgroup" + cg + "/memory.max").c_str(), "r")) {
+        char path[640];
+        std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", cg);
+        if (std::FILE* f = std::fopen(path, "r")) {
             have_lim = std::fscanf(f, "%llu", &lim) == 1;   // ("max" does not parse: no limit)
             std::fclose(f);
         }
         if (have_lim) {
-            if (std::FILE* f = std::fopen(("/sys/fs/cgroup" + cg + "/memory.current").c_str(), "r")) {
+            std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.current", cg);
+            if (std::FILE* f = std::fopen(path, "r")) {
                 if (std::fscanf(f, "%llu", &cur) != 1) cur = 0;
                 std::fclose(f);
             }
@@ -482,6 +490,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
         }
 #endif
+#ifdef __linux__
+        if (!fresh) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
         void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         const int e = errno;
         close(fd);
@@ -500,7 +511,12 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // here too, so the large-page path can be compared without changing the pool or rebooting.
     // STRATA_NUMA_ARENA=1 also uses 4 KB pages (MADV_NOHUGEPAGE) so per-role NUMA slices can be placed on separate sockets.
     const bool no_largepages = env_no_largepages();
+#ifdef __linux__
+    static const bool has_node1 = (access("/sys/devices/system/node/node1", F_OK) == 0);
+    const bool numa_arena = numa_placeable && env_numa_arena() && has_node1;
+#else
     const bool numa_arena = numa_placeable && env_numa_arena();
+#endif
     if (no_largepages || numa_arena) {
         note = numa_arena ? "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages"
                           : "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
@@ -577,25 +593,28 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                     : thp_mode == "always"
                     ? "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested"
                     : "; huge pages not requested on this graphics chip";
-    } else if (!env_arena_thp()) {
-        const uint64_t free_huge = free_huge_bytes();
-        if (free_huge < bytes / 2) {
-            // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact
-            // until it finds a 2 MiB block.  When less than half of the arena could be backed by blocks that are free
-            // now (a 62 GB box holding 47 GB of anonymous memory: 148K failed compactions, 100% system time, the load
-            // never ended), that is minutes of kernel work per GiB for a TLB gain.  Said, and STRATA_ARENA_THP=1 asks for it anyway.
+    } else {
+        const uint64_t huge_bytes = bytes & ~(kAlign - 1);
+        if (!env_arena_thp()) {
+            const uint64_t free_huge = free_huge_bytes();
+            if (free_huge < huge_bytes / 2) {
+                // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact
+                // until it finds a 2 MiB block.  When less than half of the arena could be backed by blocks that are free
+                // now (a 62 GB box holding 47 GB of anonymous memory: 148K failed compactions, 100% system time, the load
+                // never ended), that is minutes of kernel work per GiB for a TLB gain.  Said, and STRATA_ARENA_THP=1 asks for it anyway.
+                strip_four_k();
+                note += "; transparent huge pages NOT requested: only " + std::to_string(free_huge >> 30) +
+                        " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
+                        " GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
+                std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
+            } else if (huge_bytes >= kAlign && madvise(p, huge_bytes, MADV_HUGEPAGE) == 0) {
+                strip_four_k();
+                note += "; transparent huge pages requested (2 MiB-aligned MADV_HUGEPAGE)";
+            }
+        } else if (huge_bytes >= kAlign && madvise(p, huge_bytes, MADV_HUGEPAGE) == 0) {
             strip_four_k();
-            note += "; transparent huge pages NOT requested: only " + std::to_string(free_huge >> 30) +
-                    " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
-                    " GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
-            std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
-        } else if (madvise(p, bytes, MADV_HUGEPAGE) == 0) {
-            strip_four_k();
-            note += "; transparent huge pages requested (MADV_HUGEPAGE)";
+            note += "; transparent huge pages requested (2 MiB-aligned MADV_HUGEPAGE)";
         }
-    } else if (madvise(p, bytes, MADV_HUGEPAGE) == 0) {
-        strip_four_k();
-        note += "; transparent huge pages requested (MADV_HUGEPAGE)";
     }
     return p;
 #endif
@@ -780,6 +799,8 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
 // local node of that slice.
 void place_arena_numa_slices(void* base, uint64_t bytes, std::string& note) {
     if (!env_numa_arena() || base == nullptr || bytes == 0) return;
+    static const bool has_node1 = (access("/sys/devices/system/node/node1", F_OK) == 0);
+    if (!has_node1) return;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.n_layers <= 0 || lay.n_expert <= 0 || lay.fmt.size() != (size_t) lay.n_layers ||
         lay.total > bytes)

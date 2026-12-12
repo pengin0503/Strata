@@ -220,17 +220,44 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.remote[r]->holds(d.layers, e)) return true;
             return false;
         };
+        static thread_local std::vector<int16_t> first_by_expert;
+        if (first_by_expert.size() < (size_t) d.n_expert)
+            first_by_expert.assign((size_t) d.n_expert, (int16_t) -1);
+        int16_t next_same[kMaxWindowEntries], tail_same[kMaxWindowEntries];
+        int32_t touched_experts[kMaxWindowEntries];
+        int n_touched = 0;
         for (int64_t i = 0; i < n; ++i) {
-            first_of[i] = i;
-            for (int64_t j = 0; j < i; ++j)
-                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
-            if (first_of[i] == i) {
-                distinct[nd++] = i;
-                const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+            next_same[i] = -1;
+            const int32_t e = ids[i];
+            if (e >= 0 && e < d.n_expert) {
+                const int16_t prev = first_by_expert[(size_t) e];
+                if (prev < 0) {
+                    first_by_expert[(size_t) e] = (int16_t) i;
+                    touched_experts[n_touched++] = e;
+                    first_of[i] = i;
+                    tail_same[i] = (int16_t) i;
+                    distinct[nd++] = i;
+                    if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                        !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+                } else {
+                    first_of[i] = prev;
+                    next_same[tail_same[prev]] = (int16_t) i;
+                    tail_same[prev] = (int16_t) i;
+                }
+            } else {
+                first_of[i] = i;
+                for (int64_t j = 0; j < i; ++j)
+                    if (ids[j] == e) { first_of[i] = first_of[j]; break; }
+                if (first_of[i] == i) {
+                    tail_same[i] = (int16_t) i;
+                    distinct[nd++] = i;
+                } else {
+                    next_same[tail_same[first_of[i]]] = (int16_t) i;
+                    tail_same[first_of[i]] = (int16_t) i;
+                }
             }
         }
+        for (int t = 0; t < n_touched; ++t) first_by_expert[(size_t) touched_experts[t]] = -1;
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
         // zero, without renormalisation (the others keep the weight the router gave them).  Less PCIe and CPU work.
@@ -240,16 +267,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // (not taken from #6023: the tail skip with a peer card - it changes the bits of a --peer-device run that sets
         // STRATA_ROUTE_TAIL_SKIP, and the owner's default for the skip is off; the peer-resident test below stays, it is right)
         if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
-            int minr[kMaxWindowEntries];
-            for (int q = 0; q < nd; ++q) minr[q] = 99;
-            for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
-            }
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
-                if (e < 0 || e >= d.n_expert || minr[q] < tail_rank) continue;
+                if (e < 0 || e >= d.n_expert) continue;
+                int minr = 99;
+                for (int16_t i = (int16_t) distinct[q]; i >= 0; i = next_same[i])
+                    minr = std::min(minr, (int) (i % k));
+                if (minr < tail_rank) continue;
                 if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
                     (d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
                 skip_d[q] = true;
@@ -266,7 +290,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
                 int rows = 0;
-                for (int64_t i = 0; i < n; ++i) rows += first_of[i] == distinct[q];
+                for (int16_t i = (int16_t) distinct[q]; i >= 0; i = next_same[i]) ++rows;
                 const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 1 : 0;
                 std::fprintf(route_dump, " %d:%d:%d", (int) e, rows, res);
             }
@@ -313,8 +337,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int kd = -1;
             unsigned long long ptr = 0;
             if (skip_d[q] || e < 0 || e >= d.n_expert) { // STRATA_ROUTE_TAIL_SKIP or STRATA_COLD_DYNAMIC_TOPK (-1): skipped
-                for (int64_t i = i0; i < n; ++i)
-                    if (first_of[i] == i0) kind[i] = -2;
+                for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = -2;
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
@@ -343,17 +366,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++miss_rank;
                 }
             }
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) kind[i] = kd;
+            for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) kind[i] = kd;
             if (kd != 0 || P.device_hits_only) continue;   // the VRAM groups first; skipped when planned on-device
             P.ptr[groups] = ptr;
             P.start[groups] = entries;
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
+            for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) {
+                P.dst[entries] = (int32_t) i;
+                P.tok[entries] = (int32_t) (i / k);
+                ++entries;
+            }
             ++groups;
         }
         P.start[groups] = entries;
@@ -363,12 +384,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             P.ptr2[q] = P.pcie_mode != 0 ? (unsigned long long) d.src->device_alias(d.layers, ids[i0])
                                  : P.staging + (unsigned long long) q * (unsigned long long) bb;
             P.start2[q] = entries;
-            for (int64_t i = i0; i < n; ++i)
-                if (first_of[i] == i0) {
-                    P.dst[entries] = (int32_t) i;
-                    P.tok[entries] = (int32_t) (i / k);
-                    ++entries;
-                }
+            for (int16_t i = (int16_t) i0; i >= 0; i = next_same[i]) {
+                P.dst[entries] = (int32_t) i;
+                P.tok[entries] = (int32_t) (i / k);
+                ++entries;
+            }
             ++d.pcie_experts;
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
@@ -440,7 +460,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
-        std::string perr;
+        static thread_local std::string perr;
+        perr.clear();
         float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
                               ? d.plan->hit_out_dev
                               : out;
@@ -502,14 +523,24 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // claimed (busy, then young) until the dispatch has joined its reads and run every batch.
     static thread_local std::vector<int64_t> miss;
     static thread_local std::vector<uint8_t> mstate;   // per miss: 0 ready, 1 being read, 2 landed, 3 computed
+    static thread_local std::vector<int16_t> miss_idx;
+    if (miss_idx.size() < (size_t) d.n_expert) miss_idx.assign((size_t) d.n_expert, (int16_t) -1);
     miss.clear();
+    struct MissIdxGuard {
+        std::vector<int16_t>& idx;
+        const std::vector<int64_t>& ms;
+        ~MissIdxGuard() { for (int64_t e : ms) idx[(size_t) e] = -1; }
+    } miss_guard{miss_idx, miss};
     int64_t npend = 0;
     double cold_r_ms = 0;
     if (any_cpu) {   // CS-T: the experts the CPU computes, fetched together (the GGUF in place reads them on several threads)
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (kind[i] == -1 && ids[i] >= 0 && ids[i] < d.n_expert &&
-                std::find(miss.begin(), miss.end(), (int64_t) ids[i]) == miss.end())
-                miss.push_back(ids[i]);
+        for (int64_t i = 0; i < n_tok * k; ++i) {
+            const int32_t e = ids[i];
+            if (kind[i] == -1 && e >= 0 && e < d.n_expert && miss_idx[(size_t) e] < 0) {
+                miss_idx[(size_t) e] = (int16_t) miss.size();
+                miss.push_back(e);
+            }
+        }
         if (d.cold_mode == 0) {
             d.src->prefetch(d.layers, miss.data(), (int64_t) miss.size());
         } else {
@@ -528,9 +559,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // want 2: those that landed since the last batch)
     auto take = [&](int64_t e, uint8_t want) {
         if (npend == 0) return true;
-        for (size_t q = 0; q < miss.size(); ++q)
-            if (miss[q] == e) return mstate[q] == want;
-        return want == 0;
+        const int16_t q = (e >= 0 && e < d.n_expert) ? miss_idx[(size_t) e] : (int16_t) -1;
+        return q >= 0 ? mstate[(size_t) q] == want : (want == 0);
     };
     int njobs = 0, njobs_all = 0;
     bool first_pass = true;
@@ -655,7 +685,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (npend > 0) {
         d.src->prefetch_end();
-        const FileExpertSource* fs = dynamic_cast<const FileExpertSource*>(d.src);
+        static thread_local const ExpertSource* last_src = nullptr;
+        static thread_local const FileExpertSource* last_fs = nullptr;
+        if (d.src != last_src) {
+            last_src = d.src;
+            last_fs = dynamic_cast<const FileExpertSource*>(d.src);
+        }
+        const FileExpertSource* fs = last_fs;
         const double r_ms = d.cold_mode == 2 ? cold_r_ms : (fs != nullptr ? fs->async_fill_us() / 1e3 : 0.0);
         ++d.cold_layers;
         d.cold_pending += npend;
@@ -680,7 +716,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
-        std::string perr;
+        static thread_local std::string perr;
+        perr.clear();
         if (!d.peer->finish(out, perr)) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
@@ -744,7 +781,8 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
-                std::string ferr;
+                static thread_local std::string ferr;
+                ferr.clear();
                 if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";

@@ -10,38 +10,39 @@ namespace strata::q4lite::gpu {
 
 namespace {
 
-#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
-static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __builtin_nontemporal_load(p); }   // HIP has no __ldcg: a cache-global load
-#else
-static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __ldcg(p); }
-#endif
+static __device__ __forceinline__ float q4_router_ldcg(const float* p) { return __builtin_nontemporal_load(p); }
 
-#if defined(__HIPCC__) && (!defined(__AMDGCN_WAVEFRONT_SIZE) || __AMDGCN_WAVEFRONT_SIZE == 32) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_Q4_ROUTER_DPP_W32 1
+__device__ __forceinline__ void router_lds_barrier() {
+#if defined(STRATA_HIP_LDS_BARRIER)
+    STRATA_HIP_LDS_BARRIER();
+#elif defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
-#define STRATA_Q4_ROUTER_DPP_W32 0
+    __syncthreads();
 #endif
+}
 
 template <int M>
 __device__ __forceinline__ float router_shfl_xor_f32(float v) {
-#if STRATA_Q4_ROUTER_DPP_W32
+#if defined(__HIP_DEVICE_COMPILE__)
     const int x = __float_as_int(v);
     if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     else return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | M, 0xF, 0xF, false));
 #else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+    return v;
 #endif
 }
 
 template <int M>
 __device__ __forceinline__ int router_shfl_xor_i32(int v) {
-#if STRATA_Q4_ROUTER_DPP_W32
+#if defined(__HIP_DEVICE_COMPILE__)
     if constexpr (M == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_mov_dpp(v, 0x160 | M, 0xF, 0xF, false);
 #else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, M);
+    return v;
 #endif
 }
 
@@ -81,9 +82,7 @@ __device__ __forceinline__ void warp_argmax(float& mv, int& mi) {
 // dot of an fp32 row (D % 128 == 0) with x: lane l reads float4 chunks l, l + 32, ...
 __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const float* __restrict__ x, int D, int lane, bool fast) {
     float acc = 0.0f;
-    if (fast && D == 2048) {   // STRATA_Q4_D_ROUTER (default on, =0 off): all 16 weight and 16 activation float4 loads in flight before the first use; the same arithmetic in the same order
-#if defined(__HIP_DEVICE_COMPILE__)
-        // Stage 4 float4 pairs per chunk (32 VGPRs live instead of 128) to avoid gfx1101 Wave32 VGPR spills while preserving exact FMA order.
+    if (fast && D == 2048) {   // STRATA_Q4_D_ROUTER (default on, =0 off): stage 4 float4 pairs per chunk (32 VGPRs live instead of 128) on gfx1101 Wave32 to avoid spills with exact FMA order
 #pragma unroll 1
         for (int base = 0; base < 16; base += 4) {
             float4 a[4], b[4];
@@ -95,13 +94,6 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 #pragma unroll
             for (int k = 0; k < 4; ++k) acc += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
         }
-#else
-        float4 a[16], b[16];
-#pragma unroll
-        for (int k = 0; k < 16; ++k) { a[k] = reinterpret_cast<const float4*>(w)[lane + 32 * k]; b[k] = reinterpret_cast<const float4*>(x)[lane + 32 * k]; }
-#pragma unroll
-        for (int k = 0; k < 16; ++k) acc += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
-#endif
         return warp_sum(acc);
     }
     for (int i = lane; i < D / 4; i += 32) {
@@ -112,12 +104,10 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 }
 
 // grid E / 8 + 1 blocks of 256 threads (8 warps): warp (b, w) computes row b * 8 + w; the extra last block computes the shared-expert gate dot in its warp 0.
-__global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
+__global__ void __launch_bounds__(256, 4) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
+                                                   float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_chosen[16];
-#endif
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
     logits += static_cast<size_t>(tok) * E;
@@ -139,7 +129,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         __threadfence();
         is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
     }
-    __syncthreads();
+    router_lds_barrier();
     if (!is_last) return;
     __threadfence();
     if (warp != 0) return;
@@ -158,7 +148,6 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
-#if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         float bv = -1.0f;
@@ -190,38 +179,10 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         }
         *ctr = 0;
     }
-#else
-    float chosen[16];
-    int cidx[16];
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            out_idx[k] = cidx[k];
-            out_w[k] = norm_topk ? chosen[k] / csum : chosen[k];
-        }
-        *ctr = 0;
-    }
-#endif
 }
 
 // rows_each rows of A then rows_each rows of B (both [rows_each, D] fp32) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.
-__global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
+__global__ void __launch_bounds__(256, 4) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= 2 * rows_each) return;
@@ -246,7 +207,6 @@ inline bool bf16_router_enabled() {
 __device__ __forceinline__ float row_dot_bf16(const uint16_t* __restrict__ w, const float* __restrict__ x, int D, int lane, bool fast) {
     float acc = 0.0f;
     if (fast && D == 2048) {
-#if defined(__HIP_DEVICE_COMPILE__)
         // Stage 4 uint2/float4 pairs per chunk to avoid gfx1101 Wave32 VGPR spills while preserving exact FMA order.
 #pragma unroll 1
         for (int base = 0; base < 16; base += 4) {
@@ -266,23 +226,6 @@ __device__ __forceinline__ float row_dot_bf16(const uint16_t* __restrict__ w, co
                 acc += w0 * b[k].x + w1 * b[k].y + w2 * b[k].z + w3 * b[k].w;
             }
         }
-#else
-        uint2 a[16];
-        float4 b[16];
-#pragma unroll
-        for (int k = 0; k < 16; ++k) {
-            a[k] = reinterpret_cast<const uint2*>(w)[lane + 32 * k];
-            b[k] = reinterpret_cast<const float4*>(x)[lane + 32 * k];
-        }
-#pragma unroll
-        for (int k = 0; k < 16; ++k) {
-            const float w0 = __uint_as_float((a[k].x & 0xFFFFu) << 16);
-            const float w1 = __uint_as_float(a[k].x & 0xFFFF0000u);
-            const float w2 = __uint_as_float((a[k].y & 0xFFFFu) << 16);
-            const float w3 = __uint_as_float(a[k].y & 0xFFFF0000u);
-            acc += w0 * b[k].x + w1 * b[k].y + w2 * b[k].z + w3 * b[k].w;
-        }
-#endif
         return warp_sum(acc);
     }
     for (int i = lane; i < D / 4; i += 32) {
@@ -297,12 +240,10 @@ __device__ __forceinline__ float row_dot_bf16(const uint16_t* __restrict__ w, co
     return warp_sum(acc);
 }
 
-__global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict__ gate, const float* __restrict__ x, const uint16_t* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
+__global__ void __launch_bounds__(256, 4) k_router_bf16(const uint16_t* __restrict__ gate, const float* __restrict__ x, const uint16_t* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
+                                                        float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_chosen[16];
-#endif
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
     logits += static_cast<size_t>(tok) * E;
@@ -324,7 +265,7 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
         __threadfence();
         is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
     }
-    __syncthreads();
+    router_lds_barrier();
     if (!is_last) return;
     __threadfence();
     if (warp != 0) return;
@@ -342,7 +283,6 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
-#if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         float bv = -1.0f;
@@ -374,37 +314,9 @@ __global__ void __launch_bounds__(256) k_router_bf16(const uint16_t* __restrict_
         }
         *ctr = 0;
     }
-#else
-    float chosen[16];
-    int cidx[16];
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            out_idx[k] = cidx[k];
-            out_w[k] = norm_topk ? chosen[k] / csum : chosen[k];
-        }
-        *ctr = 0;
-    }
-#endif
 }
 
-__global__ void __launch_bounds__(256) k_gemv_pair_bf16(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
+__global__ void __launch_bounds__(256, 4) k_gemv_pair_bf16(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= 2 * rows_each) return;
@@ -416,7 +328,7 @@ __global__ void __launch_bounds__(256) k_gemv_pair_bf16(const uint16_t* __restri
 }
 
 template <int NT>
-__global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ W, int rows, int D, const float* __restrict__ x, int N, float* __restrict__ out) {
+__global__ void __launch_bounds__(128, 4) k_gemv_bf16(const uint16_t* __restrict__ W, int rows, int D, const float* __restrict__ x, int N, float* __restrict__ out) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 4 + warp;
     const int t0 = blockIdx.y * NT;
@@ -447,7 +359,7 @@ __global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ 
 }
 
 template <int NT, int NR>
-__global__ void __launch_bounds__(128) k_gemv_bf16_rows(const uint16_t* __restrict__ W, int rows, int D, const float* __restrict__ x, int N, float* __restrict__ out) {
+__global__ void __launch_bounds__(128, 4) k_gemv_bf16_rows(const uint16_t* __restrict__ W, int rows, int D, const float* __restrict__ x, int N, float* __restrict__ out) {
     const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * NR;
     if (row0 >= rows) return;
     const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT;
@@ -491,12 +403,10 @@ __global__ void __launch_bounds__(128) k_gemv_bf16_rows(const uint16_t* __restri
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
 
 template <int NT>
-__global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                  float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
+__global__ void __launch_bounds__(256, 2) k_router_n(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
+                                                     float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_chosen[NT][16];
-#endif
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
@@ -541,7 +451,7 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
         __threadfence();
         is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
     }
-    __syncthreads();
+    router_lds_barrier();
     if (!is_last) return;
     __threadfence();
     if (warp >= NT) return;
@@ -563,7 +473,6 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
-#if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         float bv = -1.0f;
@@ -595,43 +504,13 @@ __global__ void __launch_bounds__(256) k_router_n(const float* __restrict__ gate
         }
         if (tok == 0) *ctr = 0;
     }
-#else
-    float chosen[16];
-    int cidx[16];
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            oidx[k] = cidx[k];
-            ow[k] = norm_topk ? chosen[k] / csum : chosen[k];
-        }
-        if (tok == 0) *ctr = 0;
-    }
-#endif
 }
 
 template <int NT>
-__global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restrict__ gate, const float* __restrict__ x, const uint16_t* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                       float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
+__global__ void __launch_bounds__(256, 2) k_router_bf16_n(const uint16_t* __restrict__ gate, const float* __restrict__ x, const uint16_t* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
+                                                          float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr) {
     __shared__ int is_last;
-#if defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_chosen[NT][16];
-#endif
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (blockIdx.x < E / 8) {
         const int row = blockIdx.x * 8 + warp;
@@ -684,7 +563,7 @@ __global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restric
         __threadfence();
         is_last = (atomicAdd(ctr, 1u) == gridDim.x - 1) ? 1 : 0;
     }
-    __syncthreads();
+    router_lds_barrier();
     if (!is_last) return;
     __threadfence();
     if (warp >= NT) return;
@@ -706,7 +585,6 @@ __global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restric
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
-#if defined(__HIP_DEVICE_COMPILE__)
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         float bv = -1.0f;
@@ -738,38 +616,10 @@ __global__ void __launch_bounds__(256) k_router_bf16_n(const uint16_t* __restric
         }
         if (tok == 0) *ctr = 0;
     }
-#else
-    float chosen[16];
-    int cidx[16];
-    float csum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = -1.0f;
-        int bi = 0x7fffffff;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int e = i * 32 + lane;
-            if (e < E && p[i] > bv) { bv = p[i]; bi = e; }
-        }
-        float mv = bv;
-        int mi = bi;
-        warp_argmax(mv, mi);
-        chosen[k] = mv;
-        cidx[k] = mi;
-        csum += mv;
-        if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
-    }
-    if (lane == 0) {
-        for (int k = 0; k < top_k; ++k) {
-            oidx[k] = cidx[k];
-            ow[k] = norm_topk ? chosen[k] / csum : chosen[k];
-        }
-        if (tok == 0) *ctr = 0;
-    }
-#endif
 }
 
 template <int NT>
-__global__ void __launch_bounds__(256) k_gemv_pair_n(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
+__global__ void __launch_bounds__(256, 2) k_gemv_pair_n(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= 2 * rows_each) return;
@@ -796,7 +646,7 @@ __global__ void __launch_bounds__(256) k_gemv_pair_n(const float* __restrict__ A
 }
 
 template <int NT>
-__global__ void __launch_bounds__(256) k_gemv_pair_bf16_n(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
+__global__ void __launch_bounds__(256, 2) k_gemv_pair_bf16_n(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
     if (r >= 2 * rows_each) return;

@@ -80,16 +80,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
     static const strata::core::ColdDynamicTopKConfig cold_topk_cfg = strata::core::ColdDynamicTopKConfig::from_env();
 #endif
+    const bool pdl_on = G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_));
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
         ~PdlScope() { pdl_scope() = prev; }
-    } pdl_window(G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_)));
+    } pdl_window(pdl_on);
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
     strata::dispatch::notef("win groups=%ld all_resident=%ld device_plan=%ld", (long) G, (long) ar_on(), (long) (dev_hits ? 2 : device_plan_));
-    strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) (G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_))), (long) side_mixer_mode, (long) side_proj);
+    strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) pdl_on, (long) side_mixer_mode, (long) side_proj);
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
@@ -209,8 +210,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
 
-    // per-layer state indices (GDN and QSA layers are numbered separately)
-    std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
+    // per-layer state indices (GDN and QSA layers are numbered separately; stack-backed for <=256 layers)
+    int64_t gdn_idx_stack[256], qsa_idx_stack[256];
+    std::vector<int64_t> gdn_idx_heap, qsa_idx_heap;
+    int64_t* gdn_idx = gdn_idx_stack;
+    int64_t* qsa_idx = qsa_idx_stack;
+    if (g.n_layers > 256) {
+        gdn_idx_heap.assign((size_t) g.n_layers, -1);
+        qsa_idx_heap.assign((size_t) g.n_layers, -1);
+        gdn_idx = gdn_idx_heap.data();
+        qsa_idx = qsa_idx_heap.data();
+    } else {
+        std::fill_n(gdn_idx_stack, (size_t) g.n_layers, -1);
+        std::fill_n(qsa_idx_stack, (size_t) g.n_layers, -1);
+    }
     {
         int64_t qi = 0, gi = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -224,13 +237,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
         const LayerView v(wt, l);
-        const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
+        static constexpr const char* kHcNames[2][4] = {
+            {"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"},
+            {"hc_ffn_norm.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight"},
+        };
         const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
         for (int h = 0; h < 2; ++h) {
-            wn[h] = need(v, (std::string(pfx[h]) + "norm.weight").c_str(), err);
-            wd[h] = need(v, (std::string(pfx[h]) + "down.weight").c_str(), err);
-            wu[h] = need(v, (std::string(pfx[h]) + "up.weight").c_str(), err);
-            wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
+            wn[h] = need(v, kHcNames[h][0], err);
+            wd[h] = need(v, kHcNames[h][1], err);
+            wu[h] = need(v, kHcNames[h][2], err);
+            wi[h] = need(v, kHcNames[h][3], err);
             if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
@@ -376,19 +392,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
 #endif
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
-        // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
-        // bytes): Turing default (+0.5..+1 % decode, two launches fewer per GDN layer and per QSA layer); STRATA_QIL=0 / 1
-        // forces it off / on
         auto quant_in = [&](const float* x, int n_in) {
-#if !defined(STRATA_USE_HIP)
-            static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
-            const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
-            if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
-                strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
-                il_ready = true;
-                return;
-            }
-#endif
             native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
@@ -608,7 +612,9 @@ std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
     const int64_t L = g_->n_layers;
     std::vector<unsigned long long> h((size_t) 17 * (size_t) L * 16);
-    cudaMemcpy(h.data(), rs_dev_, h.size() * 8, cudaMemcpyDeviceToHost);
+    cudaMemcpyAsync(h.data(), rs_dev_, h.size() * 8, cudaMemcpyDeviceToHost, cs_);
+    cudaMemsetAsync(rs_dev_, 0, h.size() * 8, cs_);
+    cudaStreamSynchronize(cs_);
     std::string out;
     char b[160];
     for (int T = 1; T <= 16; ++T) {
@@ -627,7 +633,6 @@ std::string Verifier::route_stats_report() {
         }
         out += "\n";
     }
-    cudaMemset(rs_dev_, 0, h.size() * 8);
     std::memset(rs_win_, 0, sizeof rs_win_);
     return out;
 }

@@ -1,4 +1,5 @@
-// Split from native_mmvq.cu: validation helpers, gfx906 wave64 kernel, and packed Q8_0 / Q6_K layouts.
+// Split from native_mmvq.cu: validation helpers and packed Q8_0 / Q6_K layouts.
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive.
 #pragma once
 
 namespace {
@@ -15,7 +16,7 @@ void validate_pointer(const void* p) {
     }
 }
 void validate_stream(void* stream) {
-    if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
+    if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null HIP stream");
 }
 void launch_check() {
     const auto error = cudaGetLastError();
@@ -24,94 +25,8 @@ void launch_check() {
     }
 }
 
-
-#if defined(STRATA_HIP_GFX906)
-// ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts per block, the row's blocks strided over the
-// 64 lanes exactly as the CUDA kernels stride them over a block (kbx = lane / T, stride 64 / T), and a 64-lane
-// butterfly instead of the LDS partials and __syncthreads of the one-block-per-row layout: on gfx906 a block per
-// 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
-// column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
-bool wave_off() {
-    static const bool off = [] {
-        const char* v = std::getenv("STRATA_MMVQ_WAVE");
-        return v != nullptr && v[0] == '0' && v[1] == '\0';
-    }();
-    return off;
-}
-template<typename F, int NCOLS, int R>
-__launch_bounds__(256)
-__global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
-    constexpr int BPIW = 64 / F::T;
-    static_assert(64 % F::T == 0, "a block's threads must tile the wavefront");
-    const int lane = int(threadIdx.x) & 63;
-    const int row0 = (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 6)) * R;
-    if (row0 >= n_out) return;
-    const int blocks_per_row = n_in / F::DIV;
-    const int x_stride = n_in / Q8K;
-    const int kqs = F::kqs(lane);
-    float tmp[NCOLS][R] = {};
-    for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
-        const int kby = kbx * F::KBY;
-#pragma unroll
-        for (int i = 0; i < R; ++i) {
-            if (row0 + i < n_out) {
-                const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
-#pragma unroll
-                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
-            }
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < NCOLS; ++j)
-#pragma unroll
-        for (int i = 0; i < R; ++i) {
-            float v = tmp[j][i];
-#pragma unroll
-            for (int off = 32; off > 0; off >>= 1) v += __shfl_xor(v, off, 64);
-            if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
-        }
-}
-template<typename F, int NCOLS>
-void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
-    const auto* w = static_cast<const typename F::Block*>(weights);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    constexpr int R = 1;
-    const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
-    native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
-}
-template<typename F>
-void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    const auto s = static_cast<cudaStream_t>(stream);
-    switch (ncols) {
-        case 1: wave_launch_n<F, 1>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 2: wave_launch_n<F, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 3: wave_launch_n<F, 3>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 4: wave_launch_n<F, 4>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 5: wave_launch_n<F, 5>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 6: wave_launch_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 7: wave_launch_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 8: wave_launch_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 8
-        case 9: wave_launch_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 10: wave_launch_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 11: wave_launch_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 12: wave_launch_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
-#if STRATA_VERIFY_MAX_T > 12
-        case 13: wave_launch_n<F, 13>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 14: wave_launch_n<F, 14>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 15: wave_launch_n<F, 15>(weights, x_q8_1, y, n_in, n_out, s); break;
-        case 16: wave_launch_n<F, 16>(weights, x_q8_1, y, n_in, n_out, s); break;
-#endif
-#endif
-        default: throw std::invalid_argument("native MMVQ (wave) requires 1 <= ncols <= MAX_NCOLS");
-    }
-}
-#define STRATA_WAVE_MMVQ(...) \
-    if (!wave_off()) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
-#else
+// Empty on gfx1101 (Wave32); preserved for native_mmvq.cu call sites.
 #define STRATA_WAVE_MMVQ(...)
-#endif
 
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
@@ -122,7 +37,6 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -155,69 +69,16 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-// STRATA_Q8_SM60=1 (opt-in, written for Pascal GP100): every Q8_0 dense matrix and the head get the packed planes
-// below and run q8sm60::kernel on them (q8_sm60.cuh) instead of the exact kernels.
-bool q8_sm60_on() {
-#if defined(__HIPCC__)
-    return false;   // a CUDA kernel for one NVIDIA chip: HIP builds never compile it
-#else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8_SM60");
-        const bool yes = v && v[0] == '1' && v[1] == '\0';
-        if (yes) std::fprintf(stderr, "strata q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (STRATA_Q8_SM60=1)\n");
-        return yes;
-    }();
-    return on;
-#endif
-}
-bool q8_inplace_on() {
-#if defined(__HIPCC__)
-    return false;
-#else
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q8_INPLACE");
-        const bool yes = v && v[0] == '1' && v[1] == '\0';
-        if (yes) std::fprintf(stderr, "strata q8 inplace: eligible dense Q8_0 matrices packed in-place (+0 MiB VRAM)\n");
-        return yes;
-    }();
-    return on;
-#endif
-}
-int q8_inplace_min_out() {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
-        const int n = e ? std::atoi(e) : 0;
-        return n >= 1 ? n : 640;
-    }();
-    return v;
-}
-#if !defined(__HIPCC__)
-#include "q8_sm60.cuh"
-#endif
-
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
 //
-// A lossless load-time repack of a Q8_0 matrix: the SAME int8 values in a qs plane (row-major, n_in bytes per row)
-// followed by the SAME fp16 scales in a d plane (row-major, n_in / 32 per row) - no requantization, same bytes.
-// The GGUF's 34-byte blocks leave every int 2-byte aligned (load_int_b2 = two 16-bit loads); the planes give each
-// thread one aligned 8-byte run, read with streaming (non-temporal) loads. Every thread owns exactly the bytes of
-// the ncols = 1 / multi-column EXACT layout (block kbx = tid / 4 + 32 i, ints 2 (tid % 4) and +1), accumulates them
-// in the same order with the same expression, and the cross-warp sum and XOR tree are the same: every output is
-// BITWISE equal to native_small_mmvq_kernel / native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NC, 4, 1>.
-// Eligible: 1024 <= n_in <= 4096 and n_out >= 2048, run as 640 persistent workgroups (a grid-stride over rows, two
-// partial buffers). Measured on gfx1151 (S26, 8 real UD-IQ4_XS layers per shape, paired, 1-5 columns): 2560 ->
-// 6144/10240/12288 +10-12% per call (engine trace: -10.7% on those calls). 6144 -> 2560 (one workgroup per row)
-// was +2-4% standalone but -3% in the engine, and rows < 2048 lose: neither is packed.
-#if defined(__HIPCC__)
+// Lossless load-time repack of a Q8_0 matrix into aligned qs + d planes, read with streaming non-temporal loads.
+// Every output is BITWISE equal to native_small_mmvq_kernel / native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NC, 4, 1>.
 #define STRATA_Q8P_LOAD(p) __builtin_nontemporal_load(p)
-#else
-#define STRATA_Q8P_LOAD(p) __ldcs(p)
-#endif
 constexpr int Q8P_PERSIST_GRID = 640;
 constexpr int Q8P_PERSIST_MAX_IN = 4096;
 
 template<int NCOLS, bool TS = false>
-__launch_bounds__(WARPS * WARP, 1)
+__launch_bounds__(WARPS * WARP, 4)
 __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                           const Q81Block* __restrict__ x, float* __restrict__ y,
                                           int n_in, int n_out, int row_step) {
@@ -239,8 +100,8 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
                 const Q81Block* xb = x + std::size_t(j) * nb + kbx;
                 const int* u = reinterpret_cast<const int*>(xb->qs);
                 int sumi = 0;
-                sumi = STRATA_DP4A(v0, u[kqs], sumi);
-                sumi = STRATA_DP4A(v1, u[kqs + 1], sumi);
+                sumi = mmvq_dp4a(v0, u[kqs], sumi);
+                sumi = mmvq_dp4a(v1, u[kqs + 1], sumi);
                 const float d1 = __low2float(xb->ds);
                 tmp[j] += d0 * d1 * float(sumi);
             }
@@ -249,21 +110,23 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
         }
-        __syncthreads();
-        if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
-            constexpr int P = s26ts::pow2_ceil(NCOLS);
-            float v[P];
+        mmvq_lds_barrier();
+        if constexpr (TS) {
+            if (threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
+                constexpr int P = s26ts::pow2_ceil(NCOLS);
+                float v[P];
 #pragma unroll
-            for (int j = 0; j < NCOLS; ++j) {
+                for (int j = 0; j < NCOLS; ++j) {
 #pragma unroll
-                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
-                v[j] = tmp[j];
+                    for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                    v[j] = tmp[j];
+                }
+#pragma unroll
+                for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+                const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+                const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+                if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
             }
-#pragma unroll
-            for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
-            const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
-            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
-            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
         } else if (threadIdx.y == 0) {
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -299,43 +162,13 @@ void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream
                                                                                     persist ? grid : w.n_out);
 }
 
-bool q8_packed_shape(int n_in, int n_out) {   // the shapes native_q8_0_packed_kernel was measured on
+bool q8_packed_shape(int n_in, int n_out) {
     return n_in > 0 && n_in % 32 == 0 && n_in / 32 >= 2 * WARPS * WARP / 8 && n_in <= Q8P_PERSIST_MAX_IN &&
            n_out >= 2048;
 }
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
-#if !defined(__HIPCC__)
-    if ((q8_sm60_on() || q8_inplace_on()) && !registry.empty()) {
-        const auto found = registry.find(weights);
-        if (found != registry.end() && found->second.n_in == n_in && found->second.n_out == n_out) {
-            validate_pointer(x_q8_1);
-            validate_pointer(y);
-            validate_stream(stream);
-            // (the kernel takes at most q8sm60::MAX_COLS columns; a 9..16-row window is run in passes, each column bitwise
-            // the one-column result, as native_mmvq does for more than MAX_NCOLS)
-            bool all = true;
-            for (int j = 0; all && j < ncols; j += q8sm60::MAX_COLS) {
-                const int nj = ncols - j < q8sm60::MAX_COLS ? ncols - j : q8sm60::MAX_COLS;
-                all = q8sm60::launch(found->second.qs, found->second.d,
-                                     static_cast<const Q81Block*>(x_q8_1) + std::size_t(j) * std::size_t(n_in / Q8K),
-                                     y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
-            }
-            if (all) {
-                launch_check();
-                return true;
-            }
-            if (static_cast<const void*>(found->second.qs) == weights) {
-                std::fprintf(stderr, "strata q8 inplace: q8sm60 declined in-place tensor (%d x %d, ncols=%d)\n",
-                             n_out, n_in, ncols);
-                std::abort();
-            }
-            // a shape the Pascal kernel declines: the exact packed kernel only where it was measured, else the GGUF layout
-            if (!q8_packed_shape(n_in, n_out)) return false;
-        }
-    }
-#endif
     if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
     const auto found = registry.find(weights);
     if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
@@ -372,15 +205,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     return true;
 }
 
-
 // ============================ STRATA_Q6_PACKED=1: the packed Q6_K head layout (opt-in) ============================
-//
-// The output heads (the main head, 248320 rows, and the MTP draft head's row subset) are Q6_K matrices of 2560-wide
-// rows: 10 blocks of 210 bytes each, so every int load is 2-byte aligned and a row is 2100 bytes. The packed copy
-// holds the SAME bytes as four planes - ql (128 B per block), qh (64 B), scales (16 B), d (2 B) - so a thread's
-// two words are aligned dword loads (non-temporal). Thread ownership (block tid / 32 + 4 i, word tid % 32), the
-// q6_q8_dot_impl expression, the per-thread order and the reduction are those of native_q6_k_mmvq_kernel<false> /
-// native_mmvq_multi_kernel<Q6KTraits, NC, 4, 1>: every output is bitwise equal. Persistent workgroups.
 int g_q6p_grid_override = 0;   // the self-test's grid sweep (STRATA_Q6P_SELFTEST=2)
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
@@ -393,7 +218,7 @@ int q6p_grid() {
 }
 
 template<int NCOLS, bool TS = false>
-__launch_bounds__(WARPS * WARP, 1)
+__launch_bounds__(WARPS * WARP, 4)
 __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int* __restrict__ qh,
                                           const int8_t* __restrict__ sc, const half* __restrict__ dpl,
                                           const Q81Block* __restrict__ x, float* __restrict__ y,
@@ -434,21 +259,23 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) partial[buf][threadIdx.y - 1][j][threadIdx.x] = tmp[j];
         }
-        __syncthreads();
-        if (TS && threadIdx.y == 0) {   // S26 STRATA_TSUM=1: one transposed butterfly, bitwise the same sums
-            constexpr int P = s26ts::pow2_ceil(NCOLS);
-            float v[P];
+        mmvq_lds_barrier();
+        if constexpr (TS) {
+            if (threadIdx.y == 0) {
+                constexpr int P = s26ts::pow2_ceil(NCOLS);
+                float v[P];
 #pragma unroll
-            for (int j = 0; j < NCOLS; ++j) {
+                for (int j = 0; j < NCOLS; ++j) {
 #pragma unroll
-                for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
-                v[j] = tmp[j];
+                    for (int l = 0; l < WARPS - 1; ++l) tmp[j] += partial[buf][l][j][threadIdx.x];
+                    v[j] = tmp[j];
+                }
+#pragma unroll
+                for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
+                const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+                const int j = s26ts::tsum_token<P>(int(threadIdx.x));
+                if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
             }
-#pragma unroll
-            for (int j = NCOLS; j < P; ++j) v[j] = 0.0f;
-            const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
-            const int j = s26ts::tsum_token<P>(int(threadIdx.x));
-            if (int(threadIdx.x) == s26ts::tsum_lane<P>(j) && j < NCOLS) y[std::size_t(j) * n_out + row] = sum;
         } else if (threadIdx.y == 0) {
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) {
@@ -461,9 +288,8 @@ __global__ void native_q6_k_packed_kernel(const int* __restrict__ ql, const int*
     }
 }
 
-bool g_q6_bypass = false;   // the load-time self-test times the GGUF-layout kernels with the copy registered
+bool g_q6_bypass = false;
 
-// the packed planes of one Q6_K matrix (owned: allocated by native_q6_k_pack, freed by native_q6_k_unpack)
 struct Q6Packed { void* base; const int* ql; const int* qh; const int8_t* sc; const half* d; int n_in, n_out; };
 std::unordered_map<const void*, Q6Packed>& q6_packed_registry() {
     static std::unordered_map<const void*, Q6Packed> registry;
@@ -525,31 +351,18 @@ bool native_q8_0_packed_enabled() {
         const char* v = std::getenv("STRATA_Q8_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
     }();
-    return enabled || q8_sm60_on();
+    return enabled;
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
-    if (q8_sm60_on()) return n_in >= 128 && n_in % 32 == 0 && n_out > 0;   // the Pascal kernel takes any of them
-    if (q8_inplace_on() && native_q8_0_inplace_eligible(n_in, n_out)) return true;
     return q8_packed_shape(n_in, n_out);
 }
 
-bool native_q8_0_inplace_enabled() {
-#if defined(__HIPCC__)
-    return false;
-#else
-    return q8_inplace_on();
-#endif
-}
+bool native_q8_0_inplace_enabled() { return false; }
 
 bool native_q8_0_inplace_eligible(int n_in, int n_out) {
-#if defined(__HIPCC__)
     (void) n_in; (void) n_out;
     return false;
-#else
-    return n_in >= 128 && n_in % 32 == 0 && n_out >= q8_inplace_min_out() &&
-           q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) <= q8sm60::device_max_smem();
-#endif
 }
 
 bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, const void** d_half,
@@ -565,66 +378,15 @@ bool native_q8_0_packed_lookup(const void* gguf_weights, const int8_t** qs, cons
     return true;
 }
 
-namespace {
-// packed copies made here (the head), freed by release; null: packed in place (release only unregisters it)
-std::unordered_map<const void*, void*>& q8_sm60_owned() {
-    static std::unordered_map<const void*, void*> owned;
-    return owned;
-}
-bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* what, bool quiet);
-} // namespace
-
 bool native_q8_0_sm60_pack(const void* weights, int n_in, int n_out, const char* what) {
-    return q8_sm60_pack_impl(weights, n_in, n_out, what, false);
+    (void) weights; (void) n_in; (void) n_out; (void) what;
+    return false;
 }
 bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const char* what) {
-    return q8_sm60_pack_impl(weights, n_in, n_out, what, true);
-}
-
-namespace {
-bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* what, bool quiet) {
-#if defined(__HIPCC__)
-    (void) weights; (void) n_in; (void) n_out; (void) what; (void) quiet;
+    (void) weights; (void) n_in; (void) n_out; (void) what;
     return false;
-#else
-    if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
-    if (q8_packed_registry().count(weights)) return true;
-    const std::size_t count = std::size_t(n_in / 32) * std::size_t(n_out);
-    const std::size_t bytes = count * 34;
-    void* packed = nullptr;
-    if (cudaMalloc(&packed, bytes) != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "strata q8 sm60: no VRAM for the packed %s (%.0f MiB); it keeps the GGUF layout\n", what,
-                     double(bytes) / 1048576.0);
-        return false;
-    }
-    auto* qs = static_cast<int8_t*>(packed);
-    auto* d = reinterpret_cast<half*>(qs + std::size_t(n_in) * n_out);
-    q8sm60::pack_kernel<<<unsigned((count + 255) / 256), 256>>>(static_cast<const Q80Block*>(weights), qs, d, count);
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        cudaGetLastError();
-        cudaFree(packed);
-        std::fprintf(stderr, "strata q8 sm60: packing the %s failed; it keeps the GGUF layout\n", what);
-        return false;
-    }
-    q8_packed_registry()[weights] = Q8Packed{qs, d, n_in, n_out};
-    q8_sm60_owned()[weights] = packed;
-    if (!quiet)
-        std::fprintf(stderr, "strata q8 sm60: packed %s (%d x %d, %.0f MiB more VRAM)\n", what, n_out, n_in,
-                     double(bytes) / 1048576.0);
-    return true;
-#endif
 }
-} // namespace
-
-void native_q8_0_sm60_release(const void* weights) {
-    auto& owned = q8_sm60_owned();
-    const auto it = owned.find(weights);
-    if (it == owned.end()) return;
-    q8_packed_registry().erase(weights);
-    if (it->second) cudaFree(it->second);
-    owned.erase(it);
-}
+void native_q8_0_sm60_release(const void* weights) { (void) weights; }
 
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
     const auto* blocks = static_cast<const Q80Block*>(gguf_blocks);
@@ -649,37 +411,8 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
-#if defined(__HIPCC__)
     (void) weights; (void) n_in; (void) n_out; (void) what;
     return false;
-#else
-    if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
-    if (q8_packed_registry().count(weights)) return true;
-    // The GGUF blocks are gone afterwards, so only where q8_packed_mmvq can never fall back to the GGUF-layout kernels
-    // (every column count fits the kernel's shared-memory planes) and its 16-byte weight loads stay aligned
-    if (q8sm60::smem_bytes(q8sm60::MAX_COLS, n_in) > q8sm60::MAX_SMEM || reinterpret_cast<std::uintptr_t>(weights) % 16 != 0)
-        return native_q8_0_sm60_pack(weights, n_in, n_out, what);
-    const std::size_t bytes = std::size_t(n_in / 32) * std::size_t(n_out) * 34;   // both layouts: 34 bytes per 32
-    std::vector<uint8_t> blocks(bytes), planes(bytes);
-    if (cudaMemcpy(blocks.data(), weights, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cudaGetLastError();
-        std::fprintf(stderr, "strata q8 sm60: reading the %s failed; it keeps the GGUF layout\n", what);
-        return false;
-    }
-    native_q8_0_pack_host(blocks.data(), planes.data(), n_in, n_out);
-    if (cudaMemcpy(weights, planes.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaGetLastError();
-        // a partial write leaves neither layout: put the blocks back
-        const bool restored = cudaMemcpy(weights, blocks.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-        cudaGetLastError();
-        std::fprintf(stderr, "strata q8 sm60: writing the packed %s failed; %s\n", what,
-                     restored ? "it keeps the GGUF layout" : "its GGUF blocks could not be restored either");
-        return false;
-    }
-    native_q8_0_packed_register(weights, weights, n_in, n_out);
-    q8_sm60_owned()[weights] = nullptr;
-    return true;   // the caller says what it packed
-#endif
 }
 
 bool native_q6_k_packed_enabled() {
@@ -808,4 +541,3 @@ void native_q6_k_unpack(const void* weights) {
     cudaFree(found->second.base);
     registry.erase(found);
 }
-

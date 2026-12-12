@@ -1,4 +1,5 @@
 // Included by q36_engine.cu inside struct Engine.
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) forward & layer dispatch.
 
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
@@ -8,6 +9,7 @@
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
+        (void) D;
         const int C = (int) g.ssm_conv_channels;
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
         if (!L.attn) {
@@ -93,6 +95,8 @@
                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
                                                                       m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
                                                                       mtab_now, rs);
+            const float inv_sqrt_hd = 1.0f / sqrtf((float) HD);
+            const int64_t n_attn_elems = (int64_t) T * H * HD;
             if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
@@ -119,7 +123,7 @@
                                                                             (__half*) ksc[li], (__half*) vsc[li],
                                                                             k16, v16, ctx, P, HD, HKV);
                 }
-                k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
+                k_to_f16<<<grid1(n_attn_elems), kThreads, 0, st>>>(q, q16, n_attn_elems);
                 for (int t0 = 0; t0 < T; t0 += tq) {
                     const int nt = std::min(tq, T - t0);
                     for (int kvh = 0; kvh < HKV; ++kvh) {
@@ -135,7 +139,7 @@
                         }
                     }
                     k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
-                                                                       1.0f / sqrtf((float) HD));
+                                                                       inv_sqrt_hd);
                     for (int kvh = 0; kvh < HKV; ++kvh) {
                         const __half* Vh = v16 + (size_t) kvh * P * HD;
                         const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
@@ -149,7 +153,7 @@
                         }
                     }
                 }
-                k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
+                k_gate_mul<<<grid1(n_attn_elems), kThreads, 0, st>>>(att, gate, n_attn_elems);
             } else {
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
                 // context, past-the-end chunks return at once)
@@ -162,24 +166,24 @@
                     if (kv_mode == KV_FP32)
                         k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
                                                                              rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
-                                                                             ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                                                                             ctx, inv_sqrt_hd, n_chunk, pacc, pm, pl, rs);
                     else if (kv_mode == KV_FP16)
                         k_attn_part16<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const __half*) kc[li],
                                                                                 rows_mode ? nullptr : (const __half*) vc[li],
-                                                                                dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
+                                                                                dpos, t0, H, HKV, ctx, inv_sqrt_hd,
                                                                                 n_chunk, pacc, pm, pl, rs);
                     else if (kv_mode == KV_INT8)
                         k_attn_part8<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
                                                                                rows_mode ? nullptr : (const int8_t*) vc[li],
                                                                                rows_mode ? nullptr : ksc[li],
                                                                                rows_mode ? nullptr : vsc[li], dpos, t0, H, HKV,
-                                                                               ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                                                                               ctx, inv_sqrt_hd, n_chunk, pacc, pm, pl, rs);
                     else
                         k_attn_part4<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
                                                                                rows_mode ? nullptr : (const int8_t*) vc[li],
                                                                                rows_mode ? nullptr : (const __half*) ksc[li],
                                                                                rows_mode ? nullptr : (const __half*) vsc[li],
-                                                                               dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
+                                                                               dpos, t0, H, HKV, ctx, inv_sqrt_hd,
                                                                                n_chunk, pacc, pm, pl, rs);
                     k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
                 }
@@ -220,8 +224,8 @@
             if (peer.comp != nullptr && !prompt_tier_logged) {
                 prompt_tier_logged = true;
                 const size_t on_peer = li < peer.exp_in_slot.size() ? peer.exp_in_slot[li].size() : 0;
-                std::fprintf(stderr, "strata-q36: prompt chunk (%d rows, layer %zu): the tier on CUDA%d serves decode only - "
-                             "the whole layer streams to CUDA0, no peer row is read (%zu of %d experts sit on CUDA%d, "
+                std::fprintf(stderr, "strata-q36: prompt chunk (%d rows, layer %zu): the tier on HIP%d serves decode only - "
+                             "the whole layer streams to HIP0, no peer row is read (%zu of %d experts sit on HIP%d, "
                              "staged from host RAM as in solo)\n",
                              T, li, peer.device, on_peer, ne, peer.device);
             }
@@ -325,6 +329,7 @@
         const int N = (int) g.n_embd;
         if (main_hybrid && T > hybrid_t && use_pf) {
             std::vector<int> seq;
+            seq.reserve(m->layers.size());
             for (size_t l = 0; l < m->layers.size(); ++l)
                 if (lhy(l)) seq.push_back((int) l);
             stream_begin(seq);
@@ -403,4 +408,3 @@
                                                    nullptr, HK, HV, n_keep, true);
         }
     }
-

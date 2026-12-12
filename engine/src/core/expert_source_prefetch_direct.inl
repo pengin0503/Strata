@@ -307,6 +307,7 @@ int64_t FileExpertSource::wait_landed(int64_t layer, const int64_t* experts, int
 }
 
 bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p) {
+    if (zc_keys_.empty()) return false;
     const int64_t key = layer * n_expert_ + expert;
     if (std::find(zc_keys_.begin(), zc_keys_.end(), key) == zc_keys_.end()) return false;
     for (int r = 0; r < 3; ++r) {
@@ -350,6 +351,58 @@ void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, 
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || unmapped_ || !direct_.empty() || !strata::platform::read_ahead_enabled()) return false;
+#if defined(__linux__)
+    if (pairs == nullptr || n <= 0) return true;
+    static const uintptr_t pg = [] {
+        const long s = sysconf(_SC_PAGESIZE);
+        return s > 0 ? (uintptr_t) s : (uintptr_t) 4096;
+    }();
+    constexpr uintptr_t kMergeGap = 64ull << 10;
+    thread_local std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+    spans.clear();
+    spans.reserve((size_t) n * (role_ptr_.empty() ? 1u : 3u));
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t l = pairs[i].first, e = pairs[i].second;
+        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
+        if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
+            if (const uint8_t* b = mapped_blob(l, e)) {
+                const uint64_t len = layer_blob_bytes_[(size_t) l];
+                if (len > 0) {
+                    const uintptr_t p = (uintptr_t) b;
+                    const uintptr_t a0 = p & ~(pg - 1);
+                    const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+                    if (a1 > a0) spans.emplace_back(a0, a1);
+                }
+            }
+            continue;
+        }
+        for (int r = 0; r < 3; ++r) {
+            const size_t k = (size_t) (3 * l + r);
+            const uint64_t len = role_bytes_[k];
+            if (len == 0) continue;
+            const uintptr_t p = (uintptr_t) (role_ptr_[k] + (size_t) ((uint64_t) e * len));
+            const uintptr_t a0 = p & ~(pg - 1);
+            const uintptr_t a1 = (p + (uintptr_t) len + pg - 1) & ~(pg - 1);
+            if (a1 > a0) spans.emplace_back(a0, a1);
+        }
+    }
+    if (!spans.empty()) {
+        std::sort(spans.begin(), spans.end());
+        uintptr_t cur_a0 = spans[0].first;
+        uintptr_t cur_a1 = spans[0].second;
+        for (size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i].first <= cur_a1 + kMergeGap) {
+                if (spans[i].second > cur_a1) cur_a1 = spans[i].second;
+            } else {
+                (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
+                cur_a0 = spans[i].first;
+                cur_a1 = spans[i].second;
+            }
+        }
+        (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
+    }
+    return true;
+#else
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
@@ -363,6 +416,7 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         }
     }
     return true;
+#endif
 }
 
 void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
@@ -462,11 +516,12 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
                 }
             }
             if (!slices.empty()) {
+                constexpr uintptr_t kMergeGap = 64ull << 10;
                 std::sort(slices.begin(), slices.end());
                 uintptr_t cur_a0 = slices[0].first;
                 uintptr_t cur_a1 = slices[0].second;
                 for (size_t i = 1; i < slices.size(); ++i) {
-                    if (slices[i].first <= cur_a1) {
+                    if (slices[i].first <= cur_a1 + kMergeGap) {
                         if (slices[i].second > cur_a1) cur_a1 = slices[i].second;
                     } else {
                         (void) madvise((void*) cur_a0, (size_t) (cur_a1 - cur_a0), MADV_WILLNEED);
@@ -640,6 +695,15 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
     // through the file cache after all: the mapped reads take over (staged() stays true for the GGUF in place)
     for (void* d : direct_) close_direct(d);
     direct_.clear();
+#if defined(__linux__)
+    // Multi-hundred-KiB contiguous expert blobs benefit from doubled Linux sequential readahead on buffered fds.
+    if (!maps_.empty()) {
+        for (const Map& m : maps_)
+            if (!m.closed && m.fd >= 0) (void) posix_fadvise(m.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    } else if (fd_ >= 0) {
+        (void) posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+    }
+#endif
     return false;
 #else
     why = "through the file cache (no unbuffered reads on this platform)";
@@ -705,15 +769,20 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
 #if defined(__linux__)
     if (unmapped_) return 0;
     const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
-    uint64_t released = 0;
+    struct DropSpan {
+        int fd;
+        uint64_t a;
+        uint64_t b;
+        uint64_t foff;
+    };
+    thread_local std::vector<DropSpan> spans;
+    spans.clear();
     // the whole pages of [p, p + n): a page that also holds a neighbouring blob stays (that neighbour may be kept)
-    auto drop = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
+    auto enqueue = [&](const uint8_t* p, uint64_t n, int fd, uint64_t off) {
         const uint64_t a = ((uint64_t) (uintptr_t) p + page - 1) & ~(page - 1);
         const uint64_t b = ((uint64_t) (uintptr_t) p + n) & ~(page - 1);
         if (p == nullptr || b <= a) return;
-        if (madvise((void*) (uintptr_t) a, (size_t) (b - a), MADV_DONTNEED) != 0) return;
-        if (fd >= 0) (void) posix_fadvise(fd, (off_t) (off + (a - (uint64_t) (uintptr_t) p)), (off_t) (b - a), POSIX_FADV_DONTNEED);
-        released += b - a;
+        spans.push_back({fd, a, b, off + (a - (uint64_t) (uintptr_t) p)});
     };
     for (int64_t l = 0; l < n_layers_; ++l)
         for (int64_t e = 0; e < n_expert_; ++e) {
@@ -725,12 +794,34 @@ uint64_t FileExpertSource::drop_cached_pages(const std::function<bool(int64_t, i
                     const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) e * per);
                     const size_t f = (size_t) role_file_[i];
                     if (f >= maps_.size() || maps_[f].closed) continue;
-                    drop(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
+                    enqueue(p, per, maps_[f].fd, (uint64_t) (p - maps_[f].base));
                 }
             } else if (const uint8_t* b = mapped_blob(l, e)) {
-                drop(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
+                enqueue(b, layer_blob_bytes_[(size_t) l], fd_, (uint64_t) (b - base_));
             }
         }
+    if (spans.empty()) return 0;
+    std::sort(spans.begin(), spans.end(), [](const DropSpan& x, const DropSpan& y) {
+        return x.fd != y.fd ? x.fd < y.fd : x.a < y.a;
+    });
+    uint64_t released = 0;
+    auto flush_span = [&](const DropSpan& s) {
+        const uint64_t len = s.b - s.a;
+        if (madvise((void*) (uintptr_t) s.a, (size_t) len, MADV_DONTNEED) != 0) return;
+        if (s.fd >= 0) (void) posix_fadvise(s.fd, (off_t) s.foff, (off_t) len, POSIX_FADV_DONTNEED);
+        released += len;
+    };
+    DropSpan cur = spans[0];
+    for (size_t i = 1; i < spans.size(); ++i) {
+        const DropSpan& nxt = spans[i];
+        if (nxt.fd == cur.fd && nxt.a <= cur.b && (nxt.a - cur.a) == (nxt.foff - cur.foff)) {
+            if (nxt.b > cur.b) cur.b = nxt.b;
+        } else {
+            flush_span(cur);
+            cur = nxt;
+        }
+    }
+    flush_span(cur);
     return released;
 #else
     (void) keep;
@@ -870,7 +961,14 @@ bool FileExpertSource::end_startup_unbuffered(std::string& why) {
 void FileExpertSource::release_startup_stage() {
     if (!role_ptr_.empty()) return;
     std::lock_guard<std::mutex> lk(stage_mu_);
-    if (!stage_ev_.empty()) (void) cudaDeviceSynchronize();   // the buffers' last copies end before they are freed (#1237), as close()
+    // Wait only on live per-buffer copy events instead of stalling all GPU streams with cudaDeviceSynchronize().
+    for (size_t i = 0; i < stage_ev_.size(); ++i) {
+        if (i < stage_ev_live_.size() && stage_ev_live_[i] && stage_ev_[i] != nullptr) {
+            if (cudaEventQuery((cudaEvent_t) stage_ev_[i]) == cudaErrorNotReady)
+                (void) cudaEventSynchronize((cudaEvent_t) stage_ev_[i]);
+            stage_ev_live_[i] = 0;
+        }
+    }
     stage_free_events();
     stage_buf_.clear();
     stage_key_.clear();

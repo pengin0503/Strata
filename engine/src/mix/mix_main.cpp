@@ -29,6 +29,7 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -45,6 +46,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +63,18 @@ void check_hip(hipError_t e, const char* what) {
     }
 }
 
+// POSIX-safe std::getenv wrappers: copy/parse immediately so returned pointers
+// are never held across subsequent std::getenv / setenv calls.
+std::string getenv_copy(const char* name) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(v) : std::string();
+}
+
+int getenv_int(const char* name, int fallback = 0) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::atoi(v) : fallback;
+}
+
 void read_vmstat_swap(uint64_t& pswpin, uint64_t& pswpout) {
     pswpin = 0;
     pswpout = 0;
@@ -74,46 +88,47 @@ void read_vmstat_swap(uint64_t& pswpin, uint64_t& pswpout) {
 }
 
 // GPT-2 / Qwen byte-level BPE unicode codepoint -> raw byte decoder.
+// Flat 512-entry LUT fits in 1 KiB of Zen 5 L1d (zero hash/heap overhead).
 struct BpeByteDecoder {
-    std::unordered_map<uint32_t, uint8_t> u2b;
+    std::array<int16_t, 512> u2b{};
     BpeByteDecoder() {
-        std::vector<int> bs;
-        for (int b = '!'; b <= '~'; ++b) bs.push_back(b);
-        for (int b = 0xA1; b <= 0xAC; ++b) bs.push_back(b);
-        for (int b = 0xAE; b <= 0xFF; ++b) bs.push_back(b);
-        std::vector<int> cs = bs;
+        u2b.fill(-1);
+        std::array<bool, 256> direct{};
+        for (int b = '!'; b <= '~'; ++b) direct[static_cast<size_t>(b)] = true;
+        for (int b = 0xA1; b <= 0xAC; ++b) direct[static_cast<size_t>(b)] = true;
+        for (int b = 0xAE; b <= 0xFF; ++b) direct[static_cast<size_t>(b)] = true;
         int n = 0;
         for (int b = 0; b < 256; ++b) {
-            if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
-                bs.push_back(b);
-                cs.push_back(256 + n);
+            if (direct[static_cast<size_t>(b)]) {
+                u2b[static_cast<size_t>(b)] = static_cast<int16_t>(b);
+            } else {
+                u2b[static_cast<size_t>(256 + n)] = static_cast<int16_t>(b);
                 ++n;
             }
         }
-        for (size_t i = 0; i < bs.size(); ++i) {
-            u2b[static_cast<uint32_t>(cs[i])] = static_cast<uint8_t>(bs[i]);
-        }
     }
 
-    std::string decode_token(const std::string& tok) const {
-        std::string out;
-        out.reserve(tok.size());
+    void decode_token_into(std::string_view tok, std::string& out) const {
+        out.clear();
+        const size_t n = tok.size();
+        if (out.capacity() < n) out.reserve(n);
         size_t i = 0;
-        while (i < tok.size()) {
+        while (i < n) {
+            const size_t start = i;
             uint32_t cp = 0;
             const uint8_t c0 = static_cast<uint8_t>(tok[i]);
             if (c0 < 0x80) {
                 cp = c0;
                 i += 1;
-            } else if ((c0 & 0xE0) == 0xC0 && i + 1 < tok.size()) {
+            } else if ((c0 & 0xE0) == 0xC0 && i + 1 < n) {
                 cp = ((c0 & 0x1Fu) << 6) | (static_cast<uint8_t>(tok[i + 1]) & 0x3Fu);
                 i += 2;
-            } else if ((c0 & 0xF0) == 0xE0 && i + 2 < tok.size()) {
+            } else if ((c0 & 0xF0) == 0xE0 && i + 2 < n) {
                 cp = ((c0 & 0x0Fu) << 12) |
                      ((static_cast<uint8_t>(tok[i + 1]) & 0x3Fu) << 6) |
                      (static_cast<uint8_t>(tok[i + 2]) & 0x3Fu);
                 i += 3;
-            } else if ((c0 & 0xF8) == 0xF0 && i + 3 < tok.size()) {
+            } else if ((c0 & 0xF8) == 0xF0 && i + 3 < n) {
                 cp = ((c0 & 0x07u) << 18) |
                      ((static_cast<uint8_t>(tok[i + 1]) & 0x3Fu) << 12) |
                      ((static_cast<uint8_t>(tok[i + 2]) & 0x3Fu) << 6) |
@@ -124,24 +139,44 @@ struct BpeByteDecoder {
                 i += 1;
                 continue;
             }
-            auto it = u2b.find(cp);
-            if (it != u2b.end()) {
-                out.push_back(static_cast<char>(it->second));
+            if (cp < u2b.size() && u2b[cp] >= 0) {
+                out.push_back(static_cast<char>(u2b[cp]));
             } else {
-                // Pass through literal UTF-8 bytes
-                out.append(tok.substr(i - 1, 1));
+                // Pass through literal UTF-8 bytes without temporary std::string allocation.
+                out.append(tok.data() + start, i - start);
             }
         }
+    }
+
+    std::string decode_token(std::string_view tok) const {
+        std::string out;
+        decode_token_into(tok, out);
         return out;
     }
 };
 
-std::vector<int32_t> parse_csv_ids(const std::string& s) {
+std::vector<int32_t> parse_csv_ids(std::string_view s) {
     std::vector<int32_t> out;
-    std::stringstream ss(s);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-        if (!tok.empty()) out.push_back(static_cast<int32_t>(std::stoi(tok)));
+    if (s.empty()) return out;
+    size_t est = 1;
+    for (char c : s) {
+        if (c == ',') ++est;
+    }
+    out.reserve(est);
+    const char* p = s.data();
+    const char* const end = p + s.size();
+    while (p < end) {
+        while (p < end && (*p == ',' || *p == ' ' || *p == '	' || *p == '' || *p == '
+')) ++p;
+        if (p >= end) break;
+        char* next = nullptr;
+        const long val = std::strtol(p, &next, 10);
+        if (next == p) {
+            while (p < end && *p != ',') ++p;
+            continue;
+        }
+        out.push_back(static_cast<int32_t>(val));
+        p = next;
     }
     return out;
 }
@@ -317,6 +352,7 @@ struct MixRuntime {
     hipEvent_t ev_step_h2d = nullptr;
     bool step_h2d_inflight = false;
     int pos = 0;
+    std::string runtime_err_;
     // Wave 18 (Muse #12 L2_PF): opt-in next-layer dense-weight Infinity Cache prefetch sets.
     strata::mix::MixL2PfConfig l2pf_cfg{};
     strata::kernels::L2PrefetchSet l2pf_sets[kLayers]{};
@@ -504,20 +540,16 @@ int main(int argc, char** argv) {
         else if (a == "--track14-status") track14_print_status = true;
     }
     if (!prefill_chunk_explicit) {
-        if (const char* env_chunk = std::getenv("STRATA_MIX_PREFILL_CHUNK")) {
-            const int v = std::atoi(env_chunk);
-            if (v > 0) prefill_chunk = v;
-        }
+        const int v = getenv_int("STRATA_MIX_PREFILL_CHUNK", 0);
+        if (v > 0) prefill_chunk = v;
     }
     if (!ple_io_explicit) {
-        if (const char* env_pio = std::getenv("STRATA_MIX_PLE_IO")) {
-            if (*env_pio) ple_io_mode = env_pio;
-        }
+        std::string env_pio = getenv_copy("STRATA_MIX_PLE_IO");
+        if (!env_pio.empty()) ple_io_mode = std::move(env_pio);
     }
     if (!ple_row_cache_explicit) {
-        if (const char* env_prc = std::getenv("STRATA_MIX_PLE_ROW_CACHE")) {
-            if (*env_prc) ple_row_cache = std::strtoull(env_prc, nullptr, 10);
-        }
+        const std::string env_prc = getenv_copy("STRATA_MIX_PLE_ROW_CACHE");
+        if (!env_prc.empty()) ple_row_cache = std::strtoull(env_prc.c_str(), nullptr, 10);
     }
     if (ple_io_mode != "direct" && ple_io_mode != "mmap" && ple_io_mode != "ram") {
         std::fprintf(stderr, "ERROR: unknown --ple-io '%s' (expected: direct, mmap, ram)\n", ple_io_mode.c_str());
@@ -691,21 +723,26 @@ int main(int argc, char** argv) {
     }
 
     BpeByteDecoder bpe;
+    std::string tok_decode_buf;
+    tok_decode_buf.reserve(256);
 
     std::printf("PROMPT (%zu tokens): ", prompt_ids.size());
     const size_t print_lim = std::min<size_t>(prompt_ids.size(), 64);
     for (size_t i = 0; i < print_lim; ++i) {
         const int32_t id = prompt_ids[i];
         if (id >= 0 && static_cast<size_t>(id) < vocab.size()) {
-            std::printf("%s", bpe.decode_token(vocab[id]).c_str());
+            bpe.decode_token_into(vocab[id], tok_decode_buf);
+            std::fwrite(tok_decode_buf.data(), 1, tok_decode_buf.size(), stdout);
         }
     }
     if (prompt_ids.size() > print_lim) std::printf(" ... [+%zu tokens]", prompt_ids.size() - print_lim);
     if (track14_facade) {
         std::string prompt_text;
+        prompt_text.reserve(prompt_ids.size() * 4);
         for (int32_t id : prompt_ids) {
             if (id >= 0 && static_cast<size_t>(id) < vocab.size()) {
-                prompt_text += bpe.decode_token(vocab[id]);
+                bpe.decode_token_into(vocab[id], tok_decode_buf);
+                prompt_text.append(tok_decode_buf);
             }
         }
         const auto tb = track14_facade->begin_turn(prompt_text, prompt_ids);
@@ -774,7 +811,8 @@ int main(int argc, char** argv) {
     const double prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
     if (!dump_logits_path.empty()) {
         std::vector<float> h_logits(static_cast<size_t>(rt.kV));
-        check_hip(hipMemcpy(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost), "dump_logits");
+        check_hip(hipMemcpyAsync(h_logits.data(), rt.d_logits, static_cast<size_t>(rt.kV) * sizeof(float), hipMemcpyDeviceToHost, rt.stream), "dump_logits");
+        check_hip(hipStreamSynchronize(rt.stream), "dump_logits sync");
         std::ofstream ofs(dump_logits_path, std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(h_logits.data()), static_cast<std::streamsize>(h_logits.size() * sizeof(float)));
         std::printf("DUMPED LOGITS: %s (%d floats)\n", dump_logits_path.c_str(), rt.kV);
@@ -782,6 +820,7 @@ int main(int argc, char** argv) {
 
     // Decode loop
     std::vector<int32_t> gen_ids;
+    gen_ids.reserve(static_cast<size_t>(std::max(0, max_tokens)));
     long spec_rounds = 0;
     long spec_drafted = 0;
     long spec_accepted = 0;
@@ -789,13 +828,12 @@ int main(int argc, char** argv) {
     int cur_k = spec_k;
     float ema_acc = 0.65f;
 
-    const char* env_sam = std::getenv("STRATA_MTP_AUTOSAM");
-    const bool use_autosam = (enable_spec && env_sam && std::atoi(env_sam) != 0);
+    const bool use_autosam = (enable_spec && getenv_int("STRATA_MTP_AUTOSAM", 0) != 0);
     strata::mix::AutoSamMatcher autosam;
     long sam_overrides = 0;
     if (use_autosam) {
-        const char* env_sm = std::getenv("STRATA_MTP_AUTOSAM_MIN_MATCH");
-        const int min_m = (env_sm && std::atoi(env_sm) >= 3) ? std::atoi(env_sm) : 3;
+        const int raw_min_m = getenv_int("STRATA_MTP_AUTOSAM_MIN_MATCH", 3);
+        const int min_m = (raw_min_m >= 3) ? raw_min_m : 3;
         autosam.init(min_m);
         autosam.push_batch_2way(prompt_ids.data(), prompt_ids.size());
     }
@@ -829,7 +867,8 @@ int main(int argc, char** argv) {
             if (use_track14_sampler) track14_history.push_back(next_tok);
             if (track14_facade) track14_facade->append_emitted_token(next_tok);
             if (next_tok >= 0 && static_cast<size_t>(next_tok) < vocab.size()) {
-                std::printf("%s", bpe.decode_token(vocab[next_tok]).c_str());
+                bpe.decode_token_into(vocab[next_tok], tok_decode_buf);
+                std::fwrite(tok_decode_buf.data(), 1, tok_decode_buf.size(), stdout);
                 std::fflush(stdout);
             }
             if (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id) break;
@@ -849,7 +888,8 @@ int main(int argc, char** argv) {
         if (track14_facade) track14_facade->append_emitted_token(next_tok);
         if (use_autosam) autosam.push_2way(next_tok);
         if (next_tok >= 0 && static_cast<size_t>(next_tok) < vocab.size()) {
-            std::printf("%s", bpe.decode_token(vocab[next_tok]).c_str());
+            bpe.decode_token_into(vocab[next_tok], tok_decode_buf);
+            std::fwrite(tok_decode_buf.data(), 1, tok_decode_buf.size(), stdout);
             std::fflush(stdout);
         }
         bool stopped = (next_tok == eos_id || next_tok == eot_id || next_tok == pad_id);
@@ -916,7 +956,8 @@ int main(int argc, char** argv) {
                 if (track14_facade) track14_facade->append_emitted_token(tok);
                 if (use_autosam) autosam.push_2way(tok);
                 if (tok >= 0 && static_cast<size_t>(tok) < vocab.size()) {
-                    std::printf("%s", bpe.decode_token(vocab[tok]).c_str());
+                    bpe.decode_token_into(vocab[tok], tok_decode_buf);
+                    std::fwrite(tok_decode_buf.data(), 1, tok_decode_buf.size(), stdout);
                     std::fflush(stdout);
                 }
                 if (tok == eos_id || tok == eot_id || tok == pad_id || static_cast<int>(gen_ids.size()) >= max_tokens) {

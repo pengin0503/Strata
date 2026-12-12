@@ -16,7 +16,7 @@
     }
 
     void enqueue_40l_verify_body(int N) {
-        std::string err;
+        runtime_err_.clear();
         strata::q4lite::gpu::hc_repeat(d_embed, N, kHc, kD, d_h, stream);
 
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
@@ -100,8 +100,8 @@
 
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                 if (!strata::q4lite::attn_window_dev(attn_shape, aw, attn_states[il], attn_scratch, attn_win_dev, attn_vb[il],
-                                                     N, d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, err, /*preserve_tail=*/true)) {
-                    std::fprintf(stderr, "ERROR: attn_window_dev L%d: %s\n", il, err.c_str());
+                                                     N, d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, runtime_err_, /*preserve_tail=*/true)) {
+                    std::fprintf(stderr, "ERROR: attn_window_dev L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
                 strata::kernels::mix_fwht128_batch_f32(d_mix_out, d_mix_rot, N, 4096, stream);
@@ -193,7 +193,7 @@
     }
 
     void enqueue_40l_commit_only(int N) {
-        std::string err;
+        runtime_err_.clear();
         // Commit accepted prefix (1..N) across PLE + 30 GDN + 10 QSA layers
         if (has_ple) {
             strata::q4lite::gpu::ple_hist_commit(d_ple_gvn, d_ple_hist, d_ple_tmp, d_keep, kHD, kPleConvK, kNgram, stream);
@@ -202,14 +202,14 @@
             const auto& L = model.layers()[il];
             if (!L.is_qsa) {
                 strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
-                if (!strata::q4lite::gdn_commit_dev(gdn_shape, gw, gdn_states[il], gdn_scratch, gdn_vb[il], N, d_keep, stream, err)) {
-                    std::fprintf(stderr, "ERROR: gdn_commit_dev L%d: %s\n", il, err.c_str());
+                if (!strata::q4lite::gdn_commit_dev(gdn_shape, gw, gdn_states[il], gdn_scratch, gdn_vb[il], N, d_keep, stream, runtime_err_)) {
+                    std::fprintf(stderr, "ERROR: gdn_commit_dev L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
             } else {
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
-                if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream, err, /*tail_preserved=*/true)) {
-                    std::fprintf(stderr, "ERROR: attn_window_commit_dev L%d: %s\n", il, err.c_str());
+                if (!strata::q4lite::attn_window_commit_dev(attn_shape, aw, attn_states[il], attn_win_dev, attn_vb[il], N, d_keep, stream, runtime_err_, /*tail_preserved=*/true)) {
+                    std::fprintf(stderr, "ERROR: attn_window_commit_dev L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
             }
@@ -225,11 +225,12 @@
 
     // Wave 18/19 (Muse #8 SPEC_PROB): run 40-layer forward + lm_head for N window tokens and D2H copy logits.
     void verify_logits_step(const int32_t* win_ids, int N, float* h_logits_out) {
+        N = std::clamp(N, 1, kMaxN);
         if (step_h2d_inflight) {
             check_hip(hipEventSynchronize(ev_step_h2d), "verify_logits wait step h2d");
             step_h2d_inflight = false;
         }
-        std::string err;
+        runtime_err_.clear();
         for (int i = 0; i < N; ++i) {
             model.embed_row_f32(win_ids[i], h_embed_pinned + static_cast<size_t>(i) * kD);
         }
@@ -238,8 +239,8 @@
             int32_t tmp_ctx[2] = {ple_ctx[0], ple_ctx[1]};
             uint32_t rows[kMaxN * 16];
             ple_hash.rows(win_ids, N, tmp_ctx, rows);
-            if (!ple_table->gather_batch(rows, N, h_ple_pinned, err)) {
-                std::fprintf(stderr, "ERROR: PLE verify_logits gather: %s\n", err.c_str());
+            if (!ple_table->gather_batch(rows, N, h_ple_pinned, runtime_err_)) {
+                std::fprintf(stderr, "ERROR: PLE verify_logits gather: %s\n", runtime_err_.c_str());
                 std::exit(1);
             }
             check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, static_cast<size_t>(N) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "verify_logits ple H2D");
@@ -272,6 +273,8 @@
 
     // Wave 18/19 (Muse #8 SPEC_PROB): commit host-selected keep count across PLE + GDN + QSA layers.
     void commit_accepted(const int32_t* win_ids, int N, int keep) {
+        N = std::clamp(N, 1, kMaxN);
+        keep = std::clamp(keep, 1, N);
         *h_keep_pinned = keep;
         check_hip(hipMemcpyAsync(d_keep, h_keep_pinned, sizeof(int32_t), hipMemcpyHostToDevice, stream), "commit keep H2D");
         if (use_graph) {
@@ -300,11 +303,12 @@
     }
 
     void verify_step(const int32_t* win_ids, int N, int32_t* out_am, int& out_keep) {
+        N = std::clamp(N, 1, kMaxN);
         if (step_h2d_inflight) {
             check_hip(hipEventSynchronize(ev_step_h2d), "verify wait step h2d");
             step_h2d_inflight = false;
         }
-        std::string err;
+        runtime_err_.clear();
         for (int i = 0; i < N; ++i) {
             model.embed_row_f32(win_ids[i], h_embed_pinned + static_cast<size_t>(i) * kD);
             h_win_ids_pinned[i] = win_ids[i];
@@ -316,8 +320,8 @@
             int32_t tmp_ctx[2] = {ple_ctx[0], ple_ctx[1]};
             uint32_t rows[kMaxN * 16];
             ple_hash.rows(win_ids, N, tmp_ctx, rows);
-            if (!ple_table->gather_batch(rows, N, h_ple_pinned, err)) {
-                std::fprintf(stderr, "ERROR: PLE verify gather: %s\n", err.c_str());
+            if (!ple_table->gather_batch(rows, N, h_ple_pinned, runtime_err_)) {
+                std::fprintf(stderr, "ERROR: PLE verify gather: %s\n", runtime_err_.c_str());
                 std::exit(1);
             }
             check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, static_cast<size_t>(N) * kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "verify ple H2D");
@@ -350,7 +354,7 @@
                   "spec_out D2H");
         check_hip(hipStreamSynchronize(stream), "verify sync");
 
-        out_keep = *h_keep_pinned;
+        out_keep = std::clamp(*h_keep_pinned, 1, N);
         for (int i = 0; i < N; ++i) out_am[i] = h_argmax_pinned[i];
         // Advance ple_ctx & pos by the exact accepted prefix (win_ids[0..out_keep-1])
         for (int i = 0; i < out_keep; ++i) {
@@ -361,7 +365,7 @@
     }
 
     void enqueue_40l_body(bool use_dev_pos, bool want_next) {
-        std::string err;
+        runtime_err_.clear();
         strata::q4lite::gpu::hc_repeat(d_embed, 1, kHc, kD, d_h, stream);
 
         constexpr uint32_t kMadA = strata::artifact::kMix1MadADefault;
@@ -416,8 +420,8 @@
 
                     strata::q4lite::GdnWeights gw{L.gdn.conv, L.gdn.ssm_a, L.gdn.dt_bias, L.gdn.norm};
                     if (!strata::q4lite::gdn_run(gdn_shape, gw, gdn_states[il], gdn_scratch,
-                                                 d_qkv, d_z, d_a, d_b, 1, d_mix_out, stream, err)) {
-                        std::fprintf(stderr, "ERROR: gdn_run L%d: %s\n", il, err.c_str());
+                                                 d_qkv, d_z, d_a, d_b, 1, d_mix_out, stream, runtime_err_)) {
+                        std::fprintf(stderr, "ERROR: gdn_run L%d: %s\n", il, runtime_err_.c_str());
                         std::exit(1);
                     }
                 }
@@ -448,11 +452,11 @@
                 strata::q4lite::AttnWeights aw{L.attn.q_g, L.attn.k_g, L.attn.ixq_g, L.attn.ixk_g};
                 const bool ok = use_dev_pos
                     ? strata::q4lite::attn_decode_dev(attn_shape, aw, attn_states[il], attn_scratch, attn_dec_dev,
-                                                      d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, err)
+                                                      d_qkv, d_k, d_v, d_ixqk, d_mix_out, stream, runtime_err_)
                     : strata::q4lite::attn_run(attn_shape, aw, attn_states[il], attn_scratch,
-                                               d_qkv, d_k, d_v, d_ixqk, 1, pos, d_mix_out, stream, err);
+                                               d_qkv, d_k, d_v, d_ixqk, 1, pos, d_mix_out, stream, runtime_err_);
                 if (!ok) {
-                    std::fprintf(stderr, "ERROR: attn L%d: %s\n", il, err.c_str());
+                    std::fprintf(stderr, "ERROR: attn L%d: %s\n", il, runtime_err_.c_str());
                     std::exit(1);
                 }
                 strata::kernels::mix_fwht128_f32(d_mix_out, d_mix_rot, 4096, stream);
@@ -520,12 +524,12 @@
         }
     }
 
-    int step(int32_t token_id, bool want_next, bool debug = false) {
+    void prepare_single_token_inputs(int32_t token_id) {
         if (step_h2d_inflight) {
             check_hip(hipEventSynchronize(ev_step_h2d), "step wait prev h2d");
             step_h2d_inflight = false;
         }
-        std::string err;
+        runtime_err_.clear();
         // Wave 21: Issue Direct-IO NVMe PLE reads before CPU embed + H2D to overlap latency.
         uint32_t rows16[16];
         const bool ple_async = (has_ple && ple_table && ple_table->mode() == strata::kernels::PleIo::Direct);
@@ -542,14 +546,14 @@
         // 2. Host PLE collect/gather + H2D (if enabled)
         if (has_ple) {
             if (ple_issued) {
-                if (!ple_table->collect(h_ple_pinned, err)) {
-                    std::fprintf(stderr, "ERROR: PLE collect: %s\n", err.c_str());
+                if (!ple_table->collect(h_ple_pinned, runtime_err_)) {
+                    std::fprintf(stderr, "ERROR: PLE collect: %s\n", runtime_err_.c_str());
                     std::exit(1);
                 }
             } else {
                 if (!ple_async) ple_hash.rows(&token_id, 1, ple_ctx, rows16);
-                if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
-                    std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
+                if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, runtime_err_)) {
+                    std::fprintf(stderr, "ERROR: PLE gather: %s\n", runtime_err_.c_str());
                     std::exit(1);
                 }
             }
@@ -557,13 +561,32 @@
             ple_ctx[1] = token_id;
             check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "ple H2D");
         }
+    }
+
+    void launch_decode_graph_or_body() {
+        strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
+        if (!decode_warmed) {
+            enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
+            decode_warmed = true;
+        } else {
+            if (!decode_graph_exec) {
+                check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "graph begin");
+                enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
+                hipGraph_t g = nullptr;
+                check_hip(hipStreamEndCapture(stream, &g), "graph end");
+                check_hip(hipGraphInstantiate(&decode_graph_exec, g, nullptr, nullptr, 0), "graph inst");
+                (void)hipGraphDestroy(g);
+            }
+            check_hip(hipGraphLaunch(decode_graph_exec, stream), "graph launch");
+        }
+    }
+
+    int step(int32_t token_id, bool want_next, bool debug = false) {
+        prepare_single_token_inputs(token_id);
 
         // Wave 15a: For want_next==false (eager prefill), guard pinned H2D buffers with a
         // lightweight event instead of stalling the entire GPU stream on every token.
-        static const bool eager_step_sync = []() {
-            const char* v = std::getenv("STRATA_MIX_EAGER_STEP_SYNC");
-            return v && std::atoi(v) != 0;
-        }();
+        static const bool eager_step_sync = (getenv_int("STRATA_MIX_EAGER_STEP_SYNC", 0) != 0);
         if (!want_next && !eager_step_sync && ev_step_h2d) {
             check_hip(hipEventRecord(ev_step_h2d, stream), "step record h2d");
             step_h2d_inflight = true;
@@ -571,21 +594,7 @@
 
         // Fast HIP Graph decode path (opt-in --graph 1, want_next == true, !debug)
         if (use_graph && want_next && !debug) {
-            strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
-            if (!decode_warmed) {
-                enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
-                decode_warmed = true;
-            } else {
-                if (!decode_graph_exec) {
-                    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "graph begin");
-                    enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
-                    hipGraph_t g = nullptr;
-                    check_hip(hipStreamEndCapture(stream, &g), "graph end");
-                    check_hip(hipGraphInstantiate(&decode_graph_exec, g, nullptr, nullptr, 0), "graph inst");
-                    (void)hipGraphDestroy(g);
-                }
-                check_hip(hipGraphLaunch(decode_graph_exec, stream), "graph launch");
-            }
+            launch_decode_graph_or_body();
             ++pos;
             check_hip(hipMemcpyAsync(h_argmax_pinned, d_argmax, sizeof(int), hipMemcpyDeviceToHost, stream), "argmax D2H");
             check_hip(hipStreamSynchronize(stream), "graph step sync");
@@ -609,54 +618,9 @@
 
     // Wave 19: Fused single-token decode + pinned logits D2H + single sync (non-spec sampling path).
     void step_logits(int32_t token_id, float* h_logits_out) {
-        if (step_h2d_inflight) {
-            check_hip(hipEventSynchronize(ev_step_h2d), "step_logits wait prev h2d");
-            step_h2d_inflight = false;
-        }
-        std::string err;
-        // Wave 21: Issue Direct-IO NVMe PLE reads before CPU embed + H2D to overlap latency.
-        uint32_t rows16[16];
-        const bool ple_async = (has_ple && ple_table && ple_table->mode() == strata::kernels::PleIo::Direct);
-        bool ple_issued = false;
-        if (ple_async) {
-            ple_hash.rows(&token_id, 1, ple_ctx, rows16);
-            ple_issued = ple_table->issue(rows16);
-        }
-        model.embed_row_f32(token_id, h_embed_pinned);
-        check_hip(hipMemcpyAsync(d_embed, h_embed_pinned, kD * sizeof(float), hipMemcpyHostToDevice, stream), "embed H2D");
-        if (has_ple) {
-            if (ple_issued) {
-                if (!ple_table->collect(h_ple_pinned, err)) {
-                    std::fprintf(stderr, "ERROR: PLE collect: %s\n", err.c_str());
-                    std::exit(1);
-                }
-            } else {
-                if (!ple_async) ple_hash.rows(&token_id, 1, ple_ctx, rows16);
-                if (!ple_table->gather_batch(rows16, 1, h_ple_pinned, err)) {
-                    std::fprintf(stderr, "ERROR: PLE gather: %s\n", err.c_str());
-                    std::exit(1);
-                }
-            }
-            ple_ctx[0] = ple_ctx[1];
-            ple_ctx[1] = token_id;
-            check_hip(hipMemcpyAsync(d_ple_emb, h_ple_pinned, kPleDim * sizeof(float), hipMemcpyHostToDevice, stream), "ple H2D");
-        }
+        prepare_single_token_inputs(token_id);
         if (use_graph) {
-            strata::q4lite::attn_decode_set_pos(attn_shape, attn_dec_dev, pos, stream);
-            if (!decode_warmed) {
-                enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
-                decode_warmed = true;
-            } else {
-                if (!decode_graph_exec) {
-                    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "graph begin");
-                    enqueue_40l_body(/*use_dev_pos=*/true, /*want_next=*/true);
-                    hipGraph_t g = nullptr;
-                    check_hip(hipStreamEndCapture(stream, &g), "graph end");
-                    check_hip(hipGraphInstantiate(&decode_graph_exec, g, nullptr, nullptr, 0), "graph inst");
-                    (void)hipGraphDestroy(g);
-                }
-                check_hip(hipGraphLaunch(decode_graph_exec, stream), "graph launch");
-            }
+            launch_decode_graph_or_body();
         } else {
             enqueue_40l_body(/*use_dev_pos=*/false, /*want_next=*/true);
         }

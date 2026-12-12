@@ -58,17 +58,33 @@ bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve) {
 }
 
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) {
-    std::istringstream in(meminfo_text);
-    std::string line;
-    const std::string want = key + ":";
-    while (std::getline(in, line)) {
-        std::istringstream fields(line);
-        std::string k, unit;
-        uint64_t value = 0;
-        if (fields >> k >> value && k == want) {
-            fields >> unit;
-            return unit == "kB" ? value * 1024 : value;
+    if (key.empty()) return 0;
+    const char* cur = meminfo_text.data();
+    const char* const end = cur + meminfo_text.size();
+    const size_t klen = key.size();
+    while (cur < end) {
+        const char* nl = static_cast<const char*>(std::memchr(cur, '\n', (size_t) (end - cur)));
+        const char* line_end = nl ? nl : end;
+        const char* p = cur;
+        while (p < line_end && (*p == ' ' || *p == '\t')) ++p;
+        if ((size_t) (line_end - p) > klen && std::memcmp(p, key.data(), klen) == 0 && p[klen] == ':') {
+            p += klen + 1;
+            if (p < line_end && (*p == ' ' || *p == '\t')) {
+                while (p < line_end && (*p == ' ' || *p == '\t')) ++p;
+                if (p < line_end && *p >= '0' && *p <= '9') {
+                    char* num_end = nullptr;
+                    const unsigned long long value = std::strtoull(p, &num_end, 10);
+                    if (num_end > p) {
+                        const char* u = num_end;
+                        while (u < line_end && (*u == ' ' || *u == '\t')) ++u;
+                        const bool is_kb = (line_end - u) >= 2 && u[0] == 'k' && u[1] == 'B' &&
+                                           ((line_end - u) == 2 || u[2] == ' ' || u[2] == '\t' || u[2] == '\r');
+                        return is_kb ? (uint64_t) value * 1024ull : (uint64_t) value;
+                    }
+                }
+            }
         }
+        cur = nl ? nl + 1 : end;
     }
     return 0;
 }
@@ -215,14 +231,17 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
         err = "append_stage_lend_regions: the plan does not match the geometry";
         return -1;
     }
+    size_t max_region = 0;
+    for (const auto& region : regions) max_region = std::max(max_region, region.size());
     std::vector<std::pair<int32_t, int32_t>> sorted;
+    sorted.reserve(max_region);
     for (const auto& region : regions) {   // validate the whole request before touching the plan
         for (const auto& pair : region)
             if (pair.first < 0 || pair.first >= n_layers || pair.second < 0 || pair.second >= n_expert) {
                 err = "append_stage_lend_regions: a lend-region expert is outside the model";
                 return -1;
             }
-        sorted = region;
+        sorted.assign(region.begin(), region.end());
         std::sort(sorted.begin(), sorted.end());
         for (size_t i = 1; i < sorted.size(); ++i)
             if (sorted[i] == sorted[i - 1]) {
@@ -237,7 +256,7 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
             if (offsets[index] != kNoCacheComplement) continue;   // already in the copy: the complement, or a
                                                                   // CUDA0 lend slot the region is asked to skip
             const uint64_t b = layer_blob_bytes[(size_t) pair.first];
-            if (b > cap_bytes - bytes) break;                     // this stage's rest keeps the file fallback
+            if (bytes > cap_bytes || b > cap_bytes - bytes) break; // this stage's rest keeps the file fallback
             offsets[index] = bytes;
             bytes += b;
             ++kept;
@@ -277,42 +296,62 @@ bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t
 namespace {
 
 #if defined(__linux__)
-bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
-                             detail::CgroupMemoryStat& stat) {
-    std::ifstream input(path / "memory.stat");
-    if (!input) return false;
-
+bool parse_cgroup_memory_stat_text(const std::string& text, uint64_t current,
+                                   detail::CgroupMemoryStat& stat) {
     bool inactive_file = false, file_dirty = false, file_writeback = false, file = false;
-    std::string line;
-    while (std::getline(input, line)) {
-        std::istringstream fields(line);
-        std::string key;
-        uint64_t value = 0;
-        if (!(fields >> key >> value)) return false;
-        fields >> std::ws;
-        if (!fields.eof()) return false;
+    const char* cur = text.data();
+    const char* const end = cur + text.size();
+    while (cur < end) {
+        const char* nl = static_cast<const char*>(std::memchr(cur, '\n', (size_t) (end - cur)));
+        const char* line_end = nl ? nl : end;
+        const char* p = cur;
+        while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+        if (p == line_end) return false;
+        const char* kstart = p;
+        while (p < line_end && *p != ' ' && *p != '\t' && *p != '\r') ++p;
+        const size_t klen = (size_t) (p - kstart);
+        while (p < line_end && (*p == ' ' || *p == '\t')) ++p;
+        if (p == line_end || *p < '0' || *p > '9') return false;
+        char* num_end = nullptr;
+        const unsigned long long value = std::strtoull(p, &num_end, 10);
+        if (num_end == p) return false;
+        const char* tail = num_end;
+        while (tail < line_end && (*tail == ' ' || *tail == '\t' || *tail == '\r')) ++tail;
+        if (tail != line_end) return false;
 
-        if (key == "inactive_file") {
+        if (klen == 13 && std::memcmp(kstart, "inactive_file", 13) == 0) {
             if (inactive_file) return false;
             inactive_file = true;
-            stat.inactive_file = value;
-        } else if (key == "file_dirty") {
+            stat.inactive_file = (uint64_t) value;
+        } else if (klen == 10 && std::memcmp(kstart, "file_dirty", 10) == 0) {
             if (file_dirty) return false;
             file_dirty = true;
-            stat.file_dirty = value;
-        } else if (key == "file_writeback") {
+            stat.file_dirty = (uint64_t) value;
+        } else if (klen == 14 && std::memcmp(kstart, "file_writeback", 14) == 0) {
             if (file_writeback) return false;
             file_writeback = true;
-            stat.file_writeback = value;
-        } else if (key == "file") {   // 149: optional (every v2 kernel has it); 0 = inactive_file alone
+            stat.file_writeback = (uint64_t) value;
+        } else if (klen == 4 && std::memcmp(kstart, "file", 4) == 0) {   // 149: optional (every v2 kernel has it); 0 = inactive_file alone
             if (file) return false;
             file = true;
-            stat.file = value;
+            stat.file = (uint64_t) value;
         }
+        cur = nl ? nl + 1 : end;
     }
-    if (!input.eof() || !inactive_file || !file_dirty || !file_writeback) return false;
+    if (!inactive_file || !file_dirty || !file_writeback) return false;
     stat.current = current;
     stat.valid = true;
+    return true;
+}
+
+bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
+                             detail::CgroupMemoryStat& stat, std::string* raw_out = nullptr) {
+    std::ifstream input(path / "memory.stat");
+    if (!input) return false;
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) return false;
+    if (!parse_cgroup_memory_stat_text(text, current, stat)) return false;
+    if (raw_out != nullptr) *raw_out = std::move(text);
     return true;
 }
 #endif
@@ -337,18 +376,22 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     return m.available > 0;
 #elif defined(__linux__)
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
-    std::ifstream info(meminfo);
-    std::string line;
     uint64_t bytes = 0;
     std::optional<uint64_t> mem_total;   // a limit below it is a container's (its /proc/meminfo is the host's)
-    while (std::getline(info, line)) {
-        std::istringstream fields(line);
-        std::string key, unit;
-        uint64_t value = 0;
-        if (fields >> key >> value >> unit && key == "MemAvailable:" && unit == "kB" &&
-            value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = value * 1024;
-        else if (key == "MemTotal:" && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) mem_total = value * 1024;
+    if (std::FILE* f = std::fopen(meminfo.c_str(), "r")) {
+        char buf[256];
+        while (std::fgets(buf, sizeof buf, f) != nullptr) {
+            unsigned long long value = 0;
+            if (bytes == 0 && std::sscanf(buf, "MemAvailable: %llu kB", &value) == 1) {
+                if ((uint64_t) value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = (uint64_t) value * 1024;
+            } else if (!mem_total && std::sscanf(buf, "MemTotal: %llu kB", &value) == 1) {
+                if ((uint64_t) value <= std::numeric_limits<uint64_t>::max() / 1024) mem_total = (uint64_t) value * 1024;
+            }
+            if (bytes != 0 && mem_total.has_value()) break;
+        }
+        std::fclose(f);
     }
+    std::string line;
     if (bytes == 0) { m.why = "MemAvailable is not in /proc/meminfo"; return false; }
     // #5519: the ZFS ARC's share above its floor, which MemAvailable leaves out (the cgroup room below still bounds a container)
     if (const uint64_t arc = strata::core::zfs_arc_reclaimable_bytes(zfs_arcstats); arc > 0)
@@ -402,15 +445,13 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
                     const uint64_t cap = std::stoull(limit, &consumed);
                     if (consumed != limit.size()) { m.why = "a cgroup's memory.max is not a number"; return false; }
                     CgroupMemoryStat stat;
-                    if (!read_cgroup_memory_stat(path, current, stat)) { m.why = "a cgroup's memory.stat has no counters"; return false; }
+                    std::string stat_text;
+                    if (!read_cgroup_memory_stat(path, current, stat, &stat_text)) { m.why = "a cgroup's memory.stat has no counters"; return false; }
                     uint64_t cgroup_available = 0;
                     if (!cgroup_available_bytes(cap, stat, cgroup_available)) { m.why = "a cgroup's counters do not add up"; return false; }
                     // a container's limit: the memory guard's file-list credit (no shmem, no locked pages), this margin kept
-                    std::ifstream stat_file(path / "memory.stat");
-                    std::ostringstream stat_text;
-                    if (stat_file) stat_text << stat_file.rdbuf();
                     const strata::core::ArenaCgroupRoom room =
-                        strata::core::arena_cgroup_room(cap, current, stat_text.str(), mem_total, inactive_only);
+                        strata::core::arena_cgroup_room(cap, current, stat_text, mem_total, inactive_only);
                     if (room.applies) cgroup_available = room.room;
                     bytes = std::min(bytes, cgroup_available);
                     m.cgroup_limit = std::min(m.cgroup_limit, cap);
@@ -484,24 +525,37 @@ bool available_memory_bytes(uint64_t& bytes, uint64_t* commit = nullptr, std::st
 /// #1250: the pages that are really free (MemFree), not the reclaimable cache MemAvailable counts; false when unknown.
 bool free_memory_bytes(uint64_t& bytes) {
 #if defined(__linux__)
-    std::ifstream info("/proc/meminfo");
-    if (!info) return false;
-    std::stringstream text;
-    text << info.rdbuf();
-    bytes = detail::meminfo_bytes(text.str(), "MemFree");
+    bytes = 0;
+    if (std::FILE* info = std::fopen("/proc/meminfo", "r")) {
+        char buf[256];
+        while (std::fgets(buf, sizeof buf, info) != nullptr) {
+            unsigned long long kb = 0;
+            if (std::sscanf(buf, "MemFree: %llu kB", &kb) == 1) { bytes = (uint64_t) kb * 1024ull; break; }
+        }
+        std::fclose(info);
+    }
     if (bytes == 0) return false;
+    // Single-NUMA fast path (e.g., Ryzen 7 9700X): numa_pin_free is a no-op with < 2 nodes.
+    static const bool multi_numa = (::access("/sys/devices/system/node/node1/meminfo", R_OK) == 0);
+    if (!multi_numa) return true;
     // 0.1.42: a multi-socket host's nodes each have their own free pages; judge by the emptiest one too
     std::vector<uint64_t> nodes;
+    nodes.reserve(4);
     for (int n = 0; n < 64; ++n) {
-        std::ifstream node("/sys/devices/system/node/node" + std::to_string(n) + "/meminfo");
-        if (!node) break;
-        std::string line;
-        while (std::getline(node, line)) {
-            std::istringstream f(line);
-            std::string a, id, key;
-            uint64_t kb = 0;
-            if (f >> a >> id >> key >> kb && key == "MemFree:") { nodes.push_back(kb * 1024); break; }
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", n);
+        std::FILE* node = std::fopen(path, "r");
+        if (node == nullptr) break;
+        char buf[256];
+        while (std::fgets(buf, sizeof buf, node) != nullptr) {
+            int nid = 0;
+            unsigned long long kb = 0;
+            if (std::sscanf(buf, "Node %d MemFree: %llu kB", &nid, &kb) == 2) {
+                nodes.push_back((uint64_t) kb * 1024ull);
+                break;
+            }
         }
+        std::fclose(node);
     }
     bytes = detail::numa_pin_free(bytes, nodes);
     return bytes > 0;
@@ -551,18 +605,21 @@ struct NumaComplementPlacement {
         // CBA: stops at the first missing node directory (as free_memory_bytes does), sparse node ids give a false
         // "at risk 0.00" line only; list the node directory if a sparse-id host ever shows it
         std::vector<uint64_t> out;
+        out.reserve(4);
         for (int n = 0; n < 64; ++n) {
-            std::ifstream node("/sys/devices/system/node/node" + std::to_string(n) + "/meminfo");
-            if (!node) break;
-            std::string line;
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", n);
+            std::FILE* node = std::fopen(path, "r");
+            if (node == nullptr) break;
+            char buf[256];
             uint64_t kb = 0;
-            while (std::getline(node, line)) {
-                std::istringstream f(line);
-                std::string a, id, key;
-                if (f >> a >> id >> key >> kb && key == "MemFree:") break;
-                kb = 0;
+            while (std::fgets(buf, sizeof buf, node) != nullptr) {
+                int nid = 0;
+                unsigned long long v = 0;
+                if (std::sscanf(buf, "Node %d MemFree: %llu kB", &nid, &v) == 2) { kb = (uint64_t) v; break; }
             }
-            out.push_back(kb * 1024);
+            std::fclose(node);
+            out.push_back(kb * 1024ull);
         }
         return out;
     }
@@ -788,9 +845,11 @@ bool file_tier_probe(const std::vector<std::string>& paths, double& direct_bps, 
     const uint8_t* base = static_cast<const uint8_t*>(map);
     uint64_t seed = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() * 6364136223846793005ull + 1442695040888963407ull;
     std::vector<uint64_t> used;
+    used.reserve((size_t) (kPerPass * kRounds * 2));
+    std::vector<unsigned char> vec(kRegion / 4096);
     auto pick = [&](std::vector<uint64_t>& out) {   // kPerPass distinct 1 MiB pieces the page cache does not hold
         out.clear();
-        std::vector<unsigned char> vec(kRegion / 4096);
+        out.reserve(kPerPass);
         for (int tries = 0; (int) out.size() < kPerPass && tries < kPerPass * 40; ++tries) {
             seed = seed * 6364136223846793005ull + 1442695040888963407ull;
             const uint64_t off = ((seed >> 20) % (size / kRegion)) * kRegion;

@@ -17,6 +17,7 @@ import { dirname } from 'node:path';
 import { splitReadRule, stepBrief } from './plan-brief.mjs';
 
 export const MAX_STEPS = 12;
+const MAX_STORED_PLANS = 500;
 const MAX_TEXT = 140;
 const MAX_DETAIL = 220;
 
@@ -118,6 +119,7 @@ export const isViewStep = text => /\b(open|view|launch|preview|look at|check|con
 
 /** The goal the Harness runs for step `index` (0-based): one step, with the aim and the steps around it named. */
 export function stepObjective(plan, index, brief = false) {
+  if (!plan || !Array.isArray(plan.steps) || !Number.isInteger(index) || index < 0 || index >= plan.steps.length) return '';
   const n = plan.steps.length; const s = plan.steps[index];
   const view = isViewStep(s.text) ? 'This step is about seeing the result. To show a local image, SVG, HTML page or PDF, use the present tool (a browser cannot open file:// addresses). Never wait for a program to close. If a person is at this computer and you start a browser, start it so the command returns at once (Windows: Start-Process; macOS: open; Linux: xdg-open) and say only that you started it, not that the page rendered. If there is no screen, check the page without a visible window: use the headless browser tool if you have one, otherwise read the file and its script for mistakes, and say in one plain sentence what you could and could not check. Then finish the step.' : '';
   if (brief) return [...stepBrief(plan, index), view].filter(Boolean).join('\n');
@@ -178,7 +180,7 @@ export function editedSteps(input, previous = [], readProof = false) {
     const details = splitReadRule(typeof x === 'string' ? '' : x?.detail, readProof);
     const text = withReadRule(clip(clean(title.body), MAX_TEXT), title.rule);
     const detail = withReadRule(clip(clean(details.body), MAX_DETAIL), details.rule) || details.rule;
-    const kept = previous.find(p => p.id === x?.id);
+    const kept = (Array.isArray(previous) ? previous : []).find(p => p?.id === x?.id);
     return text ? { id: kept?.id ?? `s${k + 1}`, text, detail, state: 'pending', summary: null } : null;
   }).filter(Boolean).slice(0, MAX_STEPS);
   if (!steps.length) throw Object.assign(new Error('A plan needs at least one step.'), { code: 'plan-steps' });
@@ -190,9 +192,28 @@ export function editedSteps(input, previous = [], readProof = false) {
 /** The latest plan of each chat, kept in memory and in one small file so a restart does not lose a proposal. */
 export class PlanStore {
   constructor(file = null) {
-    this.file = file; this.plans = new Map();
-    if (file && existsSync(file)) {
-      try { for (const p of JSON.parse(readFileSync(file, 'utf8'))) if (p?.chatId) this.plans.set(p.chatId, p); } catch { /* a damaged file starts empty */ }
+    this.file = typeof file === 'string' && file && !file.includes('\0') ? file : null;
+    this.plans = new Map();
+    if (this.file && existsSync(this.file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
+        if (Array.isArray(parsed)) {
+          for (const p of parsed) {
+            if (p && typeof p === 'object' && !Array.isArray(p) && typeof p.chatId === 'string' && p.chatId && Array.isArray(p.steps)) {
+              this.#setBounded(p.chatId, p);
+            }
+          }
+        }
+      } catch { /* a damaged file starts empty */ }
+    }
+  }
+  #setBounded(chatId, plan) {
+    this.plans.delete(chatId);
+    this.plans.set(chatId, plan);
+    while (this.plans.size > MAX_STORED_PLANS) {
+      const oldest = this.plans.keys().next();
+      if (oldest.done) break;
+      this.plans.delete(oldest.value);
     }
   }
   #save() {
@@ -208,7 +229,7 @@ export class PlanStore {
   create(chatId, { title, steps, request = '', source = 'plan', state = 'proposed', caution = null }) {
     const now = new Date().toISOString();
     const plan = { id: randomUUID(), chatId, title, request, source, state, steps, createdAt: now, updatedAt: now, goalStarted: false, ...(caution ? { caution } : {}) };
-    this.plans.set(chatId, plan); this.#save();
+    this.#setBounded(chatId, plan); this.#save();
     return plan;
   }
   update(chatId, fn) {

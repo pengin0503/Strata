@@ -59,13 +59,15 @@ export function projectForeignReasoning(options) {
 }
 
 export function apply(ctx, config = {}) {
-  const pauseFile = process.env.STRATA_UPDATE_PAUSE_FILE;
-  const paused = () => pauseFile && existsSync(pauseFile);
+  const cfg = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
+  const rawPauseFile = process.env.STRATA_UPDATE_PAUSE_FILE;
+  const pauseFile = typeof rawPauseFile === 'string' && rawPauseFile && !rawPauseFile.includes('\0') ? rawPauseFile : '';
+  const paused = () => Boolean(pauseFile) && existsSync(pauseFile);
   const pauseReason = 'Agent work is paused for the Strata update.';
   if (pauseFile) ctx.on('tools/pre-execute', (exec, next) => paused() ? { kind: 'deny', reason: pauseReason } : next());
   const meter = ctx.tokenMeter;
   const llm = ctx.llm;
-  const optimizer = savedContextOptimizer(config.contextOptimizer);
+  const optimizer = savedContextOptimizer(cfg.contextOptimizer);
   let optimizing = false;
   let lastOptimization = null;
   const log = (level, text) => { try { ctx.logger?.[level]?.(`strata-context: ${text}`); } catch { /* logging never blocks */ } };
@@ -79,10 +81,12 @@ export function apply(ctx, config = {}) {
       const sample = samples.get(session);
       if (!sample) return m;
       const now = m.surfaceTokens + estimateTools(requestHeader ?? session.requestHeader?.());
-      const total = Math.max(m.totalTokens, pressureNow({ sample, now }));
+      const pressure = pressureNow({ sample, now });
+      const total = Number.isFinite(pressure) ? Math.max(m.totalTokens, pressure) : m.totalTokens;
       if (total <= m.totalTokens) return m;
       const density = densityOf(sample.real, sample.estimated);
-      return { ...m, totalTokens: total, nodes: m.nodes.map(n => ({ ...n, tokens: Math.ceil(n.tokens * density) })) };
+      if (!Number.isFinite(density) || density <= 0) return m;
+      return { ...m, totalTokens: total, nodes: Array.isArray(m.nodes) ? m.nodes.map(n => ({ ...n, tokens: Math.ceil((Number.isFinite(n.tokens) ? n.tokens : 0) * density) })) : [] };
     };
     ctx.on('session/event', (session, event) => {
       if (event.type === 'model/selection') {
@@ -100,7 +104,7 @@ export function apply(ctx, config = {}) {
       try {
         // The request that was just answered saw the conversation without this answer: its price is the surface before the answer's node.
         const m = original.call(meter, session);
-        const heuristic = m.nodes.reduce((n, x) => n + (x.seq === event.seq ? 0 : x.heuristicTokens), 0);
+        const heuristic = (Array.isArray(m?.nodes) ? m.nodes : []).reduce((n, x) => n + (x.seq === event.seq ? 0 : (Number.isFinite(x.heuristicTokens) ? x.heuristicTokens : 0)), 0);
         const estimated = heuristic + estimateTools(session.requestHeader?.());
         if (!(estimated > 0)) return;
         const sample = { real, estimated };
@@ -173,11 +177,16 @@ export function apply(ctx, config = {}) {
       description: 'Reports how many tokens the conversation holds now and the size of the model window',
       handler: async (invocation) => {
         try {
-          const session = invocation.agent.session;
-          const tokens = meter.measure(session).totalTokens;
-          const config = session.requestHeader?.()?.config;
+          const session = invocation?.agent?.session;
+          if (!session) return { kind: 'error', text: 'strata-context: no active session' };
+          const rawTokens = meter.measure(session)?.totalTokens;
+          const tokens = Number.isFinite(rawTokens) ? rawTokens : 0;
+          const reqCfg = session.requestHeader?.()?.config;
           let window = 0;
-          if (config) window = (await llm.resolveModelInfo(config.provider, config.model))?.context?.contextWindow ?? 0;
+          if (reqCfg) {
+            const rawWin = (await llm.resolveModelInfo(reqCfg.provider, reqCfg.model))?.context?.contextWindow;
+            window = Number.isFinite(rawWin) && rawWin > 0 ? rawWin : 0;
+          }
           const outcome = lastOptimization?.sessionId === session.id ? lastOptimization.outcome : null;
           return { kind: 'success', text: JSON.stringify({ tokens, window, ...(outcome ? { optimizer: outcome } : {}) }) };
         } catch (e) { return { kind: 'error', text: `strata-context: ${e.message}` }; }
@@ -207,8 +216,8 @@ export function apply(ctx, config = {}) {
       catch { result = { reason: 'optimizer-failed' }; }
       finally { optimizing = false; }
       if (paused()) throw new Error(pauseReason);
-      options.signal?.throwIfAborted();
-      const elapsed = Math.round(performance.now() - started);
+      options.signal?.throwIfAborted?.();
+      const elapsed = Math.max(0, Math.round(performance.now() - started));
       const outcome = result.text
         ? { state: 'selected', sourceBytes: result.sourceBytes, outputBytes: result.outputBytes, durationMs: elapsed }
         : { state: 'fallback', reason: result.reason, durationMs: elapsed };
@@ -222,16 +231,17 @@ export function apply(ctx, config = {}) {
       log('info', `Context Optimizer used standard compaction (${result.reason}, ${elapsed} ms)`);
     }
     // Default compaction reasoning to 'off' (#7385) so summarization doesn't waste time and tokens thinking ('off' is the Harness effort key in profile.mjs).
-    const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
+    const compactionReasoning = cfg.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
     options = { ...options, ...(compactionReasoning ? {} : { reasoningEffort: 'off' }), messages: withSummaryLanguage(options.messages) };   // #4750: the summary follows the conversation's language
     let window = 0;
     try { window = (await llm.resolveModelInfo(options.provider, options.model, options.signal))?.context?.contextWindow ?? 0; } catch { window = 0; }
     const messages = options.messages ?? [];
     const key = String(options.sessionId ?? '');
-    const summaryTokens = options.maxTokens ?? 4096;
-    if (!(window > 0) || messages.length < 2) { yield* original.call(this, options); return; }
+    const summaryTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? options.maxTokens : 4096;
+    if (!Number.isFinite(window) || !(window > 0) || messages.length < 2) { yield* original.call(this, options); return; }
     const own = bySessionId.get(key);
-    let density = Math.max(careful.get(key) ?? 1, own ? densityOf(own.real, own.estimated) : 1);
+    const rawDensity = Math.max(careful.get(key) ?? 1, own ? densityOf(own.real, own.estimated) : 1);
+    let density = Number.isFinite(rawDensity) && rawDensity > 0 ? rawDensity : 1;
     const price = list => list.reduce((n, m) => n + estimateMessage(m), 0) * density;
     const limit = window - summaryTokens - WINDOW_SLACK;
     // The whole request fits by this price: ask as the Harness would (the model server's cache of the conversation is reused).
@@ -249,7 +259,8 @@ export function apply(ctx, config = {}) {
     let tools = options.tools;
     if (tools && estimateTools({ tools }) * density > window / 3) tools = undefined;   // a long tool list only describes tools: the summary does not need it
     const fixed = (system ? estimateMessage(system) : 0) * density + estimateTools({ tools }) * density + estimateMessage(instruction) * density;
-    let budget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
+    const rawBudget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
+    let budget = Number.isFinite(rawBudget) && rawBudget >= 1024 ? rawBudget : 1024;
     // Keep completed work across a size retry. Re-split the original messages
     // after that boundary, so a retry never clips an already clipped copy.
     let summarised = 0, summary = '';

@@ -1,9 +1,8 @@
 // engine/src/prefill/prefill_plan.inl - KV staging, Prefill lifecycle, MMQ/fused/MoE sizing plans, and warm_gemm_libraries.
+// RX 7800 XT (gfx1101, 16 GiB VRAM, Wave32, ROCm 10.2 / HIP) exclusive.
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
-// STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots, so a
-// streamed run lends the prompt path exactly the slots a resident one does (a lent expert runs on the CPU, which
-// rounds differently: without this an A/B compares two expert placements as well as two KV placements)
+// STRATA_KV_STAGE_OWN (A/B only): the staging pool gets its own allocation instead of borrowed expert slots
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
                 strata::kernels::KvHostPools& st, bool& ok) {
@@ -51,11 +50,11 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
     if (tap_dev_ != nullptr) return true;
-    size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs (the others arrive from the other stages)
+    size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs
     for (int l : layers) if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
     if (mine == 0) return true;
-    if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (hipMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != hipSuccess) {
+        (void) hipGetLastError();
         tap_dev_ = nullptr;
         err = "the prompt staging of the DFlash2 taps does not fit in VRAM";
         return false;
@@ -70,7 +69,7 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
 
 void Prefill::clear_taps() {
     if (tap_dev_ != nullptr) {
-        cudaFree(tap_dev_);
+        (void) hipFree(tap_dev_);
         tap_dev_ = nullptr;
     }
     tap_layers_.clear();
@@ -86,66 +85,64 @@ void Prefill::reset() {
 void Prefill::release() {
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
-    if (impl_->cs) cudaStreamSynchronize(impl_->cs);
-    if (impl_->copy) cudaStreamSynchronize(impl_->copy);
-    if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
-    if (impl_->ple_copy) (void) cudaStreamSynchronize(impl_->ple_copy);
+    if (impl_->cs) (void) hipStreamSynchronize(impl_->cs);
+    if (impl_->copy) (void) hipStreamSynchronize(impl_->copy);
+    if (impl_->kv_copy) (void) hipStreamSynchronize(impl_->kv_copy);
+    if (impl_->ple_copy) (void) hipStreamSynchronize(impl_->ple_copy);
     for (int i = 0; i < RING_MAX; ++i) {
-        if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
-        if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
+        if (impl_->copied[i]) (void) hipEventDestroy(impl_->copied[i]);
+        if (impl_->used[i]) (void) hipEventDestroy(impl_->used[i]);
     }
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
-        if (impl_->hand_done[b]) cudaEventDestroy(impl_->hand_done[b]);
-        for (cudaEvent_t& e : impl_->hand_ev[b])
-            if (e) cudaEventDestroy(e);
-        if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
+        if (impl_->hand_done[b]) (void) hipEventDestroy(impl_->hand_done[b]);
+        for (hipEvent_t& e : impl_->hand_ev[b])
+            if (e) (void) hipEventDestroy(e);
+        if (impl_->ple_copied[b]) (void) hipEventDestroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
-        if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
+        if (b == 0 && impl_->ple_raw_dev) { (void) hipFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; }
     }
-    if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
-    if (impl_->copy) cudaStreamDestroy(impl_->copy);
-    if (impl_->fr_xq) cudaFree(impl_->fr_xq);
-    if (impl_->fr_rec) cudaFree(impl_->fr_rec);
-    if (impl_->fr_scr) cudaFree(impl_->fr_scr);
-    if (impl_->i8_rec) cudaFree(impl_->i8_rec);
-    if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
-    if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
-    if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
-    if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
-    if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
+    if (impl_->p2p_ev) (void) hipEventDestroy(impl_->p2p_ev);
+    if (impl_->copy) (void) hipStreamDestroy(impl_->copy);
+    if (impl_->fr_xq) (void) hipFree(impl_->fr_xq);
+    if (impl_->fr_rec) (void) hipFree(impl_->fr_rec);
+    if (impl_->fr_scr) (void) hipFree(impl_->fr_scr);
+    if (impl_->i8_rec) (void) hipFree(impl_->i8_rec);
+    if (impl_->kv_copy) (void) hipStreamDestroy(impl_->kv_copy);
+    if (impl_->ple_copy) (void) hipStreamDestroy(impl_->ple_copy);
+    if (impl_->ple_raw_free) (void) hipEventDestroy(impl_->ple_raw_free);
+    if (impl_->kv_released) (void) hipEventDestroy(impl_->kv_released);
+    if (impl_->kv_ready) (void) hipEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
-    if (impl_->lm.dev) cudaFree(impl_->lm.dev);
+    if (impl_->lm.dev) (void) hipFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
     if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
     for (int b = 0; b < 2; ++b)
-        for (cudaEvent_t e : {impl_->lm.ev_in[b], impl_->lm.ev_done[b], impl_->lm.ev_out[b]})
-            if (e) cudaEventDestroy(e);
+        for (hipEvent_t e : {impl_->lm.ev_in[b], impl_->lm.ev_done[b], impl_->lm.ev_out[b]})
+            if (e) (void) hipEventDestroy(e);
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
-    if (impl_->cpu_x_stream) { (void) cudaStreamSynchronize(impl_->cpu_x_stream); (void) cudaStreamDestroy(impl_->cpu_x_stream); }
-    if (impl_->cpu_x_ready) (void) cudaEventDestroy(impl_->cpu_x_ready);
-    if (impl_->cpu_x_done) (void) cudaEventDestroy(impl_->cpu_x_done);
+    if (impl_->cpu_x_stream) { (void) hipStreamSynchronize(impl_->cpu_x_stream); (void) hipStreamDestroy(impl_->cpu_x_stream); }
+    if (impl_->cpu_x_ready) (void) hipEventDestroy(impl_->cpu_x_ready);
+    if (impl_->cpu_x_done) (void) hipEventDestroy(impl_->cpu_x_done);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
         if (p) cudaFreeHost(p);
-    for (cudaEvent_t e : impl_->cpu_ev)
-        if (e) cudaEventDestroy(e);
-    for (cudaEvent_t e : impl_->cpu_wall)
-        if (e) cudaEventDestroy(e);
-    for (void* p : impl_->owned) cudaFree(p);
+    for (hipEvent_t e : impl_->cpu_ev)
+        if (e) (void) hipEventDestroy(e);
+    for (hipEvent_t e : impl_->cpu_wall)
+        if (e) (void) hipEventDestroy(e);
+    for (void* p : impl_->owned) (void) hipFree(p);
 }
 
 namespace {
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
-constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
+constexpr size_t GEMM_WS = 32u << 20;               // hipBLASLt / rocBLAS workspace
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
-// of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
-// grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
-// counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
+// of the largest holds them all.
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
@@ -164,21 +161,15 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
 }
-// Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
-// is converted to GGUF Q2_0 blocks on the gather), whether any layer keeps the FP16 path (IQ1_M), and the largest
-// gate/up and down matrices a group buffer slot holds.  STRATA_PREFILL_MMQ=0: the FP16 path everywhere (the A/B).
+
 constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the gather is per expert, as blobs arrive)
-// MMQ reads up to one 256-value tile past a matrix's last row when the row length is not a multiple of it (the down
-// product: 640 values).  Those bytes meet zero activations, which is harmless only if they decode to finite numbers -
-// llama.cpp zero-pads after every tensor, and so does a group buffer: this many zeroed bytes follow its last expert.
 constexpr size_t MMQ_TAIL = 4096;
-// OWN-I8: the int8 kernels' groups are collected by i8_group.hpp (its own group size, no MMQ); both sizes are the same number here
 static_assert(MMQ_GROUP == strata::prefill::i8grp::kGroupMax, "the int8 expert group and the MMQ group have the same size");
 #if defined(STRATA_PREFILL_MMQ)
 static_assert(strata::prefill::i8grp::kGroupMax == strata::prefill::mmq::kGatherGroupMax, "the int8 expert group and MMQ's gather group have the same size");
 #endif
-// STRATA_I8_COUNT=1 (diagnostic, off by default, no effect on any result): one stderr line per prompt chunk saying how many of the routed (token, expert)
-// entries of the layers that reached the MMQ group walk ran on native_expert_i8 and how many stayed on the walk's own kernels (MMQ, or the FP16 path).
+
+// STRATA_I8_COUNT=1 (diagnostic, off by default)
 bool i8_count_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_I8_COUNT"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
@@ -190,12 +181,7 @@ I8Count& i8_count() {
     static I8Count c;
     return c;
 }
-// The MMQ row table (`ids_identity`, T*K rows) is read past its end by llama.cpp's stream-k fixup, which loads a whole
-// J-column tile of ids before it compares the tile with the expert's rows (see mmq_ids_margin.hpp: the margin follows the
-// backend's tile bound).  An expert takes at most one row per token, so max_rows <= T.  Without the slack the table is an
-// exact-sized cudaMalloc that can end a 2 MiB page, and the over-read faults at the next one (Xid 31 FAULT_PDE, "prefill
-// copy_i32: an illegal memory access" on a long prompt).  The one size used by carve, bytes_needed_impl and the three
-// places that write the identity (bind_stage_helper, run_impl, lm_run).  0: the size overflows (carve fails).
+
 size_t mmq_ids_rows(size_t T) {
     if (T > (size_t) INT64_MAX / (size_t) K) return 0;
     return (size_t) mmq::mmq_ids_table_rows((uint64_t) (T * (size_t) K), (uint64_t) T);
@@ -203,121 +189,45 @@ size_t mmq_ids_rows(size_t T) {
 struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
-    std::vector<char> wmma_only;               // per layer: in the MMQ grouping for the WMMA tiles only (pf_wmma: IQ1_M)
+    std::vector<char> wmma_only;               // per layer: in the MMQ grouping for the WMMA tiles only
     std::vector<char> fo;                      // per layer: no MMQ here but the native fused kernels cover its formats
-                                               // (gfx11: UD-Q4_K_XL's Q4_K / Q5_K and Q5_1 / Q8_0 experts, STRATA_PF_FUSED=1)
     size_t gu_max = 0, d_max = 0;
-    // STRATA_MMQ_DIRECT=1: per layer, whether resident experts are read in their cache slots (pointer-table MMQ),
-    // and the bytes the down product reads past its matrix there (zeroed in the slot's guard before each group)
     std::vector<char> direct;
     std::vector<uint32_t> d_over;
-    // STRATA_MMQ_GROUP_SORT=1 (without STRATA_MMQ_RESIDENT_SORT_NE): per MMQ layer, whether both products' 16-expert
-    // launches run whole tiles on every visible GPU (mmq::whole_tiles), so its full groups may be taken in row-count order
     std::vector<char> group_sort;
 };
-// Volta (sm_70): MMQ runs on dp4a there (no int8 tensor cores).  pf_wmma(): the layers MMQ would take, and the IQ1_M
-// ones the FP16 path would, run as one launch per expert group on FP16 tensor-core tiles instead
-// (strata::kernels::gemm_iq_f16_grouped: each weight superblock dequantized once into shared memory by the FP16 path's
-// own formulas, FP16 activations, FP32 sums).  OPT-IN: STRATA_PF_WMMA=1 (the activations are FP16 rather than MMQ's
-// q8_1, so the answers differ from the default).  Only when EVERY visible CUDA card is compute capability 7.0 or
-// newer: the tiles need tensor cores, and a Volta + Pascal rig (one process, one decision) keeps MMQ.
-bool pf_wmma() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
-    return false;
-#else
-    static const bool on = [] {
-        const char* e = std::getenv("STRATA_PF_WMMA");
-        if (e == nullptr || e[0] != '1') return false;
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
-        for (int d = 0; d < n; ++d) {
-            int major = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess || major < 7) return false;
-        }
-        return true;
-    }();
-    return on;
-#endif
-}
-// Tesla P100 (GP100, compute capability 6.0; the STRATA_EXPERIMENTAL_SM60 build): the prompt experts take the FP16 path
-// by default instead of MMQ, with the few-row experts (fewrows.hpp) on the quantized grouped kernels.  GP100 has no
-// __dp4a (MMQ runs on the bit-exact emulation in dp4a.hpp), and with the few-row route the FP16 path is at 0.95 / 0.91 /
-// 0.93 / 1.00 of MMQ's prompt speed at 300 / 1,000 / 2K / 4K and above it from 8K (lane P4-FALLBACK, 11-11:
-// phaseA-tests/par/RESULTS-P4-FALLBACK.md).  Only when EVERY visible CUDA card is cc 6.0 (one process, one decision),
-// and not with what needs MMQ: STRATA_MMQ_WS=1 (its weight-stationary kernels are MMQ's products), STRATA_EXPERT_NIBBLE=1
-// (the FP16 path reads GGUF blocks) and --peer-device (the prompt peer computes on MMQ only).  An explicit
-// STRATA_PREFILL_MMQ keeps its old meaning.  The rule: gp100_prompt_default.hpp (gp100_prompt_default_test);
-// kGp100Default there is the one line that turns it on.
-bool gp100_fp16_default(const char* env) {
-#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
-    (void) env;
-    return false;
-#else
-    if (!kGp100Default || env != nullptr) return false;
-    static const bool on = [] {
-        Gp100PromptInputs in;
-        in.mmq_ws = ws::mode() != 0;
-        in.nibble = strata::core::nibble::config().on;
-        in.peer_device = peer_device_requested().load();
-        in.all_cc60 = true;
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) { cudaGetLastError(); in.all_cc60 = false; }
-        for (int d = 0; in.all_cc60 && d < n; ++d) {
-            int major = 0, minor = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
-                cudaGetLastError();
-                in.all_cc60 = false;
-            } else if (major != 6 || minor != 0) {
-                in.all_cc60 = false;
-            }
-        }
-        return gp100_fp16_rule(in);
-    }();
-    return on;
-#endif
-}
+
+// CUDA Volta (sm_70) STRATA_PF_WMMA and Pascal (sm_60) GP100 defaults do not exist on gfx1101 HIP.
+inline constexpr bool pf_wmma() { return false; }
+inline constexpr bool gp100_fp16_default(const char*) { return false; }
+
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const char* env = env_cfg::prefill_mmq_raw();
 #if defined(STRATA_PF_OWN_ONLY)
-        const bool gp100 = false;   // no MMQ in this build: the FP16 path is not a default of the P100 rule here
-        const bool on = fused::built() && (env == nullptr || std::atoi(env) != 0);   // P4-SPLIT: no MMQ tile anywhere, the fused-only layers below
+        const bool on = fused::built() && (env == nullptr || std::atoi(env) != 0);
 #else
-        const bool gp100 = mmq::built() && gp100_fp16_default(env);
-        const bool on = mmq::built() && !gp100 && (env == nullptr || std::atoi(env) != 0);
+        const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
 #endif
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fo.assign(p.layer.size(), 0);
         p.wmma_only.assign(p.layer.size(), 0);
         p.fallback = !on || layers <= 0;
-        std::map<std::string, int64_t> mf_layers;   // STRATA_MANIFEST: "path|reason|formats" -> layers (filled only when it is on)
+        std::map<std::string, int64_t> mf_layers;
         const bool mf = strata::core::manifest::enabled();
         auto mf_note = [&](const char* path, const std::string& why, int gt, int dt) {
             if (mf) ++mf_layers[std::string(path) + "|" + why + "|gate_up " + strata::ggml_type_name((uint32_t) gt) + ", down " + strata::ggml_type_name((uint32_t) dt)];
         };
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-            // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
             if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
-                // pf_wmma: a format dq_dispatch takes (IQ1_M, an IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-                if (pf_wmma() && lay.native && (dt == 42 || dt == 20) && strata::kernels::iq_row_bytes(gt, N) > 0) {
-                    p.layer[(size_t) l] = 1;
-                    p.wmma_only[(size_t) l] = 1;
-                    p.any = true;
-                    p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
-                    p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
-                    mf_note("mmq-grouping, FP16 WMMA tiles", "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
-                    continue;
-                }
                 p.fallback = true;
-                // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
                 if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
 #if defined(STRATA_PF_OWN_ONLY)
-                if (on && !lay.native && fused::enabled()) { p.fo[(size_t) l] = 1; p.any = true; }   // the Strata Q2_0 pack (moe_fused.cu)
+                if (on && !lay.native && fused::enabled()) { p.fo[(size_t) l] = 1; p.any = true; }
 #endif
                 if (mf) {
                     const bool fo = p.fo[(size_t) l] != 0;
@@ -337,8 +247,7 @@ const MmqPlan& mmq_plan() {
             if (!on) {
                 strata::core::manifest::instance().path("prefill", "experts", false,
                     !mmq::built() ? "this build has no MMQ (ggml sources were not available)"
-                    : gp100 ? "Tesla P100 (compute capability 6.0): the FP16 path is the default there"
-                            : "STRATA_PREFILL_MMQ=0",
+                                  : "STRATA_PREFILL_MMQ=0",
                     "the expert products take the FP16 path");
             } else if (layers <= 0) {
                 strata::core::manifest::instance().path("prefill", "experts", false, "no expert layout loaded", "");
@@ -351,16 +260,16 @@ const MmqPlan& mmq_plan() {
             }
         }
 #if defined(STRATA_PF_OWN_ONLY)
-        if (layers > 0) {   // The owner approved this wording (11-13).  One line per process (the plan is made once): the layer counts per path, from the rule functions that pick the path.
-            const bool peer_off = strata::prefill::peer_keeps_mmq(strata::core::peer_portable(), kPfOwnOnlyBuild);   // the walk's own condition (no_peer): false in this build
-            const bool entry_on = staged_fo_on();                           // the staged group entry for a fused-only layer below the floor (staged_fo_rule.hpp)
-            strata::prefill::OwnOnlySplit big, small;                       // at or above the long-prompt floor, below it
-            const bool i8_gated = strata::kernels::native_expert_i8_floor_gated();   // P100 class: the int8 default is for chunks under stream_all_min() only, the FP16 path from it up
+        if (layers > 0) {
+            const bool peer_off = strata::prefill::peer_keeps_mmq(strata::core::peer_portable(), kPfOwnOnlyBuild);
+            const bool entry_on = staged_fo_on();
+            strata::prefill::OwnOnlySplit big, small;
+            const bool i8_gated = strata::kernels::native_expert_i8_floor_gated();
             for (int64_t l = 0; l < layers; ++l) {
                 const bool fo = p.fo[(size_t) l] != 0 && !peer_off;
-                bool i8 = false;                                            // the int8 expert kernels take this layer's formats (the class rule or STRATA_EXPERT_I8, i8_wants_identity's test)
-                bool unfolded = true;                                       // no Hadamard fold and no tail: the int8 kernels read neither (i8_l: !had_gu && !had_d && !tail_off)
-                bool staged_ok = true;                                      // the staged entry: no fold; a tail only where the fused kernels take the pair (fz_staged: they apply the tail's scales inside)
+                bool i8 = false;
+                bool unfolded = true;
+                bool staged_ok = true;
                 if (lay.native) {
                     const auto& f = lay.fmt[(size_t) l];
                     unfolded = !f.tail_off && !f.had_gu && !f.had_d;
@@ -370,12 +279,12 @@ const MmqPlan& mmq_plan() {
                 }
                 strata::prefill::own_only_count_layer(big, small, fo, i8, i8_gated, entry_on, staged_ok);
             }
-            {   // printed once the share is armed, with the floor in force then (own_only_line_flush)
+            {
                 std::lock_guard<std::mutex> lk(g_own_line_mu);
                 g_own_line.plan(layers, big, small, peer_off);
             }
             own_only_line_flush();
-            {   // #6269: a STRATA_DENSE_MMQ left on in a config does nothing here (no MMQ kernels): said once, not left to be tuned
+            {
                 static const bool dense_mmq_said = [] {
                     const std::string t = strata::prefill::dense_mmq_notice(std::getenv("STRATA_DENSE_MMQ"));
                     if (!t.empty()) std::fprintf(stderr, "%s\n", t.c_str());
@@ -390,9 +299,6 @@ const MmqPlan& mmq_plan() {
                 "switches on by default here (a switch you set is kept): " + (sw.empty() ? std::string("none") : sw));
         }
 #endif
-        // STRATA_MMQ_DIRECT=1: a native layer's resident experts are read in place when the pointer-table MMQ covers
-        // both products, gate/up reads nothing past its matrix, the down over-read fits the slot guard, and the blob
-        // is exactly [gate | up | down] in MMQ's matrix sizes (the bytes a gather would copy)
         p.direct.assign(p.layer.size(), 0);
         p.d_over.assign(p.layer.size(), 0);
         if (on && lay.native && mmq::direct_mode() == 1) {
@@ -414,7 +320,6 @@ const MmqPlan& mmq_plan() {
             strata::core::manifest::instance().path("prefill", "mmq-direct", nd > 0, nd > 0 ? "STRATA_MMQ_DIRECT=1" : "STRATA_MMQ_DIRECT=1, but no layer is eligible",
                                                     std::to_string(nd) + " of " + std::to_string(layers) + " layers read resident experts in place");
         }
-        // the verdict depends only on the layer's formats and the visible GPUs: taken once here, not per chunk
         p.group_sort.assign(p.layer.size(), 0);
         if (on && detail::mmq_group_sort_requested() && !detail::mmq_resident_sort_requested() &&
             !detail::mmq_tier_sort_requested()) {
@@ -442,11 +347,9 @@ const MmqPlan& mmq_plan() {
     }();
     return plan;
 }
-// the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
-bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
-// OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
-// has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
-// which carve and bytes_needed then take on their own.
+
+bool fp16_bufs(const MmqPlan& mp) { return mp.fallback; }
+
 bool i8_wants_identity() {
     static const bool on = [] {
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -460,52 +363,41 @@ bool i8_wants_identity() {
     }();
     return on;
 }
-// STRATA_PF_GROUP_SCRATCH=1 (opt-in): on a layout whose every layer takes MMQ (no fused experts, no FP16 fallback or pf_wmma), the
-// gate/up output, its SwiGLU and its q8_1 copy (GU, H, Hq) hold one expert group's rows instead of the whole chunk's:
-// a group's products read them and are done with them before the next group starts, so the products and the bits are
-// the ones of the chunk-sized buffers.  ~84 KB a token less, which lets a bigger chunk fit in the slots the prompt
-// path borrows (fewer chunks: every streamed expert crosses PCIe fewer times per token).  A group whose rows pass the
-// cap runs as sub-ranges of its experts (one expert holds at most T rows: a token routes to an expert once).
+
 bool pf_group_scratch() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_GROUP_SCRATCH"); return v != nullptr && std::atoi(v) != 0; }();
     if (!on) return false;
-    // decided once, with a line saying why when it stays off (recommend, never force: the switch is ignored, the prompt path is as before)
     static const bool ok = [] {
         const MmqPlan& mp = mmq_plan();
         const char* why = nullptr;
-        if (!mp.any || fp16_bufs(mp)) why = "the prompt path runs the FP16 path or pf_wmma here, not MMQ";   // the FP16 path's or pf_wmma's buffers
+        if (!mp.any || fp16_bufs(mp)) why = "the prompt path runs the FP16 path here, not MMQ";
         else for (char c : mp.layer) if (!c) { why = "a layer does not take MMQ"; break; }
-        if (why == nullptr) for (char c : mp.direct) if (c) { why = "STRATA_MMQ_DIRECT is on for a layer (its guard tables are per whole group)"; break; }   // per whole group
+        if (why == nullptr) for (char c : mp.direct) if (c) { why = "STRATA_MMQ_DIRECT is on for a layer (its guard tables are per whole group)"; break; }
         if (why != nullptr)
             std::fprintf(stderr, "strata prefill: STRATA_PF_GROUP_SCRATCH=1 is ignored: %s%s", why, "\n");
         return why == nullptr;
     }();
     return ok;
 }
-// one MMQ product range: experts [a, b) of the layer's order, and its relative bounds' offset in the bounds table
+
 struct MoeRange { int32_t a, b, rel; };
-// the rows one group's scratch holds: T (a single expert's most) plus three times a group's average
+
 int64_t group_cap_rows(size_t T, int64_t n_expert) {
-    // STRATA_PF_GROUP_CAP=<rows> (a test knob, at least T): a smaller cap, so that most groups run as sub-ranges
     static const int64_t forced = [] { const char* v = std::getenv("STRATA_PF_GROUP_CAP"); return v ? (int64_t) std::atoll(v) : 0; }();
     if (forced > 0) return std::max<int64_t>(forced, (int64_t) T);
     const int64_t avg = (int64_t) T * K * MMQ_GROUP / std::max<int64_t>(n_expert, 1);
     return ((int64_t) T + 3 * avg + 63) / 64 * 64;
 }
-// the bounds table's int32s: the absolute bounds, one relative table per group and, with STRATA_PF_GROUP_SCRATCH, the
-// relative tables of the sub-ranges of the groups that pass the cap (at most one per expert, each with an end entry)
+
 size_t bounds_ints(int64_t n_expert) {
     return (size_t) (2 * (n_expert + n_expert / MMQ_GROUP + 2)) + (pf_group_scratch() ? (size_t) (3 * n_expert + 64) : 0);
 }
-// STRATA_PF_HC_REGION=1 (opt-in): the hyper-connection read's scratch (xn16, lo, lo16, gated and the BF16x2 low halves) in the
-// region the attention half and the MoE half share, as a fourth set: a half's read is done with it before that half's
-// set is written, and the fused write at a half's end (gr_write_norm_rs: the next half's xn16) runs after the half's last
-// region reader on the same stream.  The same kernels on the same values: the same bits.  ~63 KB a token outside the
-// region less (the region already holds more than this set).
+
 bool pf_hc_region() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
     return on && !gr_unfused();
 }
+
 uint64_t hc_set_bytes(size_t T, bool f16_io) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
@@ -513,21 +405,14 @@ uint64_t hc_set_bytes(size_t T, bool f16_io) {
     if (bf16x2_hc(f16_io)) { a.take<uint16_t>(T * D, ok); a.take<uint16_t>(T * LR, ok); }
     return a.used;
 }
-// #136 P3: a layout whose chunks run the fused experts (STRATA_PF_FUSED=1, the Q2_0 pack, a streamed chunk of
-// stream_all_min() tokens or more).  Its GU, H and Xq hold only the fused path's grouping tables, int8 H and per-token
-// int8 activations, and Hq nothing: ~100 KB a token less than MMQ's FP32 GU / H and per-slot q8_1 rows, which is what
-// lets a bigger chunk or ring fit in the slots the prompt path borrows.  A last chunk below stream_all_min() still runs
-// MMQ in the same buffers, so each keeps MMQ's size for stream_all_min() - 1 tokens.  `src`: the layout streams experts
-// (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
+
 bool fused_layout(size_t T, bool src) {
     return src && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
 }
-// The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
-// default): MMQ's, for T tokens.
-// STRATA_PF_P1A=1: once, at the last layer of the first fused prompt chunk, which layers' experts took the P1A kernels (by type pair)
+
 template <class F>
 void p1a_report(const std::vector<F>& fmt, size_t l, bool took) {
-    static std::vector<int> seen;   // per layer: -1 not on the fused path yet, 0 today's kernels, 1 P1A
+    static std::vector<int> seen;
     static bool said = false;
     if (said || fmt.empty()) return;
     if (seen.empty()) seen.assign(fmt.size(), -1);
@@ -556,16 +441,12 @@ void p1a_report(const std::vector<F>& fmt, size_t l, bool took) {
         for (const auto& kv : m) s += (s.empty() ? "" : ", ") + kv.first + " " + std::to_string(kv.second);
         return s.empty() ? std::string("none") : s;
     };
-    if (n_on == 0) return;   // a pack or chunk with no P1A layer: no line
+    if (n_on == 0) return;
     std::fprintf(stderr, "strata: prompt experts P1A (STRATA_PF_P1A=1): gate/up + down on the P1A kernels in %d of %zu layers (%s); "
                          "today's kernels in %d (%s); %d not on the fused path in this chunk\n",
                  n_on, fmt.size(), list(on).c_str(), n_off, list(off).c_str(), n_unseen);
 }
-// STRATA_PF_P1A (gfx1151): some layer of the loaded native pack takes the P1A kernels; only then does H grow to FP16 rows, so a
-// pack with no such layer sizes exactly what it did before.  The expert layout is loaded before the first plan (generate.cpp's
-// main: expert_layout_load ahead of every bytes_needed and Prefill::init); debug builds check that every sizing sees one answer.
-// A smaller H than the P1A kernels need is never written past: experts_native takes them only when the FP16 rows fit in the
-// H that Prefill::init carved (H_bytes), and runs today's kernels for that call otherwise.
+
 bool p1a_pack() {
     bool any = false;
     if (fused::p1a_wanted() || fused::h11p_wanted()) {
@@ -575,37 +456,36 @@ bool p1a_pack() {
                   fused::h11p_takes_pair(lay.fmt[l].gu_type, lay.fmt[l].d_type);
     }
 #ifndef NDEBUG
-    static std::atomic<int> first{-1};   // the first sizing's answer; a later different one = a plan made before the layout was loaded
+    static std::atomic<int> first{-1};
     int want = -1;
     if (!first.compare_exchange_strong(want, (int) any)) assert(want == (int) any);
 #endif
     return any;
 }
+
 struct MoeBufs { size_t gu, h, xq, hq; };
-// `tail` (>= 0, fused only): the MMQ rows a chunk below the floor may bring, in tokens (a lent layout sized for its
-// segment's own last chunk, loan_rules.hpp); -1: stream_all_min() - 1, as the start-up layout.
+
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
-    if (!fused && pf_group_scratch()) {   // GU, H, Hq: one group's rows (Xq keeps every row: gate/up reads the layer's)
+    if (!fused && pf_group_scratch()) {
         const size_t gc = (size_t) group_cap_rows(T, n_expert);
         return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
     }
     if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
-    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
-    // STRATA_PF_P1A=1 (gfx1151 only; on by default on Windows gfx1151) and a pack with P1A layers: H holds FP16 rows (n_ff halves a routed row)
+    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);
     const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
     return {std::max<size_t>(ts * K * kFF2, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
             std::max<size_t>(std::max<size_t>(ts * K * kFF, (fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4), h_p1a),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), kFF)};
 }
+
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused, tail);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
-    // the FP16 path's Xs / Hh: in a fused layout the tail below the stream floor only (fp16_rows_rule.hpp), like GU / H / Hq above
     const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fused, stream_all_min());
     if (fp16_bufs(mp)) a.take<uint16_t>(Tf * K * N, ok);
     a.take<float>(mb.gu, ok);
@@ -618,25 +498,18 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
         a.take<uint8_t>(mb.hq, ok);
         a.take<float>(T * K, ok); a.take<float>(T * K, ok); a.take<float>(MMQ_GROUP * 4, ok);
         a.take<float>(T * K, ok);
-        // APR: the rotated copy of `mixed` for the MMQ path (carve's m.Xr) - it must be counted here too, or the MoE
-        // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
     }
     return a.used;
 }
-}
+}  // namespace
 
-// The first BF16 and the first FP16 GEMM of a process each pay a one-time library / code-object load in hipBLAS (1.2 s and
-// 1.0 s on an R9700, hipBLASLt 1.2.0: STRATA_COLD_TRACE), which the first prompt then carries (a 700-token prompt: 5.9 s,
-// 3.5 s of it these).  One tiny product of each type, on a handle and stream of its own, moves that cost out of the first
-// request; generate.cpp starts it on a thread before the expert arena loads, so it costs no start-up time, and
-// Prefill::init waits for it.  The outputs go to scratch buffers of their own, so no later result changes.
 // ---- Shared VRAM free-check & host pinned buffer helpers --------------------------------------------------
 inline void query_vram_free(size_t& free_b, size_t& total_b) {
     free_b = 0;
     total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    (void) cudaGetLastError();
+    (void) hipGetLastError();
 }
 
 inline std::string format_chunk_oom_err(int64_t chunk, size_t used, size_t failed_bytes) {
@@ -654,8 +527,8 @@ inline bool grow_host_pinned_cap(T*& p, size_t& have, size_t need_n, size_t allo
     if (p) cudaFreeHost(p);
     p = nullptr;
     have = 0;
-    if (cudaHostAlloc((void**) &p, alloc_n * sizeof(T), cudaHostAllocDefault) != cudaSuccess) {
-        if (clear_last_err) (void) cudaGetLastError();
+    if (cudaHostAlloc((void**) &p, alloc_n * sizeof(T), cudaHostAllocDefault) != hipSuccess) {
+        if (clear_last_err) (void) hipGetLastError();
         p = nullptr;
         return false;
     }
@@ -672,15 +545,12 @@ inline bool grow_host_pinned(T*& p, size_t& have, size_t want_n, bool clear_last
 void warm_gemm_libraries(int device) {
     static const bool off = env_cfg::prefill_warm_disabled();
     if (off) return;
-#if defined(STRATA_USE_HIP)
-    // #3204: not when the process sees cards of more than one architecture (gfx1151 + gfx1201: prompts -25%); see
-    // warm_policy.hpp.  STRATA_PREFILL_WARM=1 asks for it anyway.
     static const bool arch_ok = [] {
         std::vector<std::string> archs;
         int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess) { (void) cudaGetLastError(); return true; }
+        if (hipGetDeviceCount(&n) != hipSuccess) { (void) hipGetLastError(); return true; }
         for (int i = 0; i < n && i < 32; ++i) {
-            cudaDeviceProp p{};
+            hipDeviceProp_t p{};
             if (cached_device_properties(i, p)) archs.emplace_back(p.gcnArchName);
         }
         const bool wanted = warm_gemm_wanted(archs, env_cfg::prefill_warm_raw());
@@ -690,7 +560,6 @@ void warm_gemm_libraries(int device) {
         return wanted;
     }();
     if (!arch_ok) return;
-#endif
     static std::mutex mu;
     static unsigned done_mask = 0;   // per device: each card loads its own code objects
     if (device < 0 || device >= 32) return;
@@ -698,35 +567,36 @@ void warm_gemm_libraries(int device) {
     if (done_mask & (1u << device)) return;
     done_mask |= 1u << device;
     int prev = 0;
-    if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    if (hipGetDevice(&prev) != hipSuccess) { (void) hipGetLastError(); return; }
+    if (prev != device && hipSetDevice(device) != hipSuccess) { (void) hipGetLastError(); return; }
     const auto t0 = std::chrono::steady_clock::now();
     constexpr int64_t T = 64, Nn = 64, K = 320;
     uint16_t *x = nullptr, *w = nullptr;
     float* y = nullptr;
-    cudaStream_t st = nullptr;
-    bool ok = cudaStreamCreate(&st) == cudaSuccess && cudaMalloc((void**) &x, (size_t) T * K * 2) == cudaSuccess &&
-              cudaMalloc((void**) &w, (size_t) Nn * K * 2) == cudaSuccess && cudaMalloc((void**) &y, (size_t) T * Nn * 4) == cudaSuccess;
+    hipStream_t st = nullptr;
+    bool ok = hipStreamCreateWithFlags(&st, hipStreamNonBlocking) == hipSuccess &&
+              hipMalloc((void**) &x, (size_t) T * K * 2) == hipSuccess &&
+              hipMalloc((void**) &w, (size_t) Nn * K * 2) == hipSuccess &&
+              hipMalloc((void**) &y, (size_t) T * Nn * 4) == hipSuccess;
     if (ok) {
         Gemm gm;
         std::string err;
         ok = gm.init((void*) st, T * K, err);
         if (ok) {
-            cudaMemsetAsync(x, 0, (size_t) T * K * 2, st);
-            cudaMemsetAsync(w, 0, (size_t) Nn * K * 2, st);
+            (void) hipMemsetAsync(x, 0, (size_t) T * K * 2, st);
+            (void) hipMemsetAsync(w, 0, (size_t) Nn * K * 2, st);
             gm.bf16(x, w, y, T, Nn, K);
             gm.f16(x, w, y, T, Nn, K);
-            cudaStreamSynchronize(st);
+            (void) hipStreamSynchronize(st);
         }
     }
-    (void) cudaGetLastError();
-    if (x) cudaFree(x);
-    if (w) cudaFree(w);
-    if (y) cudaFree(y);
-    if (st) cudaStreamDestroy(st);
-    if (prev != device) cudaSetDevice(prev);
+    (void) hipGetLastError();
+    if (x) (void) hipFree(x);
+    if (w) (void) hipFree(w);
+    if (y) (void) hipFree(y);
+    if (st) (void) hipStreamDestroy(st);
+    if (prev != device) (void) hipSetDevice(prev);
     if (ok)
         std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
                      device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
-

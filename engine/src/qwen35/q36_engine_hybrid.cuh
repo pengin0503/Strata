@@ -1,4 +1,5 @@
 // Included by q36_engine.cu inside struct Engine.
+// RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, ROCm 10.2 / HIP) hybrid & graph execution.
     // ---- the hybrid mode
     const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
 
@@ -18,8 +19,7 @@
         static const bool all = std::getenv("STRATA_Q36_STREAM_ALL") != nullptr;
         const int ne = (int) m->g.n_expert;
         const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
-        // fewer than half the experts resident (a 12 GB card): the one whole-layer copy is faster than many small ones
-        // (RTX 3060, UD-Q4_K_XL at 37 of 256: pp2048 1970 whole vs 1540 in runs)
+        // fewer than half the experts resident: one whole-layer H2D copy beats many small fragmented transfers
         if (all || 2 * L.n_slots < ne) {
             CK(cudaMemcpyAsync(stage[b], L.hblobs, L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
         } else {
@@ -85,7 +85,7 @@
         // would be a second copy of the same rows.  The check is here so a future caller cannot hand it one.
         if (T > hybrid_t) {
             if (peer_prompt_refusals++ == 0)
-                std::fprintf(stderr, "strata-q36: a prompt chunk (%d rows, layer %zu) was offered to the tier on CUDA%d: "
+                std::fprintf(stderr, "strata-q36: a prompt chunk (%d rows, layer %zu) was offered to the tier on HIP%d: "
                              "kept on card 0 (the tier serves decode only)\n", T, li, P.device);
             return 0;
         }
@@ -139,10 +139,8 @@
         }
         gsH[ng] = n_peer;
         ((int32_t*) tabH)[0] = ng;
-        // The two cards may have no peer access, so the ordering is the host's: wait until card 0 has finished this
-        // layer's activation image (and, in stream order, its last reader of cpu_out), then issue the peer's work.
-        while (cudaEventQuery(P.ev_xq) == cudaErrorNotReady) {
-        }
+        // Wait via ROCr HSA signal instead of busy-polling hipEventQuery (avoids burning a CPU core and mutex contention).
+        CK(cudaEventSynchronize(P.ev_xq));
         int prev = 0;
         if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); prev = 0; }
         CK(cudaSetDevice(P.device));
@@ -195,8 +193,8 @@
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
-        while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
-        }
+        // HSA signal wait instead of busy-polling hipEventQuery (preserves CPU cores for the MoE worker pool).
+        CK(cudaEventSynchronize(ev_route));
         const auto t0 = Clock::now();
         // --peer-device (S3): the second card's share of this layer, launched before the pool so the two run side by
         // side; ev_xq is card 0's promise that xq holds this layer's image.
@@ -258,8 +256,8 @@
             int bad = 0, n_cmp = n_peer;
             if (vs_c0) {
                 // STRATA_Q36_PEER_VS_C0: the rows both cards computed, the peer's against card 0's, bit for bit
+                CK(cudaMemcpyAsync(cpu_chk, eparts, (size_t) n_ent * N * 4, cudaMemcpyDeviceToHost, st));
                 CK(cudaStreamSynchronize(st));
-                CK(cudaMemcpy(cpu_chk, eparts, (size_t) n_ent * N * 4, cudaMemcpyDeviceToHost));
                 n_cmp = 0;
                 for (int e = 0; e < n_ent; ++e) {
                     if (h_kind[(size_t) e] != 2 || H.slot_of[(size_t) h_ids[e]] < 0) continue;   // not on both cards
@@ -349,6 +347,7 @@
             std::sort(order.begin(), order.end(), [&](int a, int b) { return H.score[(size_t) a] > H.score[(size_t) b]; });
             // residents outside the top S, lowest score first: the slots to give away
             std::vector<int> victims;
+            victims.reserve((size_t) S);
             for (int s = 0; s < S; ++s) victims.push_back(s);
             std::sort(victims.begin(), victims.end(), [&](int a, int b) {
                 return H.score[(size_t) H.exp_in_slot[(size_t) a]] < H.score[(size_t) H.exp_in_slot[(size_t) b]];
@@ -430,6 +429,7 @@
             // the most-routed experts neither card holds, most counted first (the ones the conversation keeps wanting
             // and that no GPU has a blob of)
             std::vector<int> cand;
+            cand.reserve((size_t) ne);
             for (int64_t x = 0; x < ne; ++x)
                 if (so[(size_t) x] < 0 && H.slot_of[(size_t) x] < 0 && H.score[(size_t) x] > 0.0)
                     cand.push_back((int) x);
@@ -480,13 +480,12 @@
     }
 
     void shrink_att(size_t floats) {
-        CK(cudaDeviceSynchronize());
+        CK(cudaStreamSynchronize(st));
         CK(cudaFree(att_s));
         CK(cudaFree(att_p16));
         kAttScoreFloats = floats;
         att_s = dalloc(kAttScoreFloats);
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
-        CK(cudaDeviceSynchronize());
     }
     void reset_graphs() {
         for (GSet& gset : gsets) {
@@ -509,19 +508,7 @@
             const cudaError_t ec = cudaStreamEndCapture(st, &graph);
             const cudaError_t ei = (ec == cudaSuccess && graph != nullptr) ? cudaGraphInstantiate(&gx, graph, 0) : ec;
             if (graph != nullptr) (void) cudaGraphDestroy(graph);
-            if (ei != cudaSuccess) {
-                if (strata::core::volta_forever_active()) {
-                    (void) cudaGetLastError();
-                    std::fprintf(stderr, "strata-q36: CUDA Graph instantiate returned %s under volta-forever "
-                                         "(sm_70 512-thread graph limit); running stream launches\n",
-                                 cudaGetErrorString(ei));
-                    use_graph = false;
-                    body();
-                    return;
-                }
-                CK(ei);
-            }
+            if (ei != cudaSuccess) CK(ei);
         }
         CK(cudaGraphLaunch(gx, st));
     }
-

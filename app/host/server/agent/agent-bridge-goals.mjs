@@ -38,14 +38,16 @@ export function createGoalsAndPlans(ctx) {
 
   /** The goal as the page and the goal bar see it (notes-split-agent3.md), or null. */
   function goalObject(view, chatId = null) {
-    if (!view) return null;
+    if (!view || typeof view !== 'object' || Array.isArray(view)) return null;
     let phase = ['active', 'paused', 'complete', 'blocked'].includes(view.phase) ? view.phase : 'blocked';
     const plan = chatId ? plans.get(chatId) : null;
-    const running = plan && plan.goalStarted && ['running', 'paused'].includes(plan.state) ? plan : null;
+    const running = plan && plan.goalStarted && ['running', 'paused'].includes(plan.state) && Array.isArray(plan.steps) ? plan : null;
     const at = running ? running.steps.findIndex(x => x.state !== 'done' && x.state !== 'skipped') : -1;
     const step = running && at >= 0 ? { index: at + 1, total: running.steps.length, text: running.steps[at].text } : null;
     if (planBrief && running?.state === 'paused' && at >= 0 && phase === 'complete' && requirementOf(running.steps[at])) phase = 'paused';
-    return { objective: step ? running.title : String(view.objective ?? ''), ...(step ? { step } : {}), phase, round: view.roundsStarted ?? 0, maxRounds: view.maxGoalRounds ?? null, ...(phase === 'blocked' ? { blocked: plainBlocker(view.blockedReason) } : {}) };
+    const round = Number.isFinite(view.roundsStarted) ? view.roundsStarted : 0;
+    const maxRounds = Number.isFinite(view.maxGoalRounds) ? view.maxGoalRounds : null;
+    return { objective: step ? running.title : String(view.objective ?? ''), ...(step ? { step } : {}), phase, round, maxRounds, ...(phase === 'blocked' ? { blocked: plainBlocker(view.blockedReason) } : {}) };
   }
 
   /** The goal of a chat now, from the Harness (null: none, or the agent is not running). */
@@ -82,8 +84,8 @@ export function createGoalsAndPlans(ctx) {
 
   /** The goal's state in plain words. */
   function describeGoal(view) {
-    if (!view) return 'No goal is set. Start one with /goal followed by what you want done.';
-    const what = `"${view.objective}"`;
+    if (!view || typeof view !== 'object' || Array.isArray(view)) return 'No goal is set. Start one with /goal followed by what you want done.';
+    const what = `"${String(view.objective ?? '')}"`;
     if (view.phase === 'active') return `Working on the goal ${what}.`;
     if (view.phase === 'paused') return `The goal ${what} is paused. Type /goal resume to go on.`;
     if (view.phase === 'complete') return `The goal ${what} is complete.`;
@@ -186,7 +188,7 @@ export function createGoalsAndPlans(ctx) {
   }
   const mustBeOpen = plan => { if (plan.state !== 'proposed' && plan.state !== 'approved') throw new AgentUnavailable('This plan has already been used. Ask for a new one with /plan.', 'plan-used'); };
 
-  function setPlanBriefing(chatId, text) { plans.update(chatId, p => { p.briefing = String(text ?? '').slice(0, 600); }); }
+  function setPlanBriefing(chatId, text) { plans.update(chatId, p => { p.briefing = String(text ?? '').replace(/\0/g, '').slice(0, 600); }); }
 
   const planState = chatId => planView(plans.get(chatId));
 
@@ -195,7 +197,7 @@ export function createGoalsAndPlans(ctx) {
     if (action === 'edit') {
       mustBeOpen(plan);
       const next = editedSteps(steps, plan.steps, planBrief);
-      const t = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const t = String(title ?? '').replace(/\0/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
       plans.update(chatId, p => { p.steps = next; if (t) p.title = t; p.state = 'proposed'; });
       onPlan(chatId, 'edited', planView(plans.get(chatId)));
       return { plan: planView(plans.get(chatId)) };
@@ -231,7 +233,7 @@ export function createGoalsAndPlans(ctx) {
 
   function reopenPlan(chatId) { const p = plans.get(chatId); if (p && p.state === 'paused') { plans.update(chatId, x => { x.state = 'approved'; }); onPlan(chatId, 'approved', planView(plans.get(chatId))); } }
 
-  function skipStep(chatId, index, note) { plans.update(chatId, p => { const st = p.steps[index]; if (st) { st.state = 'skipped'; st.summary = String(note ?? 'Skipped.').slice(0, 140); } if (p.state === 'paused') p.state = 'approved'; }); onPlan(chatId, 'step', planView(plans.get(chatId))); }
+  function skipStep(chatId, index, note) { plans.update(chatId, p => { const st = Number.isInteger(index) && index >= 0 && Array.isArray(p.steps) ? p.steps[index] : null; if (st) { st.state = 'skipped'; st.summary = String(note ?? 'Skipped.').slice(0, 140); } if (p.state === 'paused') p.state = 'approved'; }); onPlan(chatId, 'step', planView(plans.get(chatId))); }
 
   function resetSession(chatId) {
     if (chats.get(chatId)?.turn || chats.get(chatId)?.starting) throw new AgentUnavailable('This chat is still working.', 'turn-active');
