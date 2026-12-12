@@ -38,10 +38,14 @@
                             cpu_arm = m.cpu_nratio < CPU_MIN_RATIOS ? (i & 1) != 0 : (i % CPU_PROBE == 0) != m.cpu_gate;
                             if (m.cpu_first_l < 0) m.cpu_first_l = l;
                             cpu_cold = l == m.cpu_first_l;
-                            if (m.cpu_wall[0] == nullptr)
-                                for (cudaEvent_t& e : m.cpu_wall) cudaEventCreate(&e);
+                            if (m.cpu_wall[0] == nullptr) {
+                                for (cudaEvent_t& e : m.cpu_wall) {
+                                    if (e == nullptr) (void) cudaEventCreate(&e);
+                                }
+                            }
                             cpu_set = (int) (i & 1);
-                            cudaEventRecord(m.cpu_wall[2 * cpu_set], m.cs);
+                            if (m.cpu_wall[2 * cpu_set] != nullptr)
+                                (void) cudaEventRecord(m.cpu_wall[2 * cpu_set], m.cs);
                         }
                         if (cpu_maybe && cpu_arm) {
                             const size_t want = (size_t) T * N;
@@ -77,21 +81,27 @@
                         if (m.cpu_pend) {   // the measured share: the last CPU-sharing layer's GPU time is final now
                             m.cpu_pend = false;
                             float g_ms = 0;
-                            if (cudaEventElapsedTime(&g_ms, m.cpu_ev[0], m.cpu_ev[1]) == cudaSuccess) {
+                            if (m.pend_n_cpu > 0 && m.pend_n_gpu > 0 && m.cpu_ev[0] != nullptr && m.cpu_ev[1] != nullptr &&
+                                cudaEventElapsedTime(&g_ms, m.cpu_ev[0], m.cpu_ev[1]) == cudaSuccess) {
                                 constexpr double a = 0.25;
                                 const double c = m.pend_cpu_ms / (double) m.pend_n_cpu, g = g_ms / (double) m.pend_n_gpu;
                                 m.cpu_c_ms = m.cpu_c_ms > 0 ? m.cpu_c_ms + a * (c - m.cpu_c_ms) : c;
                                 m.cpu_g_ms = m.cpu_g_ms > 0 ? m.cpu_g_ms + a * (g - m.cpu_g_ms) : g;
-                                m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), 0.05, 0.9);
-                                stats_.cpu_share_balanced = m.cpu_share_now;
-                                ++stats_.cpu_share_readings;
+                                const double denom = m.cpu_c_ms + m.cpu_g_ms;
+                                if (denom > 0.0 && std::isfinite(denom)) {
+                                    m.cpu_share_now = std::clamp(m.cpu_g_ms / denom, 0.05, 0.9);
+                                    stats_.cpu_share_balanced = m.cpu_share_now;
+                                    ++stats_.cpu_share_readings;
+                                }
                             }
                         }
                         if (m.pend_wall) {   // the last eligible layer's wall, and its ratio to the one before it
                             float w_ms = 0;
-                            if (cudaEventElapsedTime(&w_ms, m.cpu_wall[2 * m.pend_set], m.cpu_wall[2 * m.pend_set + 1]) == cudaSuccess) {
+                            if (m.pend_wall_n > 0 && m.cpu_wall[2 * m.pend_set] != nullptr &&
+                                m.cpu_wall[2 * m.pend_set + 1] != nullptr &&
+                                cudaEventElapsedTime(&w_ms, m.cpu_wall[2 * m.pend_set], m.cpu_wall[2 * m.pend_set + 1]) == cudaSuccess) {
                                 const double w = w_ms / (double) m.pend_wall_n;
-                                if (m.last_arm != 0 && m.last_arm != m.pend_wall && m.pend_l > m.last_l) {   // same chunk
+                                if (m.last_arm != 0 && m.last_arm != m.pend_wall && m.pend_l > m.last_l && w > 0.0 && m.last_w > 0.0) {   // same chunk
                                     std::rotate(m.cpu_ratio, m.cpu_ratio + 1, m.cpu_ratio + Impl::CPU_RATIOS);
                                     m.cpu_ratio[Impl::CPU_RATIOS - 1] = m.pend_wall == 2 ? w / m.last_w : m.last_w / w;
                                     m.cpu_nratio = std::min(m.cpu_nratio + 1, Impl::CPU_RATIOS);
@@ -101,7 +111,7 @@
                                     m.cpu_gate = v[m.cpu_nratio / 2] < 1.0;
                                 }
                                 // debug: STRATA_DBG_CPU_GATE=1 prints each reading and what the next layers do
-                                if (static const bool dbg = std::getenv("STRATA_DBG_CPU_GATE") != nullptr; dbg)
+                                if (std::getenv("STRATA_DBG_CPU_GATE") != nullptr)
                                     std::fprintf(stderr, "cpu gate: layer %d %s, %lld non-resident, %.2f ms (%.4f a expert) -> %s\n",
                                                  m.pend_l, m.pend_wall == 2 ? "shared" : "not shared", (long long) m.pend_wall_n,
                                                  w_ms, w, m.cpu_gate ? "share" : "do not share");
@@ -112,7 +122,7 @@
                             m.pend_wall = 0;
                         }
                         pt.fold();
-                        if (pe.on) {   // the peer's marks so far are done: the primary waited for its last rows
+                        if (pe.on && m.pp != nullptr) {   // the peer's marks so far are done: the primary waited for its last rows
                             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
                         }
                         if (defer_shared) {
@@ -144,6 +154,8 @@
                         if (cpu_maybe) {
                             cand.clear();   // (tokens, expert)
                             int64_t nstream = 0;
+                            const int share_nt = cpu_share_nt();
+                            const double share_env = cpu_share_env();
                             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                 const int32_t c = m.cnt[(size_t) e];
                                 if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
@@ -152,11 +164,11 @@
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                                if (c <= share_nt && (m.src->pinned(l, e) || !m.src->transient(l, e)))
                                     cand.emplace_back(c, e);
                             }
                             std::sort(cand.begin(), cand.end());
-                            const double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
+                            const double share = share_env >= 0.0 ? share_env : cpu_arm ? m.cpu_share_now : 0.0;
                             const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
                             n_stream = nstream;
                             // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
@@ -301,12 +313,12 @@
                         }
                         // Diagnostics: STRATA_DUMP_MOE_INPUT=path, STRATA_DUMP_MOE_LAYER=l - the first chunk's MoE input
                         // of layer l ({T, N, K} int64, T x N floats, T x K expert ids) for testing products on real rows
-                        static const char* dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
+                        const char* dump_moe = std::getenv("STRATA_DUMP_MOE_INPUT");
                         static bool dumped_moe = false;
                         // STRATA_DUMP_MOE_LAYER=all (research): every layer of the process's first chunk, layer l into <path>.L<l> (the layers come in order; the second chunk and later
                         // requests are not dumped)
-                        static const bool dump_all = env_cfg::dump_moe_layer_all();
-                        static const int dump_moe_idx = env_cfg::dump_moe_layer_index();
+                        const bool dump_all = env_cfg::dump_moe_layer_all();
+                        const int dump_moe_idx = env_cfg::dump_moe_layer_index();
                         static int dump_next = 0;
                         const bool dump_this = dump_moe != nullptr && (dump_all ? l == dump_next
                                                                                : (!dumped_moe && l == dump_moe_idx));
@@ -351,8 +363,9 @@
                             const int64_t r0c = cpu_at;
                             const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
                             if (cpu_share_env() < 0.0) {
-                                if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
-                                cudaEventRecord(m.cpu_ev[0], m.cs);
+                                if (m.cpu_ev[0] == nullptr) (void) cudaEventCreate(&m.cpu_ev[0]);
+                                if (m.cpu_ev[1] == nullptr) (void) cudaEventCreate(&m.cpu_ev[1]);
+                                if (m.cpu_ev[0] != nullptr) (void) cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
                             cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, cpu_x_async, this]() -> bool {
                                 const auto t0 = std::chrono::steady_clock::now();

@@ -11,6 +11,7 @@
 #include "strata/ling32/ling32_lookahead.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -20,7 +21,7 @@ namespace strata::ling32 {
 // RX 7800 XT (gfx1101) architectural reference constants for HIP scheduling & sizing.
 constexpr int kGfx1101CUs = 60;
 constexpr int kGfx1101WaveSize = 32;
-constexpr size_t kGfx1101InfinityCacheBytes = 64u * 1024u * 1024u;
+constexpr size_t kGfx1101InfinityCacheBytes = size_t{64} * 1024u * 1024u;
 
 struct EngineOptions {
     bool act_q8 = true;            // activations of the trunk GEMVs as Q8_1 (the engine's native path); false: float activations (accuracy reference)
@@ -91,6 +92,8 @@ public:
     ~Ling32Engine() { destroy(); }
     Ling32Engine(const Ling32Engine&) = delete;
     Ling32Engine& operator=(const Ling32Engine&) = delete;
+    Ling32Engine(Ling32Engine&&) = delete;
+    Ling32Engine& operator=(Ling32Engine&&) = delete;
 
     bool init(GpuModel& model, const EngineOptions& opt, std::string& err);
     void destroy();
@@ -202,7 +205,7 @@ private:
     struct Impl;       // the list of stages
     Impl* p_ = nullptr;
     GpuModel* m_ = nullptr;
-    int pos_ = 0, ckpt_pos_ = 0, rope_delta_ = 0;
+    int pos_ = 0, ckpt_pos_ = -1, rope_delta_ = 0;
     DemandSink* sink_ = nullptr;
     ExpertProvider* provider_ = nullptr;
     LookaheadStats stats_;

@@ -64,7 +64,15 @@ bool fit_column(const long long* v, int t, ColFit& f) noexcept {
     len[0] = t;
     for (int k = 1; k < 4; ++k) {
         len[k] = std::max(0, len[k - 1] - 1);
-        for (int i = 0; i < len[k]; ++i) lvl[k][i] = lvl[k - 1][i + 1] - lvl[k - 1][i];
+        for (int i = 0; i < len[k]; ++i) {
+            const long long a = lvl[k - 1][i + 1];
+            const long long b = lvl[k - 1][i];
+            if ((b < 0 && a > std::numeric_limits<long long>::max() + b) ||
+                (b > 0 && a < std::numeric_limits<long long>::min() + b)) {
+                return false;
+            }
+            lvl[k][i] = a - b;
+        }
     }
     for (int deg = 0; deg < 4; ++deg) {
         const int need = deg == 0 ? 3 : deg + 2;   // samples needed so that the deg-th difference is confirmed twice
@@ -180,6 +188,14 @@ int numeric_progression_draft_span(const int32_t* h, int n, int d0, int max_k, i
     if (h == nullptr || out == nullptr || d0 < 0 || n < 8 || max_k <= 0) return 0;
     auto isd = [d0](int32_t t) noexcept { return t >= d0 && t < d0 + 10; };
     const int W = std::min(n, kNumWindow);
+
+    // Low-latency fast-path: a progression needs >= 4 number segments (hence >= 4 digit tokens);
+    // skip segment-buffer construction on non-numeric prose/code.
+    int digit_cnt = 0;
+    for (int i = n - W; i < n; ++i) {
+        if (isd(h[i]) && ++digit_cnt >= 4) break;
+    }
+    if (digit_cnt < 4) return 0;
 
     Seg segs_buf[kNumWindow];
     int n_segs = 0;
@@ -370,7 +386,7 @@ void SuffixDrafter::set_shadow_sam(bool on) {
 void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
-    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] == '1') set_shadow_sam(true);
+    if (const char* s = std::getenv("STRATA_SHADOW_SAM"); s != nullptr && s[0] != '\0') set_shadow_sam(s[0] == '1');
 }
 
 void SuffixDrafter::reset() {
@@ -401,7 +417,9 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     if (tokens == nullptr || n == 0) return;
-    if (n > 1 && hist_.capacity() < hist_.size() + n) hist_.reserve(hist_.size() + n);
+    if (n > 1 && n <= std::numeric_limits<size_t>::max() - hist_.size() && hist_.capacity() < hist_.size() + n) {
+        hist_.reserve(hist_.size() + n);
+    }
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;

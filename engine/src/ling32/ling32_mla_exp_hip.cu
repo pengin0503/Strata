@@ -78,10 +78,11 @@ __device__ __forceinline__ uint2 pack_half4(__half h0, __half h1, __half h2, __h
     return make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
 }
 
-__global__ void __launch_bounds__(256) mla_exph_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
+__global__ void __launch_bounds__(256, 2) mla_exph_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
     const size_t i4 = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t base = i4 << 2;
-    if (base + 3 < n) {
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 7u) == 0u;
+    if (aligned8 && base + 3 < n) {
         const uint2 pk = reinterpret_cast<const uint2*>(in)[i4];
         const __half h0 = __float2half_rn(__uint_as_float((pk.x & 0xffffu) << 16) * 256.0f);
         const __half h1 = __float2half_rn(__uint_as_float(pk.x & 0xffff0000u) * 256.0f);
@@ -89,7 +90,8 @@ __global__ void __launch_bounds__(256) mla_exph_cvt_kernel(const uint16_t* __res
         const __half h3 = __float2half_rn(__uint_as_float(pk.y & 0xffff0000u) * 256.0f);
         reinterpret_cast<uint2*>(out)[i4] = pack_half4(h0, h1, h2, h3);
     } else {
-        for (size_t i = base; i < n; ++i) {
+        const size_t end = (base + 4 < n) ? (base + 4) : n;
+        for (size_t i = base; i < end; ++i) {
             const float f = __uint_as_float(static_cast<uint32_t>(in[i]) << 16) * 256.0f;
             const __half h = __float2half_rn(f);
             out[i] = *reinterpret_cast<const uint16_t*>(&h);
@@ -99,7 +101,7 @@ __global__ void __launch_bounds__(256) mla_exph_cvt_kernel(const uint16_t* __res
 
 // ---------------------------------------------------------------------------------------------------------------- split the queries once per chunk
 // q [N][H][192] fp32 -> Qhi / Qlo [N][H][192] fp16.  grid N * H, 64 threads (2 Wave32 waves, 128-bit float4 loads -> 64-bit uint2 stores).
-__global__ void __launch_bounds__(64) mla_exph_qsplit_kernel(const float* __restrict__ q, __half* __restrict__ Qhi, __half* __restrict__ Qlo) {
+__global__ void __launch_bounds__(64, 4) mla_exph_qsplit_kernel(const float* __restrict__ q, __half* __restrict__ Qhi, __half* __restrict__ Qlo) {
     if (threadIdx.x >= (kQK >> 2)) return;
     const size_t o4 = static_cast<size_t>(blockIdx.x) * (kQK >> 2) + threadIdx.x;
     const float4 v = reinterpret_cast<const float4*>(q)[o4];
@@ -205,7 +207,7 @@ __global__ void __launch_bounds__(256) mla_exph_proj_kernel(const void* __restri
 }
 
 // the rope part of the keys: k_pe (shared by all heads) split into the planes at columns 128..191; keys beyond nvalid are zero.  grid (S / 32, H), 256 threads
-__global__ void __launch_bounds__(256) mla_exph_rope_kernel(const void* __restrict__ cache_v, int lat_stride, int cfmt, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
+__global__ void __launch_bounds__(256, 2) mla_exph_rope_kernel(const void* __restrict__ cache_v, int lat_stride, int cfmt, __half* __restrict__ Khi, __half* __restrict__ Klo, int S, int k0, int nvalid) {
     const int h = blockIdx.y, key = blockIdx.x * 32 + (threadIdx.x >> 3), jp = threadIdx.x & 7;
     const size_t o = (static_cast<size_t>(h) * S + key) * kQK + kNope + jp * 8;
     if (cfmt == 3) {   // planes straight from the cache: k_pe values are at columns kR .. kR + 63 of each plane
@@ -246,7 +248,7 @@ __global__ void __launch_bounds__(256) mla_exph_rope_kernel(const void* __restri
 // fragment from the transposed tile (v = column, 16 keys contiguous).  The state (O, m, l) of the rows lives in global memory between slabs.
 constexpr size_t kAttnSmem = (2 * kBK * kKS + 2 * kVD * kVS + kWarps * 2 * 16 * kPSs) * sizeof(__half);
 
-__global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half* __restrict__ Qhi, const __half* __restrict__ Qlo, const __half* __restrict__ Khi, const __half* __restrict__ Klo,
+__global__ void __launch_bounds__(32 * kWarps, 1) mla_exph_attn_kernel(const __half* __restrict__ Qhi, const __half* __restrict__ Qlo, const __half* __restrict__ Khi, const __half* __restrict__ Klo,
                                                                     const __half* __restrict__ Vthi, const __half* __restrict__ Vtlo, float* __restrict__ Oacc, float* __restrict__ ML, int N, int H,
                                                                     int pos0, int k0, int S, int nk_valid, int first, float scale) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -369,8 +371,10 @@ __global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half
                 Ph[r * kPSs + c] = hi;
                 Pl[r * kPSs + c] = lo;
             }
-#if defined(__HIP_DEVICE_COMPILE__)
-        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");   // RX 7800 XT Wave32: per-wave Ph/Pl tile fence without stalling other waves
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX12__)
+        asm volatile("s_wait_dscnt 0x0" ::: "memory");       // RDNA4 Wave32: per-wave Ph/Pl LDS fence without stalling other waves
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__)
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");   // RX 7800 XT (gfx1101) Wave32: per-wave Ph/Pl LDS fence without stalling other waves
 #else
         __syncthreads();
 #endif
@@ -410,10 +414,10 @@ __global__ void __launch_bounds__(32 * kWarps) mla_exph_attn_kernel(const __half
 }
 
 // out[t][h][v] = O / l * sigmoid(gate[t][h]).  grid (N, H), 32 threads (1 Wave32 wave, 128-bit float4 loads & stores)
-__global__ void __launch_bounds__(32) mla_exph_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
+__global__ void __launch_bounds__(32, 4) mla_exph_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
     const size_t th = static_cast<size_t>(blockIdx.x) * H + blockIdx.y;
     const float l = ML[th * 2 + 1];
-    const float mult = (l > 0.0f ? 1.0f / l : 0.0f) * (1.0f / (1.0f + expf(-gate[th])));
+    const float mult = ((l > 0.0f && isfinite(l)) ? (1.0f / l) : 0.0f) * (1.0f / (1.0f + expf(-gate[th])));
     const size_t o4 = th * (kVD >> 2) + threadIdx.x;
     const float4 v = reinterpret_cast<const float4*>(Oacc)[o4];
     reinterpret_cast<float4*>(out)[o4] = make_float4(v.x * mult, v.y * mult, v.z * mult, v.w * mult);
@@ -424,6 +428,7 @@ __global__ void __launch_bounds__(32) mla_exph_final_kernel(const float* __restr
 bool mla_exph_ok(int nope, int rope, int vhead, int kv_lora) { return nope == kNope && rope == kRope && vhead == kVD && kv_lora == kR; }
 
 size_t mla_exph_workspace_bytes(int nmax, int H, int slab) {
+    if (nmax < 0 || H <= 0 || slab <= 0) return 0;
     const size_t kv = static_cast<size_t>(H) * slab * (2 * kQK + 2 * kVD) * sizeof(__half);
     const size_t qp = static_cast<size_t>(nmax) * H * 2 * kQK * sizeof(__half);
     const size_t st = static_cast<size_t>(nmax) * H * (kVD + 2) * sizeof(float);
@@ -431,6 +436,7 @@ size_t mla_exph_workspace_bytes(int nmax, int H, int slab) {
 }
 
 void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s) {
+    if (n == 0) return;
     const size_t n4 = (n + 3) >> 2;
     mla_exph_cvt_kernel<<<static_cast<unsigned>((n4 + 255) / 256), 256, 0, s>>>(bf16_in, fp16_out, n);
     check_cuda(cudaGetLastError(), "mla_exph_cvt_kernel launch");
@@ -439,7 +445,8 @@ void mla_exph_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_
 // q [N][H][192] (nope then rope), cache fp32 [kv][lat_stride] (c 512 then k_pe 64), out [N][H][128] (already times sigmoid(gate)).  pos0 = cache position of token 0; the keys are 0 .. pos0 + N - 1.
 void mla_exph_prefill(const float* q, const void* cache, int lat_stride, int cfmt, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
                       size_t ws_bytes, int slab, cudaStream_t s) {
-    if (slab <= 0 || (slab % kPBM) != 0 || (slab % kBK) != 0) { std::fprintf(stderr, "ling32: expanded MLA slab must be a multiple of 64\n"); std::abort(); }
+    if (N <= 0 || H <= 0) return;
+    if (pos0 < 0 || slab <= 0 || (slab % kPBM) != 0 || (slab % kBK) != 0) { std::fprintf(stderr, "ling32: expanded MLA invalid pos0=%d or slab=%d\n", pos0, slab); std::abort(); }
     char* p = static_cast<char*>(ws);
     const size_t kpl = static_cast<size_t>(H) * slab * kQK, vpl = static_cast<size_t>(H) * slab * kVD, qpl = static_cast<size_t>(N) * H * kQK;
     __half* Khi = reinterpret_cast<__half*>(p);
@@ -452,20 +459,26 @@ void mla_exph_prefill(const float* q, const void* cache, int lat_stride, int cfm
     float* ML = Oacc + static_cast<size_t>(N) * H * kVD;
     if (static_cast<size_t>(reinterpret_cast<char*>(ML + static_cast<size_t>(N) * H * 2) - p) > ws_bytes) { std::fprintf(stderr, "ling32: expanded MLA workspace too small\n"); std::abort(); }
     const size_t proj_smem = (2 * kPBM * kPS + 256 * kPS) * sizeof(__half);
-    static bool smem_configured = false;
-    if (!smem_configured) {
+    static std::atomic<uint32_t> smem_configured_mask{0};
+    int dev = 0;
+    check_cuda(cudaGetDevice(&dev), "mla_exph cudaGetDevice");
+    const uint32_t bit = (dev >= 0 && dev < 32) ? (1u << dev) : 0u;
+    if (bit == 0u || (smem_configured_mask.load(std::memory_order_acquire) & bit) == 0u) {
         set_dyn_smem(mla_exph_proj_kernel, proj_smem, 0, "mla_exph_proj_kernel");
         set_dyn_smem(mla_exph_attn_kernel, kAttnSmem, 0, "mla_exph_attn_kernel");
-        smem_configured = true;
+        if (bit != 0u) smem_configured_mask.fetch_or(bit, std::memory_order_release);
     }
     mla_exph_qsplit_kernel<<<static_cast<unsigned>(static_cast<size_t>(N) * H), 64, 0, s>>>(q, Qhi, Qlo);
+    check_cuda(cudaGetLastError(), "mla_exph_qsplit_kernel launch");
     const int total = pos0 + N;
     for (int k0 = 0; k0 < total; k0 += slab) {
         const int nvalid = std::min(slab, total - k0);
         mla_exph_proj_kernel<<<dim3(slab / kPBM, H), 256, proj_smem, s>>>(cache, lat_stride, cfmt, wk16, wv16, Khi, Klo, Vthi, Vtlo, slab, k0, nvalid);
+        check_cuda(cudaGetLastError(), "mla_exph_proj_kernel launch");
         mla_exph_rope_kernel<<<dim3(slab / 32, H), 256, 0, s>>>(cache, lat_stride, cfmt, Khi, Klo, slab, k0, nvalid);
+        check_cuda(cudaGetLastError(), "mla_exph_rope_kernel launch");
         mla_exph_attn_kernel<<<dim3((N + 16 * kWarps - 1) / (16 * kWarps), H), 32 * kWarps, kAttnSmem, s>>>(Qhi, Qlo, Khi, Klo, Vthi, Vtlo, Oacc, ML, N, H, pos0, k0, slab, nvalid, k0 == 0 ? 1 : 0, scale);
-        check_cuda(cudaGetLastError(), "mla_exph slab launch");
+        check_cuda(cudaGetLastError(), "mla_exph_attn_kernel launch");
     }
     mla_exph_final_kernel<<<dim3(N, H), 32, 0, s>>>(Oacc, ML, gate, out, H);
     check_cuda(cudaGetLastError(), "mla_exph_final_kernel launch");

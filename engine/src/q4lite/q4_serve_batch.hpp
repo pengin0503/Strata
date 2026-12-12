@@ -27,6 +27,7 @@ namespace strata::q4lite {
 inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
+    if (S <= 0 || V <= 0) { proto("ERR invalid engine config (slots=%d vocab=%d)", S, V); return 1; }
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
@@ -50,6 +51,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     };
     std::vector<Sl> sl(S);
     for (Sl& s : sl) s.tok.reserve(static_cast<size_t>(std::min(max_ctx, 4096)));
+    const int chunk = std::max(1, cfg.chunk);
     std::deque<int> adm;            // slots being read, oldest first
     LineInput in;
     in.start();
@@ -60,8 +62,14 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
-    auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };
+    auto parse_slot = [&](const char* p) -> int {
+        if (!p) return -1;
+        char* end = nullptr;
+        const long v = std::strtol(p, &end, 10);
+        if (end == p || (*end != '\0' && *end != ' ') || v < 0 || v >= S) return -1;
+        return static_cast<int>(v);
+    };
 
     // ---- the single request (GEN): slot 0, the engine's graph decode, MTP when loaded (the loop of q4_serve.hpp, on slot 0's conversation)
     auto solo = [&](const std::string& gline) -> int {
@@ -79,6 +87,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return 0; }
         Sl& s = sl[0];
+        s.colg_ok = false;
+        s.colg.clear();
         E.select_slot(0);
         { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
@@ -102,10 +112,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::vector<const float*>& crow = solo_crow;
         crow.clear();
         while (done < T0) {
-            const int n = std::min(cfg.chunk, T0 - done);
+            const int n = std::min(chunk, T0 - done);
             const bool last = done + n >= T0;
             if (mm_req) chunk_rows(E, mp, done, n, crow);
-            if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));
+            if (!last) E.hint_next(q.ids.data() + done + n, std::min(chunk, T0 - done - n));
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             if (spec && !mm_req) {
                 if (last) { last_off = done; last_n = n; }
@@ -131,7 +141,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const double t1 = now_s();
         while (made < limit) {
             int next = -1;
-            if (dev_greedy && dev_next >= 0) {
+            if (dev_greedy && dev_next >= 0 && dev_next < V) {
                 next = dev_next;
                 dev_next = -1;
             } else {
@@ -171,6 +181,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 continue;
             }
             int nxt_am = -1;
+            if (dev_greedy) lg.clear();
             if (!E.forward(&next, 1, 1, dev_greedy ? nullptr : &lg, err, dev_greedy ? &nxt_am : nullptr)) { proto("ERR forward: %s", err.c_str()); return 1; }
             dev_next = nxt_am;
             s.fed = E.pos();
@@ -189,11 +200,11 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const size_t p1 = bline.find(' ');
         const size_t p2 = p1 == std::string::npos ? p1 : bline.find(' ', p1 + 1);
         if (p2 == std::string::npos) { proto(co ? "ERR expected: BCO <slot> <ids>" : "ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
-        const int k = std::atoi(bline.c_str() + p1 + 1);
+        const int k = parse_slot(bline.c_str() + p1 + 1);
         GenReq q;
         std::string perr;
         if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
-        if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
+        if (k < 0 || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
         if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
         if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
             std::string e2;
@@ -259,7 +270,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     // Wave 11: optional ext_lg points directly into the batched logits row (jl) to avoid a ~1 MiB s.lg.assign copy.
     finish_admission = [&](int k, bool cancelled, float* ext_lg) -> bool {
         Sl& s = sl[k];
-        adm.erase(std::find(adm.begin(), adm.end(), k));
+        if (auto it = std::find(adm.begin(), adm.end(), k); it != adm.end()) adm.erase(it);
         const char* finish = "length";
         int made = 0;
         if (cancelled) {
@@ -308,15 +319,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (l == "QUIT") return 1;
         if (l.empty()) return 0;
         if (l.rfind("BGEN ", 0) == 0) {
-            const int k = std::atoi(l.c_str() + 5);
-            if (k >= 0 && k < S && sl[k].st == St::Prefill && sl[k].co) { sl[k].held = l; return 0; }   // the slot is still reading its BCO prompt: the BGEN follows it
+            const int k = parse_slot(l.c_str() + 5);
+            if (k >= 0 && sl[k].st == St::Prefill && sl[k].co && sl[k].held.empty()) { sl[k].held = l; return 0; }   // the slot is still reading its BCO prompt: the BGEN follows it
             admit(l, false);
             return 0;
         }
         if (l.rfind("BCO ", 0) == 0) { admit(l, true); return 0; }
         if (l.rfind("BSTOP ", 0) == 0) {
-            const int k = std::atoi(l.c_str() + 6);
-            if (k >= 0 && k < S) sl[k].stop_req = true;
+            const int k = parse_slot(l.c_str() + 6);
+            if (k >= 0) sl[k].stop_req = true;
             return 0;
         }
         if (l.rfind("BYIELD ", 0) == 0) return 0;   // (a prompt being read does not give way: it finishes)
@@ -331,7 +342,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<int> rows, ids, am, jk, jn, jw, jids, order;
     rows.reserve(S); ids.reserve(S); am.reserve(S);
     jk.reserve(S); jn.reserve(S); jw.reserve(S); order.reserve(S);
-    jids.reserve(static_cast<size_t>(std::max(cfg.chunk, 1)));
+    jids.reserve(static_cast<size_t>(chunk));
     std::vector<float> lgall, jl;
     for (;;) {
         // ---- lines: block when there is nothing to run, otherwise take what has arrived
@@ -356,7 +367,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
             order.assign(adm.begin(), adm.end());
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sl[a].goal - sl[a].done < sl[b].goal - sl[b].done; });
-            int left = cfg.chunk, cnt = static_cast<int>(order.size());
+            int left = chunk, cnt = static_cast<int>(order.size());
             jk.clear(); jn.clear(); jw.clear(); jids.clear();
             for (int k : order) {
                 const Sl& s = sl[k];
@@ -370,7 +381,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 jids.insert(jids.end(), s.q.ids.begin() + s.done, s.q.ids.begin() + s.done + take);
             }
             jl.clear();
-            if (!E.forward_segments(jk.data(), jn.data(), jw.data(), static_cast<int>(jk.size()), jids.data(), &jl, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (!jk.empty() && !E.forward_segments(jk.data(), jn.data(), jw.data(), static_cast<int>(jk.size()), jids.data(), &jl, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             int lr = 0;
             const double tnow = now_s();
             bool stopped = false;
@@ -379,14 +390,23 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
                 Sl& s = sl[k];
                 s.done += jn[j];
                 s.fed = s.done;
-                float* row = jw[j] ? jl.data() + static_cast<size_t>(lr++) * V : nullptr;
+                float* row = nullptr;
+                if (jw[j]) {
+                    const size_t off = static_cast<size_t>(lr++) * V;
+                    if (off + static_cast<size_t>(V) <= jl.size()) row = jl.data() + off;
+                }
                 if (s.co) {
                     if (!jw[j]) continue;
-                    s.colg.assign(row, row + V);
-                    s.colg_ok = true;
+                    if (row) {
+                        s.colg.assign(row, row + V);
+                        s.colg_ok = true;
+                    } else {
+                        s.colg.clear();
+                        s.colg_ok = false;
+                    }
                     s.co = false;
                     s.st = St::Idle;
-                    adm.erase(std::find(adm.begin(), adm.end(), k));
+                    if (auto it = std::find(adm.begin(), adm.end(), k); it != adm.end()) adm.erase(it);
                     proto("BCOK %d %d", k, s.T0);
                     if (!s.held.empty()) { std::string h = std::move(s.held); s.held.clear(); admit(h, false); }
                     continue;
@@ -402,9 +422,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int k = adm.front();
             Sl& s = sl[k];
             E.select_slot(k);
-            const int n = std::min(cfg.chunk, s.T0 - s.done);
+            const int n = std::min(chunk, s.T0 - s.done);
             const bool last = s.done + n >= s.T0;
-            if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(cfg.chunk, s.T0 - s.done - n));
+            if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(chunk, s.T0 - s.done - n));
             s.lg.clear();
             if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             s.done += n;
@@ -437,10 +457,15 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.fed = E.slot_pos(k);
             int next = am[r];
             if (need_lg && (s.q.temperature > 0.0f || s.q.has_penalty())) {
-                float* row = lgall.data() + static_cast<size_t>(r) * V;
+                const size_t off = static_cast<size_t>(r) * V;
+                if (off + static_cast<size_t>(V) > lgall.size()) { end_slot(k, "nonfinite"); continue; }
+                float* row = lgall.data() + off;
                 if (!finite_row(row, V)) { end_slot(k, "nonfinite"); continue; }
                 apply_penalties(row, V, s.q, s.tok, cnt);
                 next = pick(row, V, s.q, s.rng);
+            } else if (next < 0 || next >= V) {
+                end_slot(k, "nonfinite");
+                continue;
             }
             s.tok.push_back(next);
             ++s.made;

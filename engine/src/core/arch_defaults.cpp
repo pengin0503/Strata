@@ -4,9 +4,13 @@
 #include "strata/core/amd_community.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/gfx12_extra.hpp"
+#include "strata/core/sota_profile_presets.hpp"
+#include "strata/core/sota_runtime_orchestrator.hpp"
 
 #include "strata/kernels/gfx_arch.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,12 +27,54 @@ const char* strip_strata_prefix(const std::string& s) noexcept {
     return std::strncmp(s.c_str(), "STRATA_", 7) == 0 ? s.c_str() + 7 : s.c_str();
 }
 
+#if defined(_WIN32)
+constexpr bool kWinHost = true;
+#else
+constexpr bool kWinHost = false;
+#endif
+
 void set_default(const std::pair<std::string, std::string>& kv) {
 #if defined(_WIN32)
     _putenv_s(kv.first.c_str(), kv.second.c_str());
 #else
     setenv(kv.first.c_str(), kv.second.c_str(), 0);
 #endif
+}
+
+std::vector<std::string> apply_env_table(const std::vector<std::pair<std::string, std::string>>& table) {
+    std::vector<std::string> set;
+    set.reserve(table.size());
+    for (const auto& kv : table) {
+        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
+        set_default(kv);
+        set.push_back(kv.first);
+    }
+    return set;
+}
+
+void print_switch_list(const std::vector<std::string>& names) {
+    for (size_t i = 0; i < names.size(); ++i) {
+        std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(names[i]));
+    }
+}
+
+void warn_if_gfx1101_vram_cap_exceeds(std::uint64_t safe_cap_mib, const char* cap_label, const char* eviction_label) {
+    const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
+    if (cap_env == nullptr || cap_env[0] == '\0') return;
+    while (*cap_env != '\0' && std::isspace(static_cast<unsigned char>(*cap_env))) ++cap_env;
+    if (*cap_env == '\0' || *cap_env == '-') return;
+    errno = 0;
+    char* endp = nullptr;
+    const unsigned long long req_mib = std::strtoull(cap_env, &endp, 10);
+    if (endp == cap_env || errno == ERANGE) return;
+    while (*endp != '\0' && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+    if (*endp != '\0') return;
+    if (req_mib > safe_cap_mib) {
+        std::fprintf(stderr,
+                     "strata: WARNING: STRATA_VRAM_CAP_MIB=%llu exceeds RX 7800 XT (gfx1101) %s "
+                     "(%llu MiB); exceeding this cap risks %s and SSD swap wear\n",
+                     req_mib, cap_label, (unsigned long long) safe_cap_mib, eviction_label);
+    }
 }
 
 /// PR #19 Lane 07: RX 7800 XT (gfx1101) Windows 11 + ROCm 10.2 WDDM safety guardrails.
@@ -62,17 +108,7 @@ void apply_gfx1101_win11_wddm_guard(const char* gcn_arch, bool integrated, bool 
 
     // 3. gfx1101 (RX 7800 XT 16 GB) Safe HIP Cap (14848 MiB = 14.50 GiB) awareness.
     if (is_gfx1101) {
-        const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB");
-        if (cap_env != nullptr && cap_env[0] != '\0') {
-            char* endp = nullptr;
-            const unsigned long long req_mib = std::strtoull(cap_env, &endp, 10);
-            if (endp != cap_env && req_mib > kGfx1101Win11SafeHipCapMiB) {
-                std::fprintf(stderr,
-                             "strata: WARNING: STRATA_VRAM_CAP_MIB=%llu exceeds RX 7800 XT (gfx1101) Win11 safe HIP cap "
-                             "(%llu MiB = 14.50 GiB); exceeding this cap risks WDDM eviction and SSD swap wear\n",
-                             req_mib, (unsigned long long) kGfx1101Win11SafeHipCapMiB);
-            }
-        }
+        warn_if_gfx1101_vram_cap_exceeds(kGfx1101Win11SafeHipCapMiB, "Win11 safe HIP cap (14.50 GiB)", "WDDM eviction");
         std::fprintf(stderr,
                      "strata: gfx1101 (RX 7800 XT, Win11 WDDM guard): STRATA_HIP_GRAPH=0 (ROCm 10 heap-corruption guard), "
                      "safe HIP VRAM cap %llu MiB (14.50 GiB, 1536 MiB WDDM headroom)\n",
@@ -85,22 +121,76 @@ void apply_gfx1101_linux_rocm_guard(const char* gcn_arch, bool integrated, bool 
     if (windows || integrated || !strata::kernels::gfx_arch_is(gcn_arch, "gfx1101")) {
         return;
     }
-    if (const char* cap_env = std::getenv("STRATA_VRAM_CAP_MIB"); cap_env != nullptr && cap_env[0] != '\0') {
-        char* endp = nullptr;
-        const unsigned long long req_mib = std::strtoull(cap_env, &endp, 10);
-        if (endp != cap_env && req_mib > kGfx1101LinuxSafeHipCapMiB) {
-            std::fprintf(stderr,
-                         "strata: WARNING: STRATA_VRAM_CAP_MIB=%llu exceeds RX 7800 XT (gfx1101) Linux ROCm safe HIP cap "
-                         "(%llu MiB = 15.50 GiB); exceeding this cap risks GTT eviction and SSD swap wear\n",
-                         req_mib, (unsigned long long) kGfx1101LinuxSafeHipCapMiB);
-        }
-    }
+    warn_if_gfx1101_vram_cap_exceeds(kGfx1101LinuxSafeHipCapMiB, "Linux ROCm safe HIP cap (15.50 GiB)", "GTT eviction");
     if (const char* dt = std::getenv("STRATA_DRIVE_TEMP"); dt != nullptr && dt[0] != '\0') {
         std::fprintf(stderr,
                      "strata: WARNING: STRATA_DRIVE_TEMP=%s is set on RX 7800 XT (gfx1101); "
                      "keep STRATA_DRIVE_TEMP unset to uphold the 0 B SSD write invariant\n",
                      dt);
     }
+}
+
+/// Opt-in SOTA profile expansion (Pack 23 Lane 8):
+///   - When STRATA_SOTA_PROFILE is unset / empty / unknown / BaselineOff: no-op (0 env vars touched, 0 stderr output).
+///   - When a valid non-baseline profile is selected: validates profile invariants, expands to_env_pairs(spec)
+///     via apply_env_table (preserving explicit user STRATA_* overrides and STRATA_HC_Q8=0 / STRATA_KV_FP8=0),
+///     appends newly set keys to `set`, and logs a 1-line SotaRuntimeOrchestrator startup banner to stderr.
+void apply_sota_profile_defaults(std::vector<std::string>& set) {
+    const SotaProfileId profile_id = active_sota_profile_from_env();
+    if (profile_id == SotaProfileId::BaselineOff) {
+        return;
+    }
+
+    const SotaProfileSpec spec = get_sota_profile_spec(profile_id);
+    const SotaProfileValidationResult validation = validate_profile_invariants(spec);
+    if (!validation.ok) {
+        std::fprintf(stderr,
+                     "strata: WARNING: SOTA profile '%.*s' failed invariant validation; skipping expansion\n",
+                     static_cast<int>(spec.canonical_name.size()), spec.canonical_name.data());
+        return;
+    }
+
+    // Fail-closed runtime invariant gate BEFORE expanding any SOTA env flags:
+    // refuse profile expansion if STRATA_KV_FP8!=0, STRATA_HC_Q8!=0,
+    // STRATA_ALLOW_SSD_KV_SPILL!=0, STRATA_GDN_QUANT_UNSAFE!=0, STRATA_DRIVE_TEMP is set,
+    // or STRATA_ZERO_SSD_PASS / STRATA_GDN_LINEAR_ONLY were explicitly forced off.
+    const SotaHardwareProfile hw = spec.requires_dual_gpu
+                                       ? SotaHardwareProfile::rx7800xt_rtx3060_dual_gpu()
+                                       : SotaHardwareProfile::rx7800xt_single_gpu();
+    const SotaRuntimeOrchestrator pre_orch(hw);
+    const SotaHardInvariantReport pre_inv = pre_orch.verify_hard_invariants();
+    const char* dt = std::getenv("STRATA_DRIVE_TEMP");
+    const bool drive_temp_set = (dt != nullptr && dt[0] != '\0');
+    const char* zssd = std::getenv("STRATA_ZERO_SSD_PASS");
+    const bool zero_ssd_disabled = (zssd != nullptr && zssd[0] != '\0' && std::strcmp(zssd, "1") != 0);
+    const char* gdn_lin = std::getenv("STRATA_GDN_LINEAR_ONLY");
+    const bool gdn_linear_disabled = (gdn_lin != nullptr && gdn_lin[0] != '\0' && std::strcmp(gdn_lin, "1") != 0);
+    if (!pre_inv.ok || drive_temp_set || zero_ssd_disabled || gdn_linear_disabled) {
+        std::fprintf(stderr,
+                     "strata: WARNING: SOTA profile '%.*s' blocked (fail-closed) due to runtime invariant violation (%s%s%s%s); skipping expansion\n",
+                     static_cast<int>(spec.canonical_name.size()), spec.canonical_name.data(),
+                     pre_inv.diagnostic_summary.c_str(),
+                     drive_temp_set ? ", STRATA_DRIVE_TEMP_set" : "",
+                     zero_ssd_disabled ? ", STRATA_ZERO_SSD_PASS!=1" : "",
+                     gdn_linear_disabled ? ", STRATA_GDN_LINEAR_ONLY!=1" : "");
+        return;
+    }
+
+    const auto raw_pairs = to_env_pairs(spec);
+    std::vector<std::pair<std::string, std::string>> env_table;
+    env_table.reserve(raw_pairs.size());
+    for (const auto& kv : raw_pairs) {
+        env_table.emplace_back(std::string(kv.first), std::string(kv.second));
+    }
+
+    const std::vector<std::string> sota_set = apply_env_table(env_table);
+    set.insert(set.end(), sota_set.begin(), sota_set.end());
+
+    const SotaRuntimeOrchestrator orch(hw);
+    const std::string summary = orch.format_runtime_telemetry_summary();
+    std::fprintf(stderr, "strata: SOTA profile=%.*s (+%zu env) %s\n",
+                 static_cast<int>(spec.display_name.size()), spec.display_name.data(),
+                 sota_set.size(), summary.c_str());
 }
 
 }  // namespace
@@ -333,13 +423,7 @@ std::vector<std::pair<std::string, std::string>> parallel_default_env_cuda(bool 
 }
 
 std::vector<std::string> apply_parallel_defaults_cuda(bool linux_cuda, int batch_slots) {
-    std::vector<std::string> set;
-    for (const auto& kv : parallel_default_env_cuda(linux_cuda, batch_slots)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
-        set_default(kv);
-        set.push_back(kv.first);
-    }
-    return set;
+    return apply_env_table(parallel_default_env_cuda(linux_cuda, batch_slots));
 }
 
 std::vector<std::pair<std::string, std::string>> gdn_default_env_cuda(bool linux_cuda) {
@@ -348,13 +432,7 @@ std::vector<std::pair<std::string, std::string>> gdn_default_env_cuda(bool linux
 }
 
 std::vector<std::string> apply_gdn_defaults_cuda(bool linux_cuda) {
-    std::vector<std::string> set;
-    for (const auto& kv : gdn_default_env_cuda(linux_cuda)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
-        set_default(kv);
-        set.push_back(kv.first);
-    }
-    return set;
+    return apply_env_table(gdn_default_env_cuda(linux_cuda));
 }
 
 std::vector<std::pair<std::string, std::string>> gdn_chunked_default_env(bool linux_host, bool all_gfx12) {
@@ -363,13 +441,7 @@ std::vector<std::pair<std::string, std::string>> gdn_chunked_default_env(bool li
 }
 
 std::vector<std::string> apply_gdn_chunked_default(bool linux_host, bool all_gfx12) {
-    std::vector<std::string> set;
-    for (const auto& kv : gdn_chunked_default_env(linux_host, all_gfx12)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, =0 included
-        set_default(kv);
-        set.push_back(kv.first);
-    }
-    return set;
+    return apply_env_table(gdn_chunked_default_env(linux_host, all_gfx12));
 }
 
 std::vector<std::pair<std::string, std::string>> launch_default_env(const char* gcn_arch, bool windows) {
@@ -382,33 +454,23 @@ std::vector<std::pair<std::string, std::string>> launch_default_env(const char* 
 }
 
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrated, int batch_slots, bool mmq_built) {
-    std::vector<std::string> set;
     // the community-made gfx1010 / gfx1030 changes (amd_community.hpp): one line, and only on those two cards
     if (const std::string note = strata::amd_community::startup_line(gcn_arch); !note.empty())
         std::fprintf(stderr, "%s\n", note.c_str());
-    for (const auto& kv : arch_default_env(gcn_arch)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
-        set_default(kv);
-        set.push_back(kv.first);
-    }
+    std::vector<std::string> set = apply_env_table(arch_default_env(gcn_arch));
     {   // discrete RDNA3 (gfx1100 / gfx1101 / gfx1102, gfx11_extra.hpp); kept apart from the returned list like gfx12_extra.hpp
-#if defined(_WIN32)
-        const bool win11 = true;
-#else
-        const bool win11 = false;
-#endif
         if (!integrated) {
-            // Apply Windows 11 WDDM safety invariants before discrete RDNA3 defaults:
+            // Apply Windows 11 WDDM / Linux ROCm safety invariants before discrete RDNA3 defaults:
             // enforces STRATA_HIP_GRAPH=0 (ROCm 10 heap-corruption guard), warns if GPU_MAX_HW_QUEUES is set,
-            // and logs 14848 MiB safe HIP VRAM cap awareness for gfx1101.
-            apply_gfx1101_win11_wddm_guard(gcn_arch, integrated, win11);
-            apply_gfx1101_linux_rocm_guard(gcn_arch, integrated, win11);
+            // and logs safe HIP VRAM cap awareness for gfx1101.
+            apply_gfx1101_win11_wddm_guard(gcn_arch, integrated, kWinHost);
+            apply_gfx1101_linux_rocm_guard(gcn_arch, integrated, kWinHost);
 
             std::vector<std::string> ex11;
             ex11.reserve(32);
-            for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, win11)) {
+            for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, kWinHost)) {
                 // Hard Win11 WDDM rule: never auto-set GPU_MAX_HW_QUEUES on Windows 11.
-                if (win11 && kv.first == "GPU_MAX_HW_QUEUES") continue;
+                if (kWinHost && kv.first == "GPU_MAX_HW_QUEUES") continue;
                 if (std::getenv(kv.first.c_str()) != nullptr) continue;
                 set_default(kv);
                 ex11.push_back(kv.first);
@@ -416,47 +478,30 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             if (!ex11.empty()) {
                 std::fprintf(stderr, "strata: gfx11 (RDNA3): %zu exact speed switches on by default (STRATA_GFX11_DEFAULTS=0 turns them off; a switch you set is kept): ",
                              ex11.size());
-                for (size_t i = 0; i < ex11.size(); ++i) {
-                    std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(ex11[i]));
-                }
+                print_switch_list(ex11);
                 std::fprintf(stderr, "\n");
             }
-            std::vector<std::string> wm11;
-            for (const auto& kv : gfx11_discrete_wmma_env(gcn_arch)) {
-                if (std::getenv(kv.first.c_str()) != nullptr) continue;
-                set_default(kv);
-                wm11.push_back(kv.first);
-            }
+            const std::vector<std::string> wm11 = apply_env_table(gfx11_discrete_wmma_env(gcn_arch));
             if (!wm11.empty()) {
                 std::fprintf(stderr, "strata: gfx11 (RDNA3): %zu matrix-core prompt & MoE switches on by default (STRATA_GFX11_WMMA_DEFAULTS=0 or STRATA_GFX11_DEFAULTS=0 turns them off; NAME=0 turns one off): ",
                              wm11.size());
-                for (size_t i = 0; i < wm11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(wm11[i]));
+                print_switch_list(wm11);
                 std::fprintf(stderr, "\n");
             }
-            std::vector<std::string> par11;
-            for (const auto& kv : gfx11_discrete_parallel_env(gcn_arch, batch_slots)) {
-                if (std::getenv(kv.first.c_str()) != nullptr) continue;
-                set_default(kv);
-                par11.push_back(kv.first);
-            }
+            const std::vector<std::string> par11 = apply_env_table(gfx11_discrete_parallel_env(gcn_arch, batch_slots));
             if (!par11.empty()) {
                 std::fprintf(stderr, "strata: gfx11 (RDNA3): exact parallel-request switches on for %d batch slots (STRATA_GFX11_DEFAULTS=0 turns them off; a switch you set is kept): ",
                              batch_slots);
-                for (size_t i = 0; i < par11.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(par11[i]));
+                print_switch_list(par11);
                 std::fprintf(stderr, "\n");
             }
         }
     }
     {   // gfx12 extras kept apart from the table (gfx12_extra.hpp); not counted in the returned list
-        std::vector<std::string> extra;
-        for (const auto& kv : gfx12_exact_extra_env(gcn_arch)) {
-            if (std::getenv(kv.first.c_str()) != nullptr) continue;
-            set_default(kv);
-            extra.push_back(kv.first);
-        }
+        const std::vector<std::string> extra = apply_env_table(gfx12_exact_extra_env(gcn_arch));
         if (!extra.empty()) {
             std::fprintf(stderr, "strata: gfx12 (RDNA4): exact extra switches on by default (STRATA_GFX12_DEFAULTS=0 turns them off; a switch you set is kept): ");
-            for (size_t i = 0; i < extra.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(extra[i]));
+            print_switch_list(extra);
             std::fprintf(stderr, "\n");
         }
     }
@@ -490,19 +535,14 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                              "them off; a switch you set is kept): ",
                      is_gfx12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", set.size(),
                      is_gfx12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
-        for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(set[i]));
+        print_switch_list(set);
         std::fprintf(stderr, "\n");
     }
-    std::vector<std::string> igpu;
-    for (const auto& kv : igpu_default_env(gcn_arch, integrated)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;
-        set_default(kv);
-        igpu.push_back(kv.first);
-    }
+    const std::vector<std::string> igpu = apply_env_table(igpu_default_env(gcn_arch, integrated));
     if (!igpu.empty()) {
         std::fprintf(stderr, "strata: integrated GPU (%s): the matrix-core prompt set is on (1.6x to 2x faster prompts on a "
                              "Radeon 780M, the answers differ in the last bits): ", gcn_arch ? gcn_arch : "");
-        for (size_t i = 0; i < igpu.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(igpu[i]));
+        print_switch_list(igpu);
         std::fprintf(stderr, ".  Turn one off with NAME=0 (for example STRATA_HC_UPMIX=0), all of them with STRATA_IGPU_PROMPT_SET=0");
 #if defined(_WIN32)
         std::fprintf(stderr, ".  Not yet tested on Windows");
@@ -510,33 +550,18 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         std::fprintf(stderr, "\n");
         set.insert(set.end(), igpu.begin(), igpu.end());
     }
-    std::vector<std::string> par;
-#if defined(_WIN32)
-    const bool win_host = true;
-#else
-    const bool win_host = false;
-#endif
     // Linux integrated gfx11 (gfx1103 / gfx1150 / gfx1151): the prompt experts on Strata's fused int8 kernels.  Silent: the prefill's own line
     // ("prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1 ...") is printed when the kernels are taken.  A value the user set is kept (=0 = MMQ).
-    if (igpu_fused_prompt_default(gcn_arch, integrated, win_host) && std::getenv("STRATA_PF_FUSED") == nullptr)
+    if (igpu_fused_prompt_default(gcn_arch, integrated, kWinHost) && std::getenv("STRATA_PF_FUSED") == nullptr)
         set_default({"STRATA_PF_FUSED", "1"});
-    for (const auto& kv : parallel_default_env(gcn_arch, win_host, batch_slots)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;
-        set_default(kv);
-        par.push_back(kv.first);
-    }
+    const std::vector<std::string> par = apply_env_table(parallel_default_env(gcn_arch, kWinHost, batch_slots));
     if (!par.empty()) {
         std::fprintf(stderr, "strata: gfx1151 (Strix Halo): the exact parallel-request switches are on for %d batch slots (STRATA_GFX1151_DEFAULTS=0 turns them off; a switch you set is kept): ", batch_slots);
-        for (size_t i = 0; i < par.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", strip_strata_prefix(par[i]));
+        print_switch_list(par);
         std::fprintf(stderr, "\n");
         set.insert(set.end(), par.begin(), par.end());
     }
-    std::vector<std::string> lau;
-    for (const auto& kv : launch_default_env(gcn_arch, win_host)) {
-        if (std::getenv(kv.first.c_str()) != nullptr) continue;
-        set_default(kv);
-        lau.push_back(kv.first);
-    }
+    const std::vector<std::string> lau = apply_env_table(launch_default_env(gcn_arch, kWinHost));
     if (!lau.empty()) {
         std::fprintf(stderr, "strata: gfx1151 (Strix Halo): the verify window's graph is launched from a helper thread (the main thread serves the doorbells meanwhile; STRATA_GFX1151_DEFAULTS=0 or STRATA_VERIFY_ASYNC_LAUNCH=0 turns it off)\n");
         set.insert(set.end(), lau.begin(), lau.end());
@@ -554,6 +579,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         }
     }
 #endif
+    apply_sota_profile_defaults(set);
     return set;
 }
 

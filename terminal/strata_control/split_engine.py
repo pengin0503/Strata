@@ -31,8 +31,13 @@ engine refuses or fails to start (serve/server.py, "split_fallback").
 from __future__ import annotations
 
 import dataclasses
+import json
+import math
+import os
 import pathlib
 import re
+import sys
+import uuid
 
 # What has been run with the host exchange, per make: {make: {architecture: card counts}}.  NVIDIA: 2x RTX A6000 (boston, sm_86), 2x RTX PRO 6000 (srv118, sm_120).
 # AMD: 4x Radeon AI PRO R9700 (r9700, gfx1201; phaseA-tests/sfnx/RESULTS-HIP.md): 4 cards with UD-Q4_K_XL, 3 cards with the IQ3_S set, 2 cards with the IQ3_S set at 8K context and 2 slots only
@@ -204,30 +209,35 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append("it needs two or more cards")
     elif n > MAX_CARDS:
         why.append(f"it handles at most {MAX_CARDS} cards, this PC offers {n}")
+    same_make = len({c.vendor for c in cards}) == 1 if cards else True
     if cards:
-        if len({c.vendor for c in cards}) != 1:
+        if not same_make:
             why.append("the cards are of different makes")
         if len({(c.name, c.vram_mib) for c in cards}) != 1:
             why.append("the cards are not all the same model and size")
-        if make == "nvidia" and not all(c.cc >= 70 for c in cards):
+        if same_make and make == "nvidia" and not all(c.cc >= 70 for c in cards):
             why.append("a card is too old for it")
-        if make == "amd" and not all(c.arch_name in BUILT_ARCHS["amd"] for c in cards):
-            why.append("the AMD engine is built for RDNA4 cards (gfx1201: Radeon AI PRO R9700, RX 9070), not " + cards[0].arch_name)
-    tested = TESTED.get(make, {})
+        if same_make and make == "amd":
+            unbuilt = [c.arch_name for c in cards if c.arch_name not in BUILT_ARCHS["amd"]]
+            if unbuilt:
+                why.append("the AMD engine is built for RDNA4 cards (gfx1201: Radeon AI PRO R9700, RX 9070), not " + unbuilt[0])
+    tested = TESTED.get(make, {}) if same_make else {}
     archs = sorted({c.arch_name for c in cards})
     counts = sorted({k for a in archs for k in tested.get(a, ())})
-    if 2 <= n <= MAX_CARDS and make in TESTED and n not in counts and not (len(archs) == 1 and archs[0] not in tested):
+    if same_make and 2 <= n <= MAX_CARDS and make in TESTED and n not in counts and not (len(archs) == 1 and archs[0] not in tested):
         if allow_untested:
             untested.append(f"{n} cards")
         else:
             ran = " and ".join(str(k) for k in counts) if counts else "no number of"
             why.append(f"it has only been run on {ran} cards, not {n}")
-    if cards and not all(c.arch_name in tested for c in cards):
-        if allow_untested:
-            untested.append(f"card architecture {cards[0].arch_name}")
-        else:
-            ran = "/".join(tested) if tested else "no"
-            why.append(f"it has only been run on {ran} cards, not {cards[0].arch_name}")
+    if same_make and cards:
+        untested_archs = [c.arch_name for c in cards if c.arch_name not in tested]
+        if untested_archs:
+            if allow_untested:
+                untested.append(f"card architecture {untested_archs[0]}")
+            else:
+                ran = "/".join(tested) if tested else "no"
+                why.append(f"it has only been run on {ran} cards, not {untested_archs[0]}")
     if context > TESTED_CONTEXT:
         if allow_untested:
             untested.append(f"context {context}")
@@ -251,7 +261,6 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
     if (model.layers, model.experts) != (LAYERS, EXPERTS):
         why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
-    import math
     need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
     need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
     if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
@@ -301,6 +310,38 @@ def probe_cards(indexes: list[int] | None = None) -> list[Card]:
     return cards or probe_amd_cards(indexes)
 
 
+def probe_all_cards(indexes: list[int] | None = None) -> list[Card]:
+    """Discover all GPUs across both AMD (ROCm/KFD) and NVIDIA (CUDA/nvidia-smi) on heterogeneous rigs.
+
+    Preserves single-vendor ordering while allowing callers on mixed RX 7800 XT + RTX 3060 systems
+    to inspect every available card without one vendor hiding the other.
+    """
+    amd = probe_amd_cards(indexes)
+    nvidia = probe_nvidia_cards(indexes)
+    return [*amd, *nvidia]
+
+
+def classify_gpu_topology(cards: list[Card]) -> dict[str, object]:
+    """Classify a card list as single, homogeneous_multi, heterogeneous_multi, or none."""
+    if not cards:
+        return {"kind": "none", "vendors": (), "card_count": 0, "total_vram_mib": 0, "all_cards_split_eligible": False}
+    vendors = tuple(sorted({c.vendor for c in cards}))
+    total_vram_mib = sum(max(0, int(c.vram_mib)) for c in cards)
+    if len(cards) == 1:
+        kind = "single"
+    elif len(vendors) == 1 and len({(c.name, c.vram_mib) for c in cards}) == 1:
+        kind = "homogeneous_multi"
+    else:
+        kind = "heterogeneous_multi"
+    return {
+        "kind": kind,
+        "vendors": vendors,
+        "card_count": len(cards),
+        "total_vram_mib": total_vram_mib,
+        "all_cards_split_eligible": kind == "homogeneous_multi" and 2 <= len(cards) <= MAX_CARDS,
+    }
+
+
 def _probe_amd_cards_windows(indexes: list[int] | None = None) -> list[Card]:
     """AMD discrete GPUs on Windows via strata_control.engine_component display adapters (no installer import)."""
     try:
@@ -318,7 +359,12 @@ def _probe_amd_cards_windows(indexes: list[int] | None = None) -> list[Card]:
         arch = EC.WIN_AMD_DEVICE_ARCH.get(dev) or EC.gfx_from_name(adapter.get("name", ""))
         if arch in ("gfx1151", "gfx1150", "gfx1103", "gfx1152"):
             continue
-        vram_gb = float(adapter.get("vram_gb") or 0.0)
+        try:
+            vram_gb = float(adapter.get("vram_gb") or 0.0)
+        except (TypeError, ValueError):
+            vram_gb = 0.0
+        if not math.isfinite(vram_gb) or vram_gb < 0.0:
+            vram_gb = 0.0
         if not arch and vram_gb < 3.0:
             continue
         mem = int(round(vram_gb * 1024))
@@ -329,9 +375,6 @@ def _probe_amd_cards_windows(indexes: list[int] | None = None) -> list[Card]:
 def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> list[Card]:
     """AMD GPUs the compute stack counts, in HIP's order: on Linux from KFD topology nodes with SIMDs (gfx_target_version
     120001 = gfx1201) and their memory from the VRAM bank / drm mem_info_vram_total; on Windows from setup.amd_gpus_win()."""
-    import os
-    import pathlib
-
     if os.name == "nt" and root == "/sys":
         return _probe_amd_cards_windows(indexes)
     nodes = pathlib.Path(root) / "class/kfd/kfd/topology/nodes"
@@ -385,7 +428,6 @@ def probe_amd_cards(indexes: list[int] | None = None, root: str = "/sys") -> lis
 
 def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
     """The NVIDIA cards (all, or the named ones) with their name, memory and compute capability, from nvidia-smi; [] when it cannot say."""
-    import os
     import signal
     import subprocess
 
@@ -419,8 +461,15 @@ def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
             return []
     except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
         return []
     cards = []
     for line in out.splitlines():
@@ -428,13 +477,20 @@ def probe_nvidia_cards(indexes: list[int] | None = None) -> list[Card]:
         if len(parts) not in (4, 5):
             continue
         try:
-            idx, mem = int(parts[0]), int(float(parts[2]))
-            cc = int(round(float(parts[3]) * 10))
-        except ValueError:
+            mem_f, cc_f = float(parts[2]), float(parts[3])
+            if not (math.isfinite(mem_f) and math.isfinite(cc_f)):
+                continue
+            idx, mem = int(parts[0]), int(mem_f)
+            cc = int(round(cc_f * 10))
+        except (ValueError, OverflowError):
             continue
         try:
-            free = int(float(parts[4])) if len(parts) == 5 else None
-        except ValueError:
+            if len(parts) == 5:
+                free_f = float(parts[4])
+                free = int(free_f) if math.isfinite(free_f) else None
+            else:
+                free = None
+        except (ValueError, OverflowError):
             free = None                                      # "[N/A]", or an answer without the column: the size counts
         cards.append(Card(idx, parts[1], mem, cc, free_mib=free))
     return _named_or_visible(cards, indexes)
@@ -455,7 +511,6 @@ def _named_or_visible(cards: list[Card], indexes: list[int] | None) -> list[Card
 def ram_gib() -> tuple[float, float]:
     """(total, available) GiB of this PC's RAM from /proc/meminfo, inside a container its memory limit
     (strata_control/cgroup_memory.py), or GlobalMemoryStatusEx on Windows; (0, 0) where there is none."""
-    import os
     from strata_control import cgroup_memory
     total, available = cgroup_memory.ram_bytes()
     if total:
@@ -476,14 +531,16 @@ def ram_gib() -> tuple[float, float]:
 
 
 def _flag(args: list, name: str) -> str | None:
-    return str(args[args.index(name) + 1]) if name in args and args.index(name) + 1 < len(args) else None
+    try:
+        i = args.index(name)
+    except ValueError:
+        return None
+    return str(args[i + 1]) if i + 1 < len(args) else None
 
 
 def mode(cfg: dict, environ: dict | None = None) -> str:
     """"auto" (the default), "on" or "off". The run config's "split_engine" (true/false or the word; `strata launch --split-engine X` writes it)
     and, over it, STRATA_SPLIT_ENGINE in the environment (testers). Anything it does not know is auto."""
-    import os
-
     env = environ if environ is not None else os.environ
     raw = env.get("STRATA_SPLIT_ENGINE")
     if raw is None or not str(raw).strip():
@@ -528,9 +585,6 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
     DFlash2's drafter). Facts that are not there yet are assumed in the split's favour: the model (ASSUMED_MODEL, unless `native` is a readable file), the engine
     package (unless exe_for_cards is given and finds no strata-split-N). Mode "off", a person's own DFlash2 / off choice, engine arguments of their own and
     replicas say no, as in apply_to_config. Never raises."""
-    import os
-    import sys
-
     try:
         m = mode(cfg)
         if m == "off":
@@ -589,13 +643,9 @@ def auto_rule(d: Decision) -> dict | None:
 def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None) -> bool:
     """STRATA_MANIFEST=<file> (a diagnostic, off unless set): the engine choice and why, in <file>.launch.json, next to the engine's own <file>. Sorted keys, no
     timestamps, so two matched launches give the same text. Never raises and never changes the launch. True when a file was written."""
-    import json
-    import os
-
     target = (os.environ if environ is None else environ).get("STRATA_MANIFEST")
     if not target:
         return False
-    import math
     tmp = None
     try:
         nv = round(d.need_vram_gib, 1) if math.isfinite(d.need_vram_gib) else 0.0
@@ -605,10 +655,12 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
             "cards": d.cards, "card_arch": d.arch, "routed_types": list(d.routed_types), "untested": list(d.untested),
             "need_vram_gib": nv, "need_ram_gib": nr, "amd_auto_rule": auto_rule(d)}}
         path = target + ".launch.json"
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump(doc, f, indent=2, sort_keys=True, allow_nan=False)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
         return True
     except Exception:                                        # noqa: BLE001 - a diagnostic never stops a start
@@ -621,9 +673,6 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
 
 
 def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan, data_dir, mode_: str = "auto") -> Decision:
-    import pathlib
-    import sys
-
     system = system or ("linux" if sys.platform.startswith("linux") else "windows" if sys.platform == "win32" else sys.platform)
     args = [str(a) for a in cfg.get("args") or []]
     native = _flag(args, "--native")
@@ -735,10 +784,7 @@ def exe_finder(cfg: dict):
     """exe_for_cards(n, cc=None, arch=None) for a run config: the strata-split-N build that sits beside the run config's engine, or None.
     One build per architecture (FNX_ARCH is compile time): NVIDIA strata-split-N-sm<cc> then strata-split-N; AMD strata-split-N-<arch>, then strata-split-N-amd
     (one binary with a code object for each RDNA architecture)."""
-    import pathlib
-
     def exe_for(n: int, cc: int | None = None, arch: str | None = None):
-        import os
         from strata_control import engine_component as EC
         exe = cfg.get("exe")
         try:
@@ -762,13 +808,12 @@ def exe_finder(cfg: dict):
 
 def split_plan_line(gb: float | None = None) -> str:
     """The drafting line of a plan that says split (the Terminal's --plan and the app's drafting plan): the MTP draft layer is what drafts, with its download size when it is still to come."""
-    return "Drafting: MTP (the all-cards split engine uses the MTP draft layer" + (f", {gb:g} GB)" if gb else ")")
+    show_gb = isinstance(gb, (int, float)) and not isinstance(gb, bool) and math.isfinite(gb) and gb > 0
+    return "Drafting: MTP (the all-cards split engine uses the MTP draft layer" + (f", {gb:g} GB)" if show_gb else ")")
 
 
 def draft_layer_present(folder: str) -> bool:
     """The draft layer's folder (mtp/rt) exists and holds files."""
-    import pathlib
-
     try:
         return pathlib.Path(folder).is_dir() and any(pathlib.Path(folder).iterdir())
     except OSError:

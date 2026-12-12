@@ -9,13 +9,14 @@
 #include "tq_computed.hpp"
 #include "ggml-common-tq.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
-#include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
 #include <immintrin.h>
@@ -43,13 +44,24 @@ struct AlignedScratch {
     T* ptr = nullptr;
     size_t cap = 0;
 
+    AlignedScratch() = default;
+    AlignedScratch(const AlignedScratch&) = delete;
+    AlignedScratch& operator=(const AlignedScratch&) = delete;
+
     ~AlignedScratch() {
         if (ptr) ::operator delete[](ptr, std::align_val_t{64});
     }
     T* ensure(size_t n) {
+        if (n == 0) return ptr;
         if (n > cap) {
+            if (n > std::numeric_limits<size_t>::max() - 63u) throw std::bad_alloc();
             const size_t new_cap = (n + 63u) & ~size_t(63u);
-            if (ptr) ::operator delete[](ptr, std::align_val_t{64});
+            if (new_cap > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+            if (ptr) {
+                ::operator delete[](ptr, std::align_val_t{64});
+                ptr = nullptr;
+                cap = 0;
+            }
             ptr = static_cast<T*>(::operator new[](new_cap * sizeof(T), std::align_val_t{64}));
             cap = new_cap;
         }
@@ -205,23 +217,17 @@ bool tq_isa_ok(TqIsa isa) {
 }
 
 TqIsa tq_isa() {
-    static const TqIsa isa = [] {
-        const int cap = env_isa_cap();
-        if (cap >= 2 && tq_isa_ok(TqIsa::avx512)) return TqIsa::avx512;
-        if (cap >= 1 && tq_isa_ok(TqIsa::avx2)) return TqIsa::avx2;
-        return TqIsa::scalar;
-    }();
-    return isa;
+    const int cap = env_isa_cap();
+    if (cap >= 2 && tq_isa_ok(TqIsa::avx512)) return TqIsa::avx512;
+    if (cap >= 1 && tq_isa_ok(TqIsa::avx2)) return TqIsa::avx2;
+    return TqIsa::scalar;
 }
 
 bool tq_kernels_enabled() {
-    static const bool on = [] {
-        if (const char* e = std::getenv("STRATA_NO_TQ_KERNELS"); e != nullptr && std::atoi(e) != 0) return false;
-        // Every CPU runs them: the scalar kernel (baseline x86-64) where there is no AVX2.  A ggml built from upstream
-        // has no vec_dot for the trellis types to fall back to, so a CPU without AVX2 must not be sent there.
-        return true;
-    }();
-    return on;
+    if (const char* e = std::getenv("STRATA_NO_TQ_KERNELS"); e != nullptr && std::atoi(e) != 0) return false;
+    // Every CPU runs them: the scalar kernel (baseline x86-64) where there is no AVX2.  A ggml built from upstream
+    // has no vec_dot for the trellis types to fall back to, so a CPU without AVX2 must not be sent there.
+    return true;
 }
 
 const char* tq_isa_name(TqIsa isa) {
@@ -328,8 +334,9 @@ void unpack_act_avx2(const uint8_t* p, int nb, TqAct& a) {
 }  // namespace
 
 void unpack_act(const void* q8_0, int n, TqAct& a) {
-    const uint8_t* p = static_cast<const uint8_t*>(q8_0);
     const int nb = n / 32;
+    if (q8_0 == nullptr || nb <= 0) return;
+    const uint8_t* p = static_cast<const uint8_t*>(q8_0);
 #if defined(STRATA_TQ_X86) && (defined(__GNUC__) || defined(__clang__))
     if (cpu_avx512_ok()) {
         unpack_act_zen5_avx512(p, nb, a);
@@ -430,52 +437,61 @@ void rows_pair_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, 
 void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
              float* const* out, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();   // a caller bug: asked for an ISA this CPU does not have
+    if (nt <= 0 || r0 < 0 || r0 >= r1 || n <= 0) return;
     const int16_t* tab = tq_state_table_for(ggml_type);
-    const ActSet& s = unpack_all(act, n, nt);
-    if (ggml_type >= 147 && ggml_type <= 149) {   // Gyro-L pair trellis: the AVX2 pair kernel (scalar is the reference)
-        const int kb = tq_kbits(ggml_type);
-        rows_pair_on(isa, kb, w, row_bytes, n, s.ptr, nt, out, r0, r1);
-        return;
+    const int kb = tq_kbits(ggml_type);
+    const bool pair = ggml_type >= 147 && ggml_type <= 149;   // Gyro-L pair trellis: the AVX2 pair kernel (scalar is the reference)
+    for (int t0 = 0; t0 < nt; t0 += kTqMaxTokens) {
+        const int k = std::min(kTqMaxTokens, nt - t0);
+        const ActSet& s = unpack_all(act + t0, n, k);
+        if (pair) {
+            rows_pair_on(isa, kb, w, row_bytes, n, s.ptr, k, out + t0, r0, r1);
+        } else {
+            rows_on(isa, kb, tab, w, row_bytes, n, s.ptr, k, out + t0, r0, r1);
+        }
     }
-    rows_on(isa, tq_kbits(ggml_type), tab, w, row_bytes, n, s.ptr, nt, out, r0, r1);
 }
 
 void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                 const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (!tq_isa_ok(isa)) std::abort();
+    if (nt <= 0 || r0 < 0 || r0 >= r1 || n <= 0) return;
     const int16_t* tab = tq_state_table_for(ggml_type);
-    const ActSet& s = unpack_all(act, n, nt);
     static thread_local AlignedScratch<float> gbuf, ubuf;
-    const size_t nr = (size_t) r1;   // row r of token t at [t * r1 + r]
-    float* gdata = gbuf.ensure(nr * kTqMaxTokens);
-    float* udata = ubuf.ensure(nr * kTqMaxTokens);
-    float* gp[kTqMaxTokens];
-    float* up[kTqMaxTokens];
-    for (int t = 0; t < nt; ++t) {
-        gp[t] = gdata + (size_t) t * nr;
-        up[t] = udata + (size_t) t * nr;
-    }
+    const size_t nr = static_cast<size_t>(r1);   // row r of token t at [t * r1 + r]
     const int kb = tq_kbits(ggml_type);
     const bool pair = ggml_type >= 147 && ggml_type <= 149;   // Gyro-L pair trellis: its own kernels
-    auto rows = [&](const uint8_t* w, float* const* o) {
-        if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, nt, o, r0, r1);
-        else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, nt, o, r0, r1);
-    };
-    rows(blob, gp);
-    rows(blob + up_off, up);
-    for (int t = 0; t < nt; ++t) {
-        const float* gt = gp[t];
-        const float* ut = up[t];
-        float* ft = ff[t];
-        for (int r = r0; r < r1; ++r) {
+    for (int t0 = 0; t0 < nt; t0 += kTqMaxTokens) {
+        const int k = std::min(kTqMaxTokens, nt - t0);
+        const ActSet& s = unpack_all(act + t0, n, k);
+        float* gdata = gbuf.ensure(nr * static_cast<size_t>(k));
+        float* udata = ubuf.ensure(nr * static_cast<size_t>(k));
+        float* gp[kTqMaxTokens];
+        float* up[kTqMaxTokens];
+        for (int t = 0; t < k; ++t) {
+            gp[t] = gdata + static_cast<size_t>(t) * nr;
+            up[t] = udata + static_cast<size_t>(t) * nr;
+        }
+        auto rows = [&](const uint8_t* w, float* const* o) {
+            if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, k, o, r0, r1);
+            else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, k, o, r0, r1);
+        };
+        rows(blob, gp);
+        rows(blob + up_off, up);
+        for (int t = 0; t < k; ++t) {
+            const float* gt = gp[t];
+            const float* ut = up[t];
+            float* ft = ff[t0 + t];
+            for (int r = r0; r < r1; ++r) {
 #if defined(STRATA_TQ_X86)
-            if ((r & 15) == 0 && r + 16 < r1) {
-                _mm_prefetch(reinterpret_cast<const char*>(gt + r + 16), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char*>(ut + r + 16), _MM_HINT_T0);
-            }
+                if ((r & 15) == 0 && r + 16 < r1) {
+                    _mm_prefetch(reinterpret_cast<const char*>(gt + r + 16), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(ut + r + 16), _MM_HINT_T0);
+                }
 #endif
-            const float g = gt[r], u = ut[r];
-            ft[r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
+                const float g = gt[r], u = ut[r];
+                ft[r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
+            }
         }
     }
 }

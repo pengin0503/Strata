@@ -47,7 +47,9 @@ function roundNumber(value, precision = 1e9) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return 0;
   }
-  return Math.round(value * precision) / precision;
+  const safePrecision = typeof precision === 'number' && Number.isFinite(precision) && precision > 0 ? precision : 1e9;
+  const rounded = Math.round(value * safePrecision) / safePrecision;
+  return rounded === 0 ? 0 : rounded;
 }
 
 function clampUnit(value, fallback) {
@@ -88,9 +90,9 @@ function normalizeRlvrResult(raw) {
   }
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const rawScore =
-      typeof raw.rlvrScore === 'number'
+      Number.isFinite(raw.rlvrScore)
         ? raw.rlvrScore
-        : typeof raw.score === 'number'
+        : Number.isFinite(raw.score)
           ? raw.score
           : raw.passed
             ? 1.0
@@ -128,9 +130,9 @@ function normalizeJaResult(raw) {
   }
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     const rawScore =
-      typeof raw.jaScore === 'number'
+      Number.isFinite(raw.jaScore)
         ? raw.jaScore
-        : typeof raw.score === 'number'
+        : Number.isFinite(raw.score)
           ? raw.score
           : 0;
     const score = clampUnit(rawScore, 0);
@@ -146,6 +148,15 @@ function normalizeJaResult(raw) {
     };
   }
   return null;
+}
+
+function pickRecommended(scoreA, scoreB, allowSingleA = false) {
+  if (scoreA !== null && scoreB !== null) {
+    if (scoreA > scoreB) return 'A';
+    if (scoreB > scoreA) return 'B';
+    return 'tie';
+  }
+  return allowSingleA && scoreA !== null ? 'A' : null;
 }
 
 function computeBlendedScore(alpha, rlvrResult, jaResult) {
@@ -346,7 +357,8 @@ export function createRlhfTelemetryTracker() {
   function snapshot(opts) {
     const { enabled = false, pairCount = 0, maxN } = opts && typeof opts === 'object' ? opts : {};
     const isEnabled = enabled === true;
-    const safePairCount = Number.isFinite(Number(pairCount)) && Number(pairCount) >= 0 ? Math.trunc(Number(pairCount)) : 0;
+    const parsedPairCount = Number(pairCount);
+    const safePairCount = Number.isFinite(parsedPairCount) && parsedPairCount >= 0 ? Math.trunc(parsedPairCount) : 0;
     const scheduledN = computeAdaptiveN(safePairCount, { enabled: isEnabled, maxN });
     const effectiveDeltaKld = isEnabled ? kld.lastDeltaKld : 0.0;
     const kldTierBadge = formatKldTierBadge(effectiveDeltaKld, { enabled: isEnabled });
@@ -522,18 +534,7 @@ export async function orchestrateRlhfTurn(opts) {
     const scoreA = candidateA ? candidateA.blendedScore : null;
     const scoreB = candidateB ? candidateB.blendedScore : null;
     const roundedMargin = roundNumber(bonResult.margin, 1e6);
-    let recommended = null;
-    if (scoreA !== null && scoreB !== null) {
-      if (scoreA > scoreB) {
-        recommended = 'A';
-      } else if (scoreB > scoreA) {
-        recommended = 'B';
-      } else {
-        recommended = 'tie';
-      }
-    } else if (scoreA !== null) {
-      recommended = 'A';
-    }
+    const recommended = pickRecommended(scoreA, scoreB, true);
 
     const out = {
       mode: 'adaptive_bon',
@@ -632,18 +633,8 @@ export async function orchestrateRlhfTurn(opts) {
 
   const scoreA = candidateA.blendedScore;
   const scoreB = candidateB.blendedScore;
-  let recommended = null;
-  let margin = null;
-  if (scoreA !== null && scoreB !== null) {
-    margin = roundNumber(Math.abs(scoreA - scoreB), 1e6);
-    if (scoreA > scoreB) {
-      recommended = 'A';
-    } else if (scoreB > scoreA) {
-      recommended = 'B';
-    } else {
-      recommended = 'tie';
-    }
-  }
+  const recommended = pickRecommended(scoreA, scoreB, false);
+  const margin = scoreA !== null && scoreB !== null ? roundNumber(Math.abs(scoreA - scoreB), 1e6) : null;
 
   const out = {
     mode: 'ab_all_turns',

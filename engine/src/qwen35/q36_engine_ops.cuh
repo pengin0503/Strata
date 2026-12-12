@@ -59,7 +59,7 @@
         if (ckpt_n <= 0 || ckpt_bytes == 0 || warming) return;
         Sess& ss = sess[(size_t) cur];
         if (pos <= 0) return;
-        const int64_t k = pos / ckpt_every;
+        const int64_t k = pos / std::max<int64_t>(1, ckpt_every);
         if (k <= ss.ckpt_last_k) return;
         ckpt_save(ss, pos);
     }
@@ -101,18 +101,26 @@
     /// y [T][n_out] = W [n_out][n_in] (f32) x [T][n_in]: a decode batch on the warp-per-row kernel, a prompt chunk on
     /// cuBLAS's FP32 GEMM (the router and the GDN alpha / beta stay in FP32, as llama.cpp keeps them).
     void f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
+        if (T <= 0 || n_in <= 0 || n_out <= 0) return;
         if (T <= kGemmT) {
             k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
             return;
         }
-        static const bool blas_f32 = std::getenv("STRATA_Q36_BLAS_F32") != nullptr;   // the hipBLAS / cuBLAS SGEMM (A/B)
+        const bool blas_f32 = std::getenv("STRATA_Q36_BLAS_F32") != nullptr;   // the hipBLAS / cuBLAS SGEMM (A/B)
         if (!blas_f32 && n_in % 4 == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
             // RX 7800 XT (60 CUs): target 120 blocks (2 blocks/CU) for balanced split-K occupancy; deterministic fixed-order sum
+            constexpr int kTargetBlocks = 120;
+#else
+            // CUDA sm_86 (RTX 3060, 28 SMs * 4 blocks/SM): balanced split-K occupancy
+            constexpr int kTargetBlocks = 112;
+#endif
             const int tm = n_out > 64 ? 4 : 1;
             const int gx = (n_out + 63) / 64, gy = (T + 16 * tm - 1) / (16 * tm);
             const int gxy = std::max(1, gx * gy);
-            const int want = std::max(1, std::min(kSplitK, (120 + gxy - 1) / gxy));
-            const int kz = (n_in / want + 15) / 16 * 16;
+            const bool can_split = sk_part != nullptr && (int64_t) n_out <= m->g.n_expert + 1;
+            const int want = can_split ? std::max(1, std::min(kSplitK, (kTargetBlocks + gxy - 1) / gxy)) : 1;
+            const int kz = std::max(16, (((n_in + want - 1) / want) + 15) / 16 * 16);
             const int splits = (n_in + kz - 1) / kz;
             float* dst = splits > 1 ? sk_part : out;
             if (tm == 4) k_sgemm_nt<4><<<dim3(gx, gy, splits), 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, kz);
@@ -146,8 +154,16 @@
     bool fast_k = !q36_env_old_kernels();
     bool verify_k = q36_env_verify();
     float* vbuf = nullptr;                       // verify scratch
+    size_t vbuf_cap = 0;
     long long v_calls = 0, v_bad = 0;
     std::map<std::string, long long> v_by;   // mismatches per check
+    void ensure_vbuf(size_t need_floats) {
+        const size_t want = std::max<size_t>(need_floats, (size_t) 8 * 16384);
+        if (vbuf != nullptr && vbuf_cap >= want) return;
+        if (vbuf != nullptr) { cudaFree(vbuf); vbuf = nullptr; vbuf_cap = 0; }
+        CK(cudaMalloc((void**) &vbuf, want * sizeof(float)));
+        vbuf_cap = want;
+    }
     void verify_cmp(const char* what, const float* a, const float* b, size_t n, const std::string& tag = "") {
         CK(cudaStreamSynchronize(st));
         thread_local std::vector<float> ha, hb;
@@ -160,9 +176,13 @@
             ++v_bad;
             size_t i = 0;
             while (i < n && std::memcmp(&ha[i], &hb[i], 4) == 0) ++i;
-            if (++v_by[what] <= 3)
+            if (++v_by[what] <= 3) {
+                uint32_t ba = 0, bb = 0;
+                std::memcpy(&ba, &ha[i], sizeof(ba));
+                std::memcpy(&bb, &hb[i], sizeof(bb));
                 std::fprintf(stderr, "strata-q36 VERIFY MISMATCH %s%s: first at %zu of %zu: new %g old %g (bits %08x %08x)\n", what,
-                             tag.c_str(), i, n, (double) ha[i], (double) hb[i], *(unsigned*) &ha[i], *(unsigned*) &hb[i]);
+                             tag.c_str(), i, n, (double) ha[i], (double) hb[i], (unsigned) ba, (unsigned) bb);
+            }
         }
     }
     /// A Q8_0 matrix that is not on the packed decode kernel (the shared expert, attention k / v: fewer than 2048
@@ -184,7 +204,7 @@
         switch (T) { Q36_Q8(1) Q36_Q8(2) Q36_Q8(3) Q36_Q8(4) Q36_Q8(5) Q36_Q8(6) Q36_Q8(7) Q36_Q8(8) }
 #undef Q36_Q8
         if (verify_k) {
-            if (!vbuf) CK(cudaMalloc((void**) &vbuf, (size_t) 8 * 16384 * 4));
+            ensure_vbuf((size_t) T * (size_t) w.n_out);
             const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
             for (int c0 = 0; c0 < T; c0 += 8) {
                 const int nc = std::min(8, T - c0);
@@ -200,14 +220,21 @@
     // already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
     void* vq = nullptr;
+    size_t vq_cap = 0;
+    void ensure_vq(size_t need_bytes) {
+        if (vq != nullptr && vq_cap >= need_bytes) return;
+        if (vq != nullptr) { cudaFree(vq); vq = nullptr; vq_cap = 0; }
+        CK(cudaMalloc(&vq, need_bytes));
+        vq_cap = need_bytes;
+    }
     void verify_q8(const char* what, const float* hsrc, int T, const std::string& tag) {
         const int N = (int) m->g.n_embd;
         const size_t qb = K::native_q8_1_bytes(N, 1);
-        if (!vq) CK(cudaMalloc(&vq, qb * 8));
+        ensure_vq(qb * (size_t) std::max(8, T));
         K::native_quantize_q8_1(hsrc, vq, N * T, 1, st);
         const long long before = v_bad;
         verify_cmp(what, (const float*) xq, (const float*) vq, qb * (size_t) T / 4, tag);
-        static const bool vdebug = std::getenv("STRATA_Q36_VDEBUG") != nullptr;
+        const bool vdebug = std::getenv("STRATA_Q36_VDEBUG") != nullptr;
         if (v_bad != before && vdebug && v_by[what] <= 2) {   // a mismatching block, on the host
             std::vector<uint8_t> a(qb * (size_t) T), b(qb * (size_t) T);
             std::vector<float> hv((size_t) N * T);
@@ -250,10 +277,7 @@
         xq_post = false;
         if (fast_k && T <= kGemmT) {
             if (verify_k) {
-                if (!vx_) {
-                    CK(cudaMalloc((void**) &vx_, (size_t) 8 * 2048 * 4));
-                    CK(cudaMalloc((void**) &vh_, (size_t) 8 * 2048 * 4));
-                }
+                ensure_vx((size_t) T * (size_t) N);
                 CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
                 k_add_rms<<<T, kThreads, 0, st>>>(vx_, y, L.post_norm, vh_, N, m->eps);
             }
@@ -288,8 +312,8 @@
         switch (T) { Q36_SH(1) Q36_SH(2) Q36_SH(3) Q36_SH(4) }
 #undef Q36_SH
         if (verify_k) {
-            if (!vbuf) CK(cudaMalloc((void**) &vbuf, (size_t) 8 * 16384 * 4));
-            if (!vq) CK(cudaMalloc(&vq, K::native_q8_1_bytes(m->g.n_embd, 1) * 8));
+            ensure_vbuf((size_t) 16 * (size_t) FS);
+            ensure_vq(K::native_q8_1_bytes(std::max<int>((int) m->g.n_embd, FS), 1) * 8u);
             float* vg = vbuf;
             float* vu = vbuf + (size_t) 8 * FS;
             mmq_ref(a, xq, vg, T);
@@ -333,7 +357,7 @@
         CK(cudaMemcpy(&nn, n_groups, 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(&no, o_ng, 4, cudaMemcpyDeviceToHost));
         ++v_calls;
-        bool bad = nn != no;
+        bool bad = nn != no || nn < 0 || nn > 64;
         if (!bad) {
             thread_local std::vector<unsigned long long> a, b;
             thread_local std::vector<int32_t> sa, sb, da, db, ta, tb;
@@ -345,14 +369,18 @@
             CK(cudaMemcpy(sa.data(), grp_start, ((size_t) nn + 1) * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(sb.data(), o_start, ((size_t) nn + 1) * 4, cudaMemcpyDeviceToHost));
             const int tot = sa[(size_t) nn];
-            CK(cudaMemcpy(da.data(), ent_dst, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(db.data(), o_dst, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(ta.data(), ent_tok, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(tb.data(), o_tok, (size_t) tot * 4, cudaMemcpyDeviceToHost));
-            bad = std::memcmp(a.data(), b.data(), (size_t) nn * 8) != 0 ||
-                  std::memcmp(sa.data(), sb.data(), ((size_t) nn + 1) * 4) != 0 ||
-                  std::memcmp(da.data(), db.data(), (size_t) tot * 4) != 0 ||
-                  std::memcmp(ta.data(), tb.data(), (size_t) tot * 4) != 0;
+            if (tot < 0 || tot > 64) {
+                bad = true;
+            } else {
+                CK(cudaMemcpy(da.data(), ent_dst, (size_t) tot * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(db.data(), o_dst, (size_t) tot * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(ta.data(), ent_tok, (size_t) tot * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(tb.data(), o_tok, (size_t) tot * 4, cudaMemcpyDeviceToHost));
+                bad = std::memcmp(a.data(), b.data(), (size_t) nn * 8) != 0 ||
+                      std::memcmp(sa.data(), sb.data(), ((size_t) nn + 1) * 4) != 0 ||
+                      std::memcmp(da.data(), db.data(), (size_t) tot * 4) != 0 ||
+                      std::memcmp(ta.data(), tb.data(), (size_t) tot * 4) != 0;
+            }
         }
         if (bad) {
             ++v_bad;
@@ -375,7 +403,7 @@
         grouped_by_route = true;
         if (verify_k) {
             // the old top-k into scratch, the ids / weights compared, then the old grouping of the new ids
-            if (!vbuf) CK(cudaMalloc((void**) &vbuf, (size_t) 8 * 16384 * 4));
+            ensure_vbuf((size_t) 8 * 16384);
             int32_t* vid = (int32_t*) (vbuf + 8 * 8192);
             float* vw = vbuf + 8 * 8192 + 64;
             K::native_router_topk(logits_r, vid, vw, 256, Kp, T, st);
@@ -406,15 +434,23 @@
     }
     void* vgrp = nullptr;
     float *vx_ = nullptr, *vh_ = nullptr;
+    size_t vx_cap = 0;
+    void ensure_vx(size_t need_floats) {
+        const size_t want = std::max<size_t>(need_floats, (size_t) 8 * 2048);
+        if (vx_ != nullptr && vh_ != nullptr && vx_cap >= want) return;
+        if (vx_ != nullptr) { cudaFree(vx_); vx_ = nullptr; }
+        if (vh_ != nullptr) { cudaFree(vh_); vh_ = nullptr; }
+        vx_cap = 0;
+        CK(cudaMalloc((void**) &vx_, want * sizeof(float)));
+        CK(cudaMalloc((void**) &vh_, want * sizeof(float)));
+        vx_cap = want;
+    }
     /// The MoE block's end (k_moe_out) for T rows.
     void moe_end(int T, const int32_t* prow, const float* shared, const float* sgate, const float* wn, float* hout, int sgs = 1) {
         const int N = (int) m->g.n_embd, Kp = (int) m->top_k;
         const bool small = fast_k && T <= 8 && N <= 2048 && N % 256 == 0 && Kp <= 15;
         if (small && verify_k) {
-            if (!vx_) {
-                CK(cudaMalloc((void**) &vx_, (size_t) 8 * 2048 * 4));
-                CK(cudaMalloc((void**) &vh_, (size_t) 8 * 2048 * 4));
-            }
+            ensure_vx((size_t) T * (size_t) N);
             CK(cudaMemcpyAsync(vx_, x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, st));
             k_moe_out<<<T, kThreads, 0, st>>>(vx_, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, vh_, N, m->eps);
         }

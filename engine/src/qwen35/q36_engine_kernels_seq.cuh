@@ -1,15 +1,22 @@
 // Included by q36_engine.cu inside anonymous namespace (after q36_engine_kernels_attn.cuh).
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) exclusive sequence, routing, and GDN kernels.
+// Dual-backend sequence, routing, and GDN kernels: RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) + CUDA (sm_86+).
 
 /// The routed entries (T tokens x K picks, entry e = t * K + k) grouped per expert, on the device: one group per
 /// expert used (ascending id), its blob address, its entries in entry order.  One block.
-__global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* ids, int n_ent, int K_, int n_expert, const uint8_t* blobs, unsigned long long blob,
-                        unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
-                        int32_t* ent_tok) {
+__global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* __restrict__ ids, int n_ent, int K_, int n_expert, const uint8_t* __restrict__ blobs, unsigned long long blob,
+                        unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst,
+                        int32_t* __restrict__ ent_tok) {
     __shared__ int cnt[512], off[512];
+    if (n_expert <= 0 || n_expert > 512 || K_ <= 0) {
+        if (threadIdx.x == 0) { grp_start[0] = 0; *n_groups = 0; }
+        return;
+    }
     for (int x = threadIdx.x; x < n_expert; x += blockDim.x) cnt[x] = 0;
     q36_lds_barrier();
-    for (int e = threadIdx.x; e < n_ent; e += blockDim.x) atomicAdd(&cnt[ids[e]], 1);
+    for (int e = threadIdx.x; e < n_ent; e += blockDim.x) {
+        const int ex = ids[e];
+        if (ex >= 0 && ex < n_expert) atomicAdd(&cnt[ex], 1);
+    }
     q36_lds_barrier();
     if (threadIdx.x == 0) {
         int g = 0, pos = 0;
@@ -24,7 +31,9 @@ __global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* ids, int n
         grp_start[g] = pos;
         *n_groups = g;
         for (int e = 0; e < n_ent; ++e) {
-            const int p = off[ids[e]]++;
+            const int ex = ids[e];
+            if (ex < 0 || ex >= n_expert) continue;
+            const int p = off[ex]++;
             ent_dst[p] = e;
             ent_tok[p] = e / K_;
         }
@@ -32,14 +41,20 @@ __global__ void __launch_bounds__(kThreads, 2) k_group(const int32_t* ids, int n
 }
 /// k_group for the hybrid mode: only the entries whose expert has a VRAM slot (slot_of[x] >= 0) are grouped, each
 /// group's blob at blobs + slot * blob; the others are the CPU pool's (their rows come from k_merge_cpu).  One block.
-__global__ void __launch_bounds__(kThreads, 2) k_group_hy(const int32_t* ids, int n_ent, int K_, int n_expert, const int32_t* slot_of,
-                           const uint8_t* blobs, unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start,
-                           int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok) {
+__global__ void __launch_bounds__(kThreads, 2) k_group_hy(const int32_t* __restrict__ ids, int n_ent, int K_, int n_expert, const int32_t* __restrict__ slot_of,
+                           const uint8_t* __restrict__ blobs, unsigned long long blob, unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start,
+                           int32_t* __restrict__ n_groups, int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
     __shared__ int cnt[512], off[512];
+    if (n_expert <= 0 || n_expert > 512 || K_ <= 0) {
+        if (threadIdx.x == 0) { grp_start[0] = 0; *n_groups = 0; }
+        return;
+    }
     for (int x = threadIdx.x; x < n_expert; x += blockDim.x) cnt[x] = 0;
     q36_lds_barrier();
-    for (int e = threadIdx.x; e < n_ent; e += blockDim.x)
-        if (slot_of[ids[e]] >= 0) atomicAdd(&cnt[ids[e]], 1);
+    for (int e = threadIdx.x; e < n_ent; e += blockDim.x) {
+        const int ex = ids[e];
+        if (ex >= 0 && ex < n_expert && slot_of[ex] >= 0) atomicAdd(&cnt[ex], 1);
+    }
     q36_lds_barrier();
     if (threadIdx.x == 0) {
         int g = 0, pos = 0;
@@ -54,20 +69,21 @@ __global__ void __launch_bounds__(kThreads, 2) k_group_hy(const int32_t* ids, in
         grp_start[g] = pos;
         *n_groups = g;
         for (int e = 0; e < n_ent; ++e) {
-            if (slot_of[ids[e]] < 0) continue;
-            const int p = off[ids[e]]++;
+            const int ex = ids[e];
+            if (ex < 0 || ex >= n_expert || slot_of[ex] < 0) continue;
+            const int p = off[ex]++;
             ent_dst[p] = e;
             ent_tok[p] = e / K_;
         }
     }
 }
 /// The CPU pool's expert rows into the entries' rows: parts[e] = cpu[e] where miss[e].  grid (n_ent), block 256.
-__global__ void __launch_bounds__(kThreads, 4) k_merge_cpu(float* parts, const float* cpu, const int32_t* miss, int n) {
+__global__ void __launch_bounds__(kThreads, 4) k_merge_cpu(float* __restrict__ parts, const float* __restrict__ cpu, const int32_t* __restrict__ miss, int n) {
     const int e = blockIdx.x;
     if (!miss[e]) return;
     float* dst = parts + (size_t) e * n;
     const float* src = cpu + (size_t) e * n;
-    if ((n & 3) == 0) {
+    if ((n & 3) == 0 && (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u)) {
         float4* dst4 = reinterpret_cast<float4*>(dst);
         const float4* src4 = reinterpret_cast<const float4*>(src);
         const int n4 = n >> 2;
@@ -78,7 +94,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_merge_cpu(float* parts, const f
 }
 /// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
 /// [kvh][P][HD] halves.  grid1(HKV * P * HD).
-__global__ void __launch_bounds__(kThreads, 4) k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
+__global__ void __launch_bounds__(kThreads, 4) k_kv_f16(const float* __restrict__ kc, const float* __restrict__ vc, __half* __restrict__ k16, __half* __restrict__ v16, int ctx, int P, int HD, int HKV) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
@@ -89,8 +105,8 @@ __global__ void __launch_bounds__(kThreads, 4) k_kv_f16(const float* kc, const f
 }
 /// k_kv_f16's source with the cache in INT8 (--kv int8): compact [kvh][P][HD] halves, dequantised on the way (the
 /// prompt attention keeps its FP16 operands, so only this copy knows the width).
-__global__ void __launch_bounds__(kThreads, 4) k_kv_i8_f16(const int8_t* kc, const int8_t* vc, const float* ksc, const float* vsc, __half* k16,
-                            __half* v16, int ctx, int P, int HD, int HKV) {
+__global__ void __launch_bounds__(kThreads, 4) k_kv_i8_f16(const int8_t* __restrict__ kc, const int8_t* __restrict__ vc, const float* __restrict__ ksc, const float* __restrict__ vsc, __half* __restrict__ k16,
+                            __half* __restrict__ v16, int ctx, int P, int HD, int HKV) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
@@ -101,12 +117,12 @@ __global__ void __launch_bounds__(kThreads, 4) k_kv_i8_f16(const int8_t* kc, con
     v16[i] = __float2half((float) vc[src] * vsc[sl]);
 }
 /// k_kv_f16's source with the cache in 4 bits (--kv fp4): compact [kvh][P][HD] halves, dequantised on the way.
-__global__ void __launch_bounds__(256, 2) k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc, __half* k16,
-                            __half* v16, int ctx, int P, int HD, int HKV) {
+__global__ void __launch_bounds__(256, 2) k_kv_q4_f16(const int8_t* __restrict__ kc, const int8_t* __restrict__ vc, const __half* __restrict__ ksc, const __half* __restrict__ vsc, __half* __restrict__ k16,
+                            __half* __restrict__ v16, int ctx, int P, int HD, int HKV) {
     // one block per (KV head, cell): the codes are dequantised into shared, rotated back out of the Hadamard basis
     // the store put them in, and written out.  The prompt path's GEMMs then see plain unrotated operands.
     __shared__ float kb[256], vb[256];
-    if (HD != 256) return;                       // the rotation is 256 points (the q36 geometry's head_dim)
+    if (HD != 256 || P <= 0 || HKV <= 0 || (int64_t) blockIdx.x >= (int64_t) HKV * (int64_t) P) return;   // the rotation is 256 points (the q36 geometry's head_dim)
     const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
     const int d = (int) threadIdx.x;
     const size_t src = ((size_t) kvh * ctx + (size_t) cell) * (size_t) HD;
@@ -126,7 +142,7 @@ __global__ void __launch_bounds__(256, 2) k_kv_q4_f16(const int8_t* kc, const in
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
-__global__ void __launch_bounds__(kThreads, 4) k_attn_softmax16(const float* S, __half* S16, int ld, int T, int P, int pos0, float scale) {
+__global__ void __launch_bounds__(kThreads, 4) k_attn_softmax16(const float* __restrict__ S, __half* __restrict__ S16, int ld, int T, int P, int pos0, float scale) {
     __shared__ float sh[kThreads / 32];
     const int t = blockIdx.x, h = blockIdx.y;
     const float* row = S + ((size_t) h * T + t) * ld;
@@ -135,27 +151,31 @@ __global__ void __launch_bounds__(kThreads, 4) k_attn_softmax16(const float* S, 
     float mx = -INFINITY;
     for (int p = threadIdx.x; p < n; p += blockDim.x) mx = fmaxf(mx, row[p] * scale);
     mx = block_max(mx, sh);
+    const bool valid_mx = isfinite(mx);
     float sum = 0.f;
-    for (int p = threadIdx.x; p < n; p += blockDim.x) sum += expf(row[p] * scale - mx);
+    if (valid_mx) {
+        for (int p = threadIdx.x; p < n; p += blockDim.x) sum += expf(row[p] * scale - mx);
+    }
     sum = block_sum(sum, sh);
-    const float inv = 1.0f / sum;
-    for (int p = threadIdx.x; p < P; p += blockDim.x) out[p] = __float2half(p < n ? expf(row[p] * scale - mx) * inv : 0.f);
+    const float inv = (valid_mx && sum > 0.f && isfinite(sum)) ? (1.0f / sum) : 0.f;
+    for (int p = threadIdx.x; p < P; p += blockDim.x)
+        out[p] = __float2half((p < n && inv > 0.f) ? expf(row[p] * scale - mx) * inv : 0.f);
 }
 /// att *= sigmoid(gate) (the attention output gate), n values.
-__global__ void __launch_bounds__(kThreads, 4) k_gate_mul(float* att, const float* gate, int64_t n) {
+__global__ void __launch_bounds__(kThreads, 4) k_gate_mul(float* __restrict__ att, const float* __restrict__ gate, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) att[i] *= sigm(gate[i]);
 }
 
 /// Picture rows over the embeddings of a chunk: x[r] = img[map[r]] for the rows with map[r] >= 0 (the rows of a picture's
 /// <|image_pad|> cells).  grid (T), block 256.
-__global__ void __launch_bounds__(kThreads, 4) k_put_rows(float* x, const float* img, const int32_t* map, int n) {
+__global__ void __launch_bounds__(kThreads, 4) k_put_rows(float* __restrict__ x, const float* __restrict__ img, const int32_t* __restrict__ map, int n) {
     const int r = blockIdx.x;
     const int m = map[r];
     if (m < 0) return;
     float* dst = x + (size_t) r * n;
     const float* src = img + (size_t) m * n;
-    if ((n & 3) == 0) {
+    if ((n & 3) == 0 && (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u)) {
         float4* dst4 = reinterpret_cast<float4*>(dst);
         const float4* src4 = reinterpret_cast<const float4*>(src);
         const int n4 = n >> 2;
@@ -187,24 +207,38 @@ __global__ void __launch_bounds__(32, 1) k_route_scan(const int32_t* cnt, int n_
 __global__ void __launch_bounds__(kThreads, 4) k_route_scatter(const int32_t* ids, int n_ent, int K_, int32_t* cur, int32_t* dst, int32_t* src,
                                 int32_t* inv) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= n_ent) return;
+    if (e >= n_ent || K_ <= 0) return;
     const int r = atomicAdd(&cur[ids[e]], 1);
     dst[r] = e;
     src[r] = e / K_;
     inv[e] = r;   // entry e's sorted row: where its down product lands
 }
 
-// Pure Wave32 DPP argmax pair butterfly step (preserves lowest-id tie-break).
-__device__ __forceinline__ void q36_argmax_step_dpp(float& v, int& id, int ctrl) {
-    const float ov = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), ctrl, 0xF, 0xF, false));
-    const int oi = __builtin_amdgcn_mov_dpp(id, ctrl, 0xF, 0xF, false);
+// Dual-backend argmax butterfly step (preserves lowest-id tie-break): RDNA3 Wave32 DPP/permlanex16 + CUDA __shfl_xor_sync.
+template <int O>
+__device__ __forceinline__ void q36_argmax_xor(float& v, int& id) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    const int vi = __float_as_int(v);
+    float ov;
+    int oi;
+    if constexpr (O == 16) {
+        ov = __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
+        oi = __builtin_amdgcn_permlanex16(id, id, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        ov = __int_as_float(__builtin_amdgcn_mov_dpp(vi, 0x160 | O, 0xF, 0xF, false));
+        oi = __builtin_amdgcn_mov_dpp(id, 0x160 | O, 0xF, 0xF, false);
+    }
+#else
+    const float ov = __shfl_xor_sync(kQ36WarpMask, v, O);
+    const int oi = __shfl_xor_sync(kQ36WarpMask, id, O);
+#endif
     if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
 }
 
 /// The greedy pick of one logits row: out = argmax (lowest id on ties).  Stage 1: `gridDim.x` blocks each write the
 /// best of their stride into (pv, pi); stage 2 (one block, n = the stage-1 block count) reads those.
-/// RX 7800 XT Wave32 DPP reduction: 5 in-register DPP ops + 1 lgkmcnt(0) LDS barrier (8-wave merge in wave 0).
-__global__ void __launch_bounds__(kThreads, 4) k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t* pi, bool stage2) {
+/// RX 7800 XT Wave32 DPP reduction / CUDA warp-shuffle reduction + 1 LDS barrier (8-wave merge in wave 0).
+__global__ void __launch_bounds__(kThreads, 4) k_argmax(const float* __restrict__ x, int n, int32_t* __restrict__ out, float* __restrict__ pv, int32_t* __restrict__ pi, bool stage2) {
     __shared__ float bv[kThreads / 32];
     __shared__ int bi[kThreads / 32];
     // row blockIdx.y: its logits (stage 1, n = the vocabulary) and its kArgBlocks partials
@@ -219,19 +253,13 @@ __global__ void __launch_bounds__(kThreads, 4) k_argmax(const float* x, int n, i
             if (pv[i] > v || (pv[i] == v && pi[i] < id)) { v = pv[i]; id = pi[i]; }
     } else {
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-            if (x[i] > v) { v = x[i]; id = i; }
+            if (x[i] > v || (x[i] == v && i < id)) { v = x[i]; id = i; }
     }
-    // Intra-wave Wave32 DPP argmax reduction (permlanex16 + row_xmask 8/4/2/1)
-    {
-        const int vi = __float_as_int(v);
-        const float ov = __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
-        const int oi = __builtin_amdgcn_permlanex16(id, id, 0x76543210u, 0xfedcba98u, false, false);
-        if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
-    }
-    q36_argmax_step_dpp(v, id, 0x168);
-    q36_argmax_step_dpp(v, id, 0x164);
-    q36_argmax_step_dpp(v, id, 0x162);
-    q36_argmax_step_dpp(v, id, 0x161);
+    q36_argmax_xor<16>(v, id);
+    q36_argmax_xor<8>(v, id);
+    q36_argmax_xor<4>(v, id);
+    q36_argmax_xor<2>(v, id);
+    q36_argmax_xor<1>(v, id);
     const int lane = threadIdx.x & 31;
     const int wave = threadIdx.x >> 5;
     if (lane == 0) {
@@ -243,11 +271,11 @@ __global__ void __launch_bounds__(kThreads, 4) k_argmax(const float* x, int n, i
         const int nwaves = blockDim.x >> 5;
         v = lane < nwaves ? bv[lane] : -INFINITY;
         id = lane < nwaves ? bi[lane] : 0x7fffffff;
-        q36_argmax_step_dpp(v, id, 0x164);
-        q36_argmax_step_dpp(v, id, 0x162);
-        q36_argmax_step_dpp(v, id, 0x161);
+        q36_argmax_xor<4>(v, id);
+        q36_argmax_xor<2>(v, id);
+        q36_argmax_xor<1>(v, id);
         if (lane == 0) {
-            if (stage2) *out = id;
+            if (stage2) *out = (id == 0x7fffffff && n > 0) ? 0 : id;
             else { pv[blockIdx.x] = v; pi[blockIdx.x] = id; }
         }
     }
@@ -304,7 +332,7 @@ __global__ void __launch_bounds__(256, 2) k_sgemm_nt(const float* __restrict__ W
 }
 
 /// out[i] = the sum of the split-K partials part[z][i] in order (deterministic), n values each.
-__global__ void __launch_bounds__(kThreads, 4) k_sum_splits(const float* part, float* out, int64_t n, int splits) {
+__global__ void __launch_bounds__(kThreads, 4) k_sum_splits(const float* __restrict__ part, float* __restrict__ out, int64_t n, int splits) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float a = 0.f;
@@ -313,7 +341,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_sum_splits(const float* part, f
 }
 
 /// x f32 -> FP16 bits (the prompt GEMMs' activations).
-__global__ void __launch_bounds__(kThreads, 4) k_to_f16(const float* x, __half* y, int64_t n) {
+__global__ void __launch_bounds__(kThreads, 4) k_to_f16(const float* __restrict__ x, __half* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
 }
@@ -334,6 +362,7 @@ __global__ void __launch_bounds__(128, 4) k_conv_seq(float* hist, const float* q
         qkv += (size_t) r0 * C;
         h += (size_t) r0 * C;
     }
+    if ((int) blockIdx.x * 128 >= C) return;
     const int c = blockIdx.x * 128 + threadIdx.x;
     float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
     // TILE mode (a prompt chunk: grid y > 1, no batch tables): the tiles of kConvTile tokens run side by side.  A tile's history
@@ -343,21 +372,20 @@ __global__ void __launch_bounds__(128, 4) k_conv_seq(float* hist, const float* q
     const bool tiled = hist_tab == nullptr && gridDim.y > 1;
     if (tiled) {
         t_first = (int) blockIdx.y * kConvTile;
+        if (t_first >= T) return;
         t_end = min(T, t_first + kConvTile);
+        const float old3[3] = {v0, v1, v2};
         if (t_first == 0 && write) {
-            const float o0 = v0, o1 = v1, o2 = v2;
-            const float old3[3] = {o0, o1, o2};
             for (int k = 0; k < 3; ++k) {
                 const int idx = T - 3 + k;
                 hist[c * 3 + k] = idx >= 0 ? qkv[(size_t) idx * C + c] : old3[idx + 3];
             }
         }
         if (t_first > 0) {
-            v0 = qkv[(size_t) (t_first - 3) * C + c];
-            v1 = qkv[(size_t) (t_first - 2) * C + c];
+            v0 = (t_first >= 3) ? qkv[(size_t) (t_first - 3) * C + c] : old3[t_first];
+            v1 = (t_first >= 2) ? qkv[(size_t) (t_first - 2) * C + c] : old3[t_first + 1];
             v2 = qkv[(size_t) (t_first - 1) * C + c];
         }
-        if (t_first >= T) return;
     }
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     const bool qk = (int) blockIdx.x < qk_heads;
@@ -438,7 +466,8 @@ __global__ void __launch_bounds__(512, 1) k_gdn_seq(float* state, const float* h
         q36_lds_barrier();
         float oc = 0.0f;
         if (rg == 0) {
-            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+            constexpr float kInvSqrtS = 0.08838834764831845f;   // 1 / sqrt(128)
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * kInvSqrtS;
             const float sq_part = q36_warp_sum_f32(oc * oc);
             if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
         }
@@ -494,10 +523,11 @@ __global__ void __launch_bounds__(512, 1) k_gdn_seq_cols(float* state, const flo
         if (t + 1 < T) load(t + 1);
         q36_lds_barrier();
         if (t > 0 && rg == 0) {   // token t - 1's output
+            constexpr float kInvSqrtS = 0.08838834764831845f;   // 1 / sqrt(128)
             float oc = 0.0f;
 #pragma unroll
             for (int i = 0; i < RG; ++i) oc += red_o[i][cl];
-            o_raw[(size_t) (t - 1) * h_v * S + head * S + col] = oc * rsqrtf((float) S);
+            o_raw[(size_t) (t - 1) * h_v * S + head * S + col] = oc * kInvSqrtS;
         }
         const float g = __expf(gcur);
         float kv = 0.0f;
@@ -519,17 +549,18 @@ __global__ void __launch_bounds__(512, 1) k_gdn_seq_cols(float* state, const flo
     }
     q36_lds_barrier();
     if (T > 0 && rg == 0) {   // the last token's output
+        constexpr float kInvSqrtS = 0.08838834764831845f;   // 1 / sqrt(128)
         float oc = 0.0f;
 #pragma unroll
         for (int i = 0; i < RG; ++i) oc += red_o[i][cl];
-        o_raw[(size_t) (T - 1) * h_v * S + head * S + col] = oc * rsqrtf((float) S);
+        o_raw[(size_t) (T - 1) * h_v * S + head * S + col] = oc * kInvSqrtS;
     }
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * row_stride] = sv[r];
 }
 /// y = rms(o) * gamma * SiLU(z) per (token, V head): grid (HV, T), block 128.
-__global__ void __launch_bounds__(128, 4) k_gdn_norm(const float* o_raw, const float* z, const float* gamma, float eps,
-                                                  float* y, int h_v) {
+__global__ void __launch_bounds__(128, 4) k_gdn_norm(const float* __restrict__ o_raw, const float* __restrict__ z, const float* __restrict__ gamma, float eps,
+                                                  float* __restrict__ y, int h_v) {
     __shared__ float part[4];
     const size_t i = ((size_t) blockIdx.y * h_v + blockIdx.x) * 128 + threadIdx.x;
     const float oc = o_raw[i];

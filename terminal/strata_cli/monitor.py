@@ -551,9 +551,9 @@ class MonitorApp(App):
             return
         matches = [i for i, (kind, row) in enumerate(rows)
                    if self._identity(kind, row) == self.selected_identity]
-        if len(matches) > 1 and self.selected_identity[0] == "device" and self.selected_device_key is not None:
+        if matches and self.selected_identity[0] == "device" and self.selected_device_key is not None:
             narrowed = [i for i in matches if self._device_qualifier(rows[i][1]) == self.selected_device_key]
-            if len(narrowed) == 1:
+            if narrowed or len(matches) > 1 or any(self._device_qualifier(rows[i][1]) is not None for i in matches):
                 matches = narrowed
         if not matches and self.view == 2 and self.selected_identity[0] in ("live", "recent"):
             # A live request can finish between polls. Follow its unique ID into recent history.

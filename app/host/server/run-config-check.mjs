@@ -30,6 +30,7 @@ export const KNOWN_KEYS = new Set([
 
 const NATIVE_FIELD_MAP = new Map(NATIVE_FIELDS.map(f => [f.id, f]));
 const MANAGED_ARGS = new Set(['--host', '--port', '--api-key']);
+const MANAGED_ARG_PREFIXES = [...MANAGED_ARGS].map(f => `${f}=`);
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
 const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
@@ -40,6 +41,7 @@ const TRUTHY_ENV_RE = /^(?:1|true|on|yes)$/i;
 const SAFE_CAP_KEYS = new Set(['elastic_mib', 'vram_segment_mib']);
 
 function distance(a, b) {
+  if (a.length < b.length) [a, b] = [b, a];
   const row = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {
     let prev = row[0]; row[0] = i;
@@ -49,14 +51,16 @@ function distance(a, b) {
 }
 /** The real key a mistyped one most likely meant, or null. */
 export function nearestKey(key, known = KNOWN_KEYS) {
-  if (typeof key !== 'string' || !key || key.length > 128) return null;
+  if (typeof key !== 'string' || !key || key.length > 128 || !known) return null;
+  const maxDist = Math.max(2, Math.floor(key.length / 4));
   let best = null, score = Infinity;
   const lower = key.toLowerCase().replace(/[-\s]/g, '_');
   for (const candidate of known) {
+    if (Math.abs(lower.length - candidate.length) > Math.min(maxDist, score)) continue;
     const d = lower === candidate ? 0 : distance(lower, candidate);
-    if (d < score) { score = d; best = candidate; }
+    if (d < score) { score = d; best = candidate; if (score === 0) break; }
   }
-  return score <= Math.max(2, Math.floor(key.length / 4)) ? best : null;
+  return score <= maxDist ? best : null;
 }
 
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -110,14 +114,14 @@ export function checkRx7800XtWin11Env(env) {
 
 function validateRunConfig(text, opts) {
   const { known = KNOWN_KEYS, hardware = null } = opts && typeof opts === 'object' ? opts : {};
-  text = String(text ?? '');
+  const clean = stripBom(String(text ?? ''));
   const issues = [];
-  const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(text, key) : null, params, message });
+  const add = (level, code, key, params, message) => issues.push({ level, code, key, line: key ? lineOf(clean, key) : null, params, message });
   let config;
-  try { config = JSON.parse(stripBom(text)); }
+  try { config = JSON.parse(clean); }
   catch (e) {
     const position = /position (\d+)/.exec(e.message ?? '');
-    const line = position ? lineAt(text, Number(position[1])) : null;
+    const line = position ? lineAt(clean, Number(position[1])) : null;
     issues.push({
       level: 'error', code: 'json', key: null, line, params: { line: line ?? 0 },
       message: `The settings file is not valid JSON${line ? `; look near line ${line}` : ''}. Check for a missing comma between two entries, a comma after the last entry, or a missing quote.`,
@@ -138,7 +142,7 @@ function validateRunConfig(text, opts) {
     if (value === null) continue;
     if (key === 'args') {
       if (!Array.isArray(value) || value.some(v => typeof v !== 'string' || v.includes('\0'))) add('error', 'args-type', key, {}, '"args" must be a list of quoted text entries, for example ["--ple-io", "mmap"]. Numbers need quotes too.');
-      else if (value.some(v => MANAGED_ARGS.has(v) || [...MANAGED_ARGS].some(f => v.startsWith(`${f}=`)))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
+      else if (value.some(v => MANAGED_ARGS.has(v) || MANAGED_ARG_PREFIXES.some(p => v.startsWith(p)))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
     } else if (key === 'env') {
       if (!value || typeof value !== 'object' || Array.isArray(value)) add('error', 'env-type', key, {}, '"env" must be an object of names with quoted text values, for example { "STRATA_X": "1" }.');
       else {
@@ -167,7 +171,7 @@ function validateRunConfig(text, opts) {
       else if (f.type === 'string' && (typeof value !== 'string' || value.length > 256 || value.includes('\0'))) add('error', 'text', key, { key }, `"${key}" must be text of at most 256 characters.`);
       else if (f.type === 'array') {
         const list = typeof value === 'string' ? value.split(',').map(v => v.trim()).filter(Boolean) : value;
-        if (!Array.isArray(list) || list.length > 24 || list.some(v => typeof v !== 'string' || !v.trim() || v.length > 80)) add('error', 'text', key, { key }, `"${key}" must be a list of short names, for example ["chat", "coding"].`);
+        if (!Array.isArray(list) || list.length > 24 || list.some(v => typeof v !== 'string' || !v.trim() || v.length > 80 || v.includes('\0'))) add('error', 'text', key, { key }, `"${key}" must be a list of short names, for example ["chat", "coding"].`);
       }
       if (key === 'layer_split' && typeof value === 'string' && value !== 'auto') {
         const points = value.split(',').map(Number);
@@ -179,7 +183,7 @@ function validateRunConfig(text, opts) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? REASONING : isHy4(config) ? HY4_REASONING : REASONING;
+      const allowed = !isInkling(config) && isHy4(config) ? HY4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);

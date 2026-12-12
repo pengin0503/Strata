@@ -59,8 +59,8 @@ const lane = (raw: unknown): ForkLane | null => {
   const total = Number(l.total);
   return {
     state: typeof l.state === 'string' ? l.state : 'waiting',
-    step: Number.isFinite(step) ? step : 0,
-    total: Number.isFinite(total) ? total : 0,
+    step: Number.isFinite(step) && step >= 0 ? step : 0,
+    total: Number.isFinite(total) && total >= 0 ? total : 0,
     text: typeof l.text === 'string' ? l.text : '',
     line: typeof l.line === 'string' ? l.line : '',
     waiting: l.waiting === true,
@@ -135,10 +135,11 @@ const moments = [
 export function timeSkipFrame(run: TimeSkipRun, now: number) {
   const safeNow = Number.isFinite(now) ? now : 0;
   const safeStart = Number.isFinite(run?.startedAt) ? run.startedAt : safeNow;
-  const elapsed = run?.completedAt ? TIME_SKIP_DURATION : Math.max(0, safeNow - safeStart);
+  const completed = typeof run?.completedAt === 'number' && Number.isFinite(run.completedAt) && run.completedAt > 0;
+  const elapsed = completed ? TIME_SKIP_DURATION : Math.max(0, safeNow - safeStart);
   let index = 0;
   for (let i = 1; i < moments.length; i++) if (elapsed >= moments[i].at) index = i;
-  return { ...moments[Math.max(0, index)], index, done: elapsed >= TIME_SKIP_DURATION };
+  return { ...moments[index], index, done: elapsed >= TIME_SKIP_DURATION };
 }
 
 /** Result selection is only available after the automatic comparison finishes. */
@@ -227,8 +228,9 @@ export function timeSkipCheckOutcomes(run: TimeSkipRun): { id: string; outcome: 
   const job = run?.job;
   if (!job) return [];
   const checkpoints = Array.isArray(job.checkpoints) ? job.checkpoints : [];
-  const checkpoint = checkpoints.find(c => c.id === job.selectedCheckpoint) ?? checkpoints[0];
-  return (checkpoint?.checks ?? []).map(c => ({ id: c.id, outcome: c.outcome }));
+  const checkpoint = checkpoints.find(c => c?.id === job.selectedCheckpoint) ?? checkpoints[0];
+  const checks = Array.isArray(checkpoint?.checks) ? checkpoint.checks : [];
+  return checks.filter(Boolean).map(c => ({ id: c.id, outcome: c.outcome }));
 }
 
 export interface TimeSkipDocument {
@@ -249,19 +251,19 @@ export function timeSkipDocuments(prompt: string): Record<TimeSkipVersion | 'rev
     updated: { title: 'Fieldnotes cover.svg', steps: [], successCheck: 'Keep the botanical style and make the headline easier to scan.', image: { url: '/examples/fieldnotes-cover-timeskip.svg', alt: 'Updated Fieldnotes cover: Make room for ideas, with more open space around the headline.' } },
     revision: { title: 'Fieldnotes cover.svg', steps: [], successCheck: 'Keep the botanical style and make the headline easier to scan.', image: { url: '/examples/fieldnotes-cover-revision.svg', alt: 'Rejected Fieldnotes cover revision: the shortened layout removes the useful subtitle.' } },
     changes: ['Shortened the headline', 'Opened up the composition'],
-  } satisfies Record<TimeSkipVersion | 'revision', TimeSkipDocument> & { changes: string[] };
+  };
   if (/website|app\b|code|voxel|html|dashboard/i.test(p)) return {
     original: { title: 'Counter component', steps: [], successCheck: 'Not defined', code: '<section class="counter">\n  <output>0</output>\n  <button onclick="add()">Add one</button>\n  <button>Reset</button>\n</section>\n<style>\n  .counter { width: 600px; }\n</style>\n<script>\n  const value = document.querySelector("output");\n  function add() { value.value = +value.value + 1; }\n</script>' },
     updated: { title: 'Counter component', steps: [], successCheck: 'Add twice, reset to 0, then check at 320 px.', code: '<section class="counter">\n  <output>0</output>\n  <button onclick="add()">Add one</button>\n  <button onclick="reset()">Reset</button>\n</section>\n<style>\n  .counter { width: min(600px, 100%); }\n</style>\n<script>\n  const value = document.querySelector("output");\n  function add() { value.value = +value.value + 1; }\n  function reset() { value.value = 0; }\n</script>' },
     revision: { title: 'Counter component', steps: [], successCheck: 'Add twice, reset to 0, then check at 320 px.', code: '<section class="counter">\n  <output>0</output>\n  <button onclick="add()">Add one</button>\n  <button>Reset</button>\n</section>\n<style>\n  .counter { width: min(600px, 100%); }\n</style>\n<script>\n  const value = document.querySelector("output");\n  function add() { value.value = +value.value + 1; }\n</script>' },
     changes: ['Connected Reset to clear the counter', 'Made the layout fit small screens', 'Added a repeatable success check'],
-  } satisfies Record<TimeSkipVersion | 'revision', TimeSkipDocument> & { changes: string[] };
+  };
   return {
     original: { title: 'Launch plan', steps: ['Invite a few testers', 'Collect feedback', 'Make improvements'], successCheck: 'Not defined' },
     updated: { title: 'Launch plan', steps: ['Invite 10 testers', 'Collect feedback by Friday', 'Fix the top 3 issues'], successCheck: '8 of 10 testers complete setup.' },
     revision: { title: 'Launch plan', steps: ['Invite 10 testers', 'Fix the top 3 issues'], successCheck: '8 of 10 testers complete setup.' },
     changes: ['Made all 3 steps specific', 'Added a success check'],
-  } satisfies Record<TimeSkipVersion | 'revision', TimeSkipDocument> & { changes: string[] };
+  };
 }
 
 export function timeSkipDocumentMarkdown(document: TimeSkipDocument) {
@@ -275,7 +277,7 @@ const FILE_VERB = { added: 'Added', changed: 'Changed', removed: 'Removed' } as 
 
 /** The two sides of a real run as documents: the changed files, one after another. */
 export function realTimeSkipDocuments(job: TimeSkipJob): Record<TimeSkipVersion | 'revision', TimeSkipDocument> & { changes: string[] } {
-  const files = Array.isArray(job?.files) ? job.files : [];
+  const files = (Array.isArray(job?.files) ? job.files : []).filter((f): f is TimeSkipFile => !!f && typeof f === 'object' && typeof f.path === 'string');
   const side = (which: 'original' | 'updated') => files.map(f => {
     const text = f.unreadable ? '(too big or not text, so it is not shown here)'
       : which === 'original' ? (f.status === 'added' ? '(this file did not exist)' : f.original ?? '')

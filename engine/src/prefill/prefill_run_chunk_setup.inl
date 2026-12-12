@@ -7,10 +7,8 @@
             stopped_at_ = c0;
             break;
         }
-        if (static const bool trace_on = env_cfg::trace(); trace_on) {
-            static Clock::time_point t0;   // process-wide: the stages run on different threads
-            static bool set = false;
-            if (!set) { t0 = Clock::now(); set = true; }
+        if (env_cfg::trace()) {
+            static const Clock::time_point t0 = Clock::now();   // process-wide (C++11 thread-safe init across stages)
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld stage [%lld,%lld) %.1f ms\n", (long long) c0,
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
@@ -95,7 +93,7 @@
             if (row) {
                 // #1996: the picture's rows live in the caller's (pageable) memory.  A run of consecutive rows is
                 // gathered into one pinned slot and goes up as one copy; the slot is guarded by its event.
-                const int64_t row_bytes = N * 4, run_max = std::max<int64_t>(1, (4 << 20) / row_bytes);
+                const int64_t row_bytes = N * 4, run_max = row_bytes > 0 ? std::max<int64_t>(1, (4 << 20) / row_bytes) : 1;
                 int64_t t1 = t + 1;
                 while (t1 < T && t1 - t < run_max && embd_rows[p0 + t1]) ++t1;
                 void* stage = m.up_ring.acquire((size_t) ((t1 - t) * row_bytes));
@@ -184,7 +182,15 @@
             stats_.ms_ple += ms_since(tp);
             return true;
         };
-        for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+        if (tokens != nullptr && T > 0) {
+            if (T >= 2) {
+                prev[0] = (int32_t) tokens[c0 + T - 2];
+                prev[1] = (int32_t) tokens[c0 + T - 1];
+            } else {
+                prev[0] = prev[1];
+                prev[1] = (int32_t) tokens[c0];
+            }
+        }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
         if (!m.steps_up.upload(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount, m.cs)) {
@@ -243,6 +249,7 @@
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
         auto p_issue_until = [&](size_t limit) {
+            if (!m.pp || m.pp->RP <= 0) return;
             PeerPrefill& P = *m.pp;
             limit = std::min(limit, P.pseq.size());
             while (P.p_issued < limit) {
@@ -257,8 +264,10 @@
             }
         };
         auto p_release_to = [&](int64_t l, int32_t e_stop, cudaStream_t ps) {
+            if (!m.pp || m.pp->RP <= 0) return;
             PeerPrefill& P = *m.pp;
-            while (P.pk < P.pseq_start[(size_t) l + 1] && P.pseq[P.pk].e < e_stop) {
+            const size_t p_end = std::min(P.pseq_start[(size_t) l + 1], P.pseq.size());
+            while (P.pk < p_end && P.pseq[P.pk].e < e_stop) {
                 cudaEventRecord(P.pused[P.pk % (size_t) P.RP], ps);
                 ++P.pk;
                 p_issue_until(P.pk + (size_t) P.RP);

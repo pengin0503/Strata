@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Tuple
@@ -56,11 +57,32 @@ def evaluate_phase_c_run(
         failures.append(f"Unknown stage '{stage}' (expected one of {sorted(STAGE_KLD_CAPS)}).")
         return False, failures, warnings
 
+    def _parse_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _parse_float(val: Any) -> float | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
     # 1. 0-SSD invariant
-    pswpin = int(record.get("pswpin_delta", 0))
-    pswpout = int(record.get("pswpout_delta", 0))
-    pgmajfault = int(record.get("pgmajfault_delta", 0))
-    if pswpin != 0 or pswpout != 0 or pgmajfault != 0:
+    raw_in = record.get("pswpin_delta", 0)
+    raw_out = record.get("pswpout_delta", 0)
+    raw_maj = record.get("pgmajfault_delta", 0)
+    pswpin, pswpout, pgmajfault = _parse_int(raw_in), _parse_int(raw_out), _parse_int(raw_maj)
+    if pswpin is None or pswpout is None or pgmajfault is None:
+        failures.append(
+            f"Invalid 0-SSD counters: pswpin_delta={raw_in!r}, pswpout_delta={raw_out!r}, pgmajfault_delta={raw_maj!r}."
+        )
+    elif pswpin != 0 or pswpout != 0 or pgmajfault != 0:
         failures.append(
             f"0-SSD violation: pswpin_delta={pswpin}, pswpout_delta={pswpout}, pgmajfault_delta={pgmajfault}."
         )
@@ -78,29 +100,34 @@ def evaluate_phase_c_run(
     # 3. Quality gate (ΔKLD)
     kld_cap = STAGE_KLD_CAPS[stage]
     if "delta_kld" in record and record["delta_kld"] is not None:
-        delta_kld = float(record["delta_kld"])
-        if delta_kld < 0.0:
+        delta_kld = _parse_float(record["delta_kld"])
+        if delta_kld is None or not math.isfinite(delta_kld):
+            failures.append(f"Invalid non-finite delta_kld={record['delta_kld']!r}.")
+        elif delta_kld < 0.0:
             failures.append(f"Invalid negative delta_kld={delta_kld}.")
-        elif delta_kld > kld_cap:
-            failures.append(f"Quality gate failed ({stage}): delta_kld={delta_kld} > {kld_cap}.")
-        if delta_kld > STAGE_KLD_CAPS["default"]:
-            failures.append(
-                f"Combined quality budget exceeded: delta_kld={delta_kld} > {STAGE_KLD_CAPS['default']}."
-            )
+        else:
+            if delta_kld > kld_cap:
+                failures.append(f"Quality gate failed ({stage}): delta_kld={delta_kld} > {kld_cap}.")
+            if delta_kld > STAGE_KLD_CAPS["default"]:
+                failures.append(
+                    f"Combined quality budget exceeded: delta_kld={delta_kld} > {STAGE_KLD_CAPS['default']}."
+                )
 
     # 4. ISA spill gate
     if "vgpr_spill" in record and record["vgpr_spill"] is not None:
-        spill = int(record["vgpr_spill"])
-        if spill != 0:
-            failures.append(f"ISA gate failed: vgpr_spill={spill} (must be 0).")
+        spill = _parse_int(record["vgpr_spill"])
+        if spill is None or spill != 0:
+            failures.append(f"ISA gate failed: vgpr_spill={record['vgpr_spill']!r} (must be 0).")
 
     # 5. Peak VRAM ceiling
     raw_os_profile = str(record.get("os_profile", "linux-display"))
     os_profile = OS_PROFILE_ALIASES.get(raw_os_profile, raw_os_profile)
     safe_cap = float(OS_VRAM_CAPS_MIB.get(os_profile, OS_VRAM_CAPS_MIB["win11-wddm"]))
     if "peak_vram_mib" in record and record["peak_vram_mib"] is not None:
-        peak = float(record["peak_vram_mib"])
-        if peak > safe_cap:
+        peak = _parse_float(record["peak_vram_mib"])
+        if peak is None or not math.isfinite(peak) or peak < 0.0:
+            failures.append(f"Invalid peak_vram_mib={record['peak_vram_mib']!r}.")
+        elif peak > safe_cap:
             failures.append(
                 f"Peak VRAM {peak:.1f} MiB exceeds {os_profile} cap {safe_cap:.0f} MiB."
             )
@@ -115,11 +142,11 @@ def evaluate_phase_c_run(
                 warnings.append(msg)
 
     # 6. Needle gate
-    if "needle_passed" in record and "needle_total" in record:
-        passed_n = int(record["needle_passed"])
-        total_n = int(record["needle_total"])
-        if total_n <= 0 or passed_n < total_n:
-            failures.append(f"Needle gate failed: {passed_n}/{total_n}.")
+    raw_np, raw_nt = record.get("needle_passed"), record.get("needle_total")
+    if raw_np is not None or raw_nt is not None:
+        passed_n, total_n = _parse_int(raw_np), _parse_int(raw_nt)
+        if passed_n is None or total_n is None or total_n <= 0 or passed_n < 0 or passed_n != total_n:
+            failures.append(f"Needle gate failed: {raw_np!r}/{raw_nt!r}.")
 
     return len(failures) == 0, failures, warnings
 
@@ -162,12 +189,14 @@ def main(argv: List[str] | None = None) -> int:
         parser.error("--input is required unless --self-test is passed.")
 
     data = json.loads(args.input.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Expected JSON object in {args.input}, got {type(data).__name__}")
     ok, fails, warns = evaluate_phase_c_run(
         data,
         stage=args.stage,
         strict_peak_margin=not args.warn_only_margin,
     )
-    print(json.dumps({"ok": ok, "stage": args.stage, "failures": fails, "warnings": warns}, indent=2))
+    print(json.dumps({"ok": ok, "stage": args.stage, "failures": fails, "warnings": warns}, indent=2, ensure_ascii=False))
     return 0 if ok else 1
 
 

@@ -71,16 +71,21 @@ inline uintptr_t page_size_bytes() noexcept {
     return pg;
 }
 
-// Page-aligns [p, p + bytes) for Linux KFD/ROCm pinned memory alignment and optionally hints MADV_HUGEPAGE.
-inline void align_region_for_kfd(void* p, uint64_t bytes, void*& aligned_p, size_t& aligned_len) noexcept {
+// Page-aligns [p, p + bytes) for Linux KFD/ROCm pinned memory alignment. Returns false on integer overflow.
+inline bool align_region_for_kfd(void* p, uint64_t bytes, void*& aligned_p, size_t& aligned_len) noexcept {
     const uintptr_t pg = page_size_bytes();
     const uintptr_t start = reinterpret_cast<uintptr_t>(p);
     const uintptr_t a_start = start & ~(pg - 1u);
-    const uintptr_t delta = start - a_start;
+    const uint64_t delta = static_cast<uint64_t>(start - a_start);
+    const uint64_t pg64 = static_cast<uint64_t>(pg);
+    if (bytes > (std::numeric_limits<uint64_t>::max)() - delta) return false;
     const uint64_t raw_len = bytes + delta;
-    const uint64_t a_len = (raw_len + pg - 1u) & ~(static_cast<uint64_t>(pg) - 1u);
+    if (raw_len > (std::numeric_limits<uint64_t>::max)() - (pg64 - 1u)) return false;
+    const uint64_t a_len = (raw_len + (pg64 - 1u)) & ~(pg64 - 1u);
+    if (a_len > (std::numeric_limits<size_t>::max)()) return false;
     aligned_p = reinterpret_cast<void*>(a_start);
     aligned_len = static_cast<size_t>(a_len);
+    return true;
 }
 #endif
 
@@ -259,7 +264,10 @@ LockResult lock_resident(void* p, uint64_t bytes) {
     if (exceeds_host_pin_safety_cap(bytes, r.note)) return r;
     void* aligned_p = nullptr;
     size_t aligned_len = 0;
-    align_region_for_kfd(p, bytes, aligned_p, aligned_len);
+    if (!align_region_for_kfd(p, bytes, aligned_p, aligned_len)) {
+        r.note = "region alignment size overflow";
+        return r;
+    }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (aligned_len >= (2ull << 20)) {
         (void) ::madvise(aligned_p, aligned_len, MADV_HUGEPAGE);
@@ -293,7 +301,11 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
         if (g.first == nullptr || g.second == 0) continue;
         void* aligned_p = nullptr;
         size_t aligned_len = 0;
-        align_region_for_kfd(g.first, g.second, aligned_p, aligned_len);
+        if (!align_region_for_kfd(g.first, g.second, aligned_p, aligned_len)) {
+            r.note = "region alignment size overflow";
+            r.ok = r.locked_bytes > 0;
+            return r;
+        }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         if (aligned_len >= (2ull << 20)) {
             (void) ::madvise(aligned_p, aligned_len, MADV_HUGEPAGE);
@@ -316,7 +328,7 @@ void unlock_resident(void* p, uint64_t bytes) {
     if (p == nullptr || bytes == 0) return;
     void* aligned_p = nullptr;
     size_t aligned_len = 0;
-    align_region_for_kfd(p, bytes, aligned_p, aligned_len);
+    if (!align_region_for_kfd(p, bytes, aligned_p, aligned_len)) return;
     (void) munlock(aligned_p, aligned_len);
 }
 
@@ -336,11 +348,8 @@ constexpr uint64_t kAdviseStep = 128ull << 10;
 }
 
 bool read_ahead_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_READ_AHEAD");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_READ_AHEAD");
+    return v == nullptr || std::atoi(v) != 0;
 }
 
 void advise_willneed(const void* p, uint64_t bytes) {
@@ -355,26 +364,40 @@ void advise_willneed(const void* p, uint64_t bytes) {
         (void) madvise((void*) aligned_start, (size_t) (end - aligned_start), MADV_HUGEPAGE);
     }
 #endif
-    for (uintptr_t a = aligned_start; a < end; a += kAdviseStep)
-        (void) madvise((void*) a, (size_t) std::min<uintptr_t>(kAdviseStep, end - a), MADV_WILLNEED);
+    uintptr_t a = aligned_start;
+    while (a < end) {
+        const uintptr_t rem = end - a;
+        const uintptr_t step = std::min<uintptr_t>(kAdviseStep, rem);
+        (void) madvise((void*) a, (size_t) step, MADV_WILLNEED);
+        if (step == rem) break;
+        a += step;
+    }
 }
 
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || bytes == 0 || !read_ahead_enabled()) return;
+    const uint64_t max_off = static_cast<uint64_t>((std::numeric_limits<off_t>::max)());
+    if (offset >= max_off) return;
+    const uint64_t clamped_bytes = std::min<uint64_t>(bytes, max_off - offset);
+    if (clamped_bytes == 0) return;
 #if defined(__linux__)
-    if (bytes >= (256ull << 10)) {
-        (void) posix_fadvise(fd, (off_t) offset, (off_t) bytes, POSIX_FADV_SEQUENTIAL);
+    if (clamped_bytes >= (256ull << 10)) {
+        (void) posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(clamped_bytes), POSIX_FADV_SEQUENTIAL);
     }
 #endif
-    for (uint64_t at = 0; at < bytes; at += kAdviseStep)
+    uint64_t at = 0;
+    while (at < clamped_bytes) {
+        const uint64_t rem = clamped_bytes - at;
+        const uint64_t step = std::min<uint64_t>(kAdviseStep, rem);
 #if defined(__APPLE__)   // macOS: F_RDADVISE is the read-ahead hint
-    {
-        radvisory ra{(off_t) (offset + at), (int) std::min(kAdviseStep, bytes - at)};
+        radvisory ra{static_cast<off_t>(offset + at), static_cast<int>(step)};
         (void) fcntl(fd, F_RDADVISE, &ra);
-    }
 #else
-        (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
+        (void) posix_fadvise(fd, static_cast<off_t>(offset + at), static_cast<off_t>(step), POSIX_FADV_WILLNEED);
 #endif
+        if (step == rem) break;
+        at += step;
+    }
 }
 #endif
 
@@ -393,7 +416,8 @@ ProcIo proc_io_sample() {
         const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
         buf[n] = 0;
         std::fclose(f);
-        if (const char* p = std::strrchr(buf, ')')) {   // fields after the command: state ppid ... minflt cminflt majflt
+        if (const char* p = std::strrchr(buf, ')'); p != nullptr && p[1] != '\0' && p[2] != '\0') {
+            // fields after the command: state ppid ... minflt cminflt majflt
             unsigned long long minflt = 0, cminflt = 0, majflt = 0;
             if (std::sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %llu %llu %llu", &minflt, &cminflt, &majflt) == 3)
                 r.major_faults = majflt;

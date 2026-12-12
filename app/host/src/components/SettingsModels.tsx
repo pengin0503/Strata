@@ -40,7 +40,7 @@ export function SettingsModels() {
         };
     }, []);
     const guardImeKey = (e: KeyboardEvent<HTMLInputElement>) => {
-        if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) {
+        if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') {
             if (e.key === 'Enter' || e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
@@ -69,6 +69,16 @@ export function SettingsModels() {
         if (patch.provider !== undefined || patch.baseUrl !== undefined || patch.protocol !== undefined || patch.apiKey !== undefined)
             setAvailable([]);
     }
+    function addManualModel() {
+        if (!draft)
+            return;
+        const trimmedId = modelId.trim();
+        if (!trimmedId || draft.models.some(m => m.id === trimmedId))
+            return;
+        update({ models: [...draft.models, { id: trimmedId, name: modelName.trim() || trimmedId }] });
+        setModelId('');
+        setModelName('');
+    }
     useEffect(() => {
         if (draft)
             editor.current?.querySelector<HTMLElement>('input:not(:disabled),button:not(:disabled)')?.focus();
@@ -84,7 +94,8 @@ export function SettingsModels() {
         setNotice('');
         try {
             const response = await fetch('/api/model-providers/discover', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(draft), signal: controller.signal });
-            const data = await response.json().catch(() => ({})) as {
+            const raw = await response.json().catch(() => null) as unknown;
+            const data = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as {
                 models?: ApiModel[];
                 error?: string;
             };
@@ -92,7 +103,7 @@ export function SettingsModels() {
             if (!mounted.current)
                 return;
             if (!response.ok)
-                throw new Error(data.error ?? 'Could not fetch the model list.');
+                throw new Error(typeof data.error === 'string' && data.error ? data.error : 'Could not fetch the model list.');
             const list = Array.isArray(data.models) ? data.models : [];
             setAvailable(list);
             setNotice(list.length ? `Found ${list.length} models. Choose the ones to show in chat.` : 'This API returned no models. Add a model ID below.');
@@ -107,7 +118,7 @@ export function SettingsModels() {
         }
     }
     async function apply() {
-        if (!draft)
+        if (!draft || pending)
             return;
         setPending(true);
         setError('');
@@ -134,13 +145,14 @@ export function SettingsModels() {
         <div className="input-field"><span>{tr("API protocol")}</span><Select ariaLabel={tr("API protocol")} value={draft.protocol} options={protocols} onChange={value => update({ protocol: value })}/></div>
         {draft.protocol === 'openai-chat' ? <div className="input-field"><span>{tr("Reasoning format")}</span><Select ariaLabel={tr("Reasoning format")} value={draft.reasoningFormat ?? 'auto'} options={reasoningFormats} onChange={value => update({ reasoningFormat: value })}/></div> : null}
   </div> : null;
+    const trimmedModelId = modelId.trim();
     return <div className="stack stack--lg settings-models">
     <div><h2 className="h3">{tr("Models")}</h2><p className="small muted settings-models__intro">{tr("Connect an API provider or a model server on another computer.")}</p></div>
-    {tr(providers?.connections?.length ? <div className="stack stack--sm">{tr(providers.connections.map(connection => <div className="st-card provider-card" key={connection.id}>
+    {tr(providers?.connections?.length ? <div className="stack stack--sm">{tr(providers.connections.map(connection => { const modelCount = Array.isArray(connection.models) ? connection.models.length : 0; return <div className="st-card provider-card" key={connection.id}>
       <Icon name={connection.kind === 'custom' ? 'computer' : 'models'} size={22}/>
-      <div className="provider-card__text"><strong>{connection.name}</strong><p className="small muted">{tr(connection.models.length)} {tr(connection.models.length === 1 ? 'model' : 'models')} · {tr(connection.apiKeySet ? 'API key saved' : 'No API key')}</p><p className="xs muted provider-address" title={connection.baseUrl}>{connection.baseUrl}</p></div>
+      <div className="provider-card__text"><strong>{connection.name}</strong><p className="small muted">{tr(modelCount)} {tr(modelCount === 1 ? 'model' : 'models')} · {tr(connection.apiKeySet ? 'API key saved' : 'No API key')}</p><p className="xs muted provider-address" title={connection.baseUrl}>{connection.baseUrl}</p></div>
       <Btn size="sm" disabled={pending || fetching} onClick={() => edit(connection)} title={tr("Edit {0}", [connection.name])}>{tr("Edit")}</Btn>
-    </div>))}</div> : !draft ? <div className="provider-empty"><Icon name="models" size={26}/><strong>{tr("Add models to your chat picker")}</strong><p className="small muted">{tr("Your local model stays available. Add an API connection to use more models in Strata.")}</p></div> : null)}
+    </div>; }))}</div> : !draft ? <div className="provider-empty"><Icon name="models" size={26}/><strong>{tr("Add models to your chat picker")}</strong><p className="small muted">{tr("Your local model stays available. Add an API connection to use more models in Strata.")}</p></div> : null)}
     {tr(!draft ? <Btn icon="plus" block disabled={!providers} onClick={add}>{tr("Add model provider")}</Btn> : <div className="st-card provider-editor" ref={editor}>
       <div className="provider-kind" aria-label={tr("Connection type")}>
         <button type="button" aria-pressed={draft.kind === 'provider'} disabled={!!draft.id || fetching || pending} onClick={() => { const p = providers?.catalog?.[0]; if (!p) return; reset(); setDraft({ kind: 'provider', provider: p.id, name: p.name, baseUrl: p.baseUrl, protocol: p.protocol, apiKey: '', models: [] }); }}>{tr("API provider")}</button>
@@ -156,20 +168,16 @@ export function SettingsModels() {
         <div className="provider-models">
           <div className="provider-models__head"><h3 className="h4">{tr("Models in chat")}</h3><Btn size="sm" icon="refresh" disabled={fetching || !draft.baseUrl.trim() || (draft.kind === 'provider' && !draft.apiKey.trim() && (!saved?.apiKeySet || !!draft.clearKey))} onClick={() => void fetchModels()}>{tr(fetching ? 'Fetching…' : 'Fetch available models')}</Btn></div>
           {tr(notice ? <p className="small muted" role="status">{tr(notice)}</p> : null)}
-          {tr(available.length ? <><input className="st-input" type="search" aria-label={tr("Filter available models")} placeholder={tr("Filter models…")} value={filter} onChange={e => setFilter(e.target.value)} {...ime.events} onKeyDown={e => { guardImeKey(e); }}/><div className="provider-model-list">{tr(available.filter(m => `${m.name} ${m.id}`.toLowerCase().includes(filter.toLowerCase())).map(m => <label className="provider-model-row" key={m.id}><input type="checkbox" checked={draft.models.some(v => v.id === m.id)} onChange={e => update({ models: e.target.checked ? [...draft.models, m] : draft.models.filter(v => v.id !== m.id) })}/><span><strong>{m.name}</strong><small className="muted">{m.id}</small></span></label>))}</div></> : null)}
+          {tr(available.length ? <><input className="st-input" type="search" aria-label={tr("Filter available models")} placeholder={tr("Filter models…")} value={filter} onChange={e => setFilter(e.target.value)} {...ime.events} onKeyDown={e => { guardImeKey(e); }}/><div className="provider-model-list">{tr(available.filter(m => `${m.name ?? ''} ${m.id ?? ''}`.toLowerCase().includes(filter.toLowerCase())).map(m => <label className="provider-model-row" key={m.id}><input type="checkbox" checked={draft.models.some(v => v.id === m.id)} onChange={e => update({ models: e.target.checked ? [...draft.models, m] : draft.models.filter(v => v.id !== m.id) })}/><span><strong>{m.name}</strong><small className="muted">{m.id}</small></span></label>))}</div></> : null)}
           {tr(draft.models.length ? <div className="stack stack--sm">{tr(draft.models.map(m => <div className="provider-selected" key={m.id}><Icon name="check" size={15}/><span><strong>{m.name}</strong><small className="muted">{m.id}</small>{tr(draft.protocol === 'openai-chat' ? <label className="row xs"><input type="checkbox" checked={m.vision ?? m.reads ?? true} onChange={e => update({ models: draft.models.map(v => v.id === m.id ? { ...v, vision: e.target.checked } : v) })}/>{tr("Read pictures with this model")}{tr(m.vision != null ? null : <span className="muted"> {tr(m.reads === false ? "(its server says it cannot)" : "(on by default)")}</span>)}</label> : null)}</span><IconBtn name="x" size={16} title={tr("Remove {0} from chat picker", [m.name])} onClick={() => update({ models: draft.models.filter(v => v.id !== m.id) })}/></div>))}</div> : <p className="small muted">{tr("No models selected yet. Fetch the list or add a model ID.")}</p>)}
           <div className="provider-manual"><label className="input-field"><span>{tr("Model ID")}</span><input className="st-input" value={modelId} placeholder={tr("Model ID from your provider or server")} spellCheck={false} onChange={e => setModelId(e.target.value)} {...ime.events} onKeyDown={e => {
                 if (guardImeKey(e))
                     return;
                 if (e.key === 'Enter') {
                     e.preventDefault();
-                    if (modelId.trim() && !draft.models.some(m => m.id === modelId.trim())) {
-                        update({ models: [...draft.models, { id: modelId.trim(), name: modelName.trim() || modelId.trim() }] });
-                        setModelId('');
-                        setModelName('');
-                    }
+                    addManualModel();
                 }
-            }}/></label><label className="input-field"><span>{tr("Model name ")}<span className="muted">{tr("(optional)")}</span></span><input className="st-input" value={modelName} placeholder={tr("Name shown in chat")} onChange={e => setModelName(e.target.value)} {...ime.events} onKeyDown={e => { guardImeKey(e); }}/></label><Btn size="sm" icon="plus" disabled={!modelId.trim() || draft.models.some(m => m.id === modelId.trim())} onClick={() => { update({ models: [...draft.models, { id: modelId.trim(), name: modelName.trim() || modelId.trim() }] }); setModelId(''); setModelName(''); }}>{tr("Add model")}</Btn></div>
+            }}/></label><label className="input-field"><span>{tr("Model name ")}<span className="muted">{tr("(optional)")}</span></span><input className="st-input" value={modelName} placeholder={tr("Name shown in chat")} onChange={e => setModelName(e.target.value)} {...ime.events} onKeyDown={e => { guardImeKey(e); }}/></label><Btn size="sm" icon="plus" disabled={!trimmedModelId || draft.models.some(m => m.id === trimmedModelId)} onClick={addManualModel}>{tr("Add model")}</Btn></div>
         </div>
       </fieldset>
       {tr(error ? <ErrorNotice message={error}/> : null)}
@@ -178,7 +186,7 @@ export function SettingsModels() {
     {tr(!draft && notice ? <p role="status" className="small muted">{tr(notice)}</p> : null)}
     {tr(!draft && error ? <ErrorNotice message={error}/> : null)}
     <Dialog open={remove} compact title={tr("Remove {0}?", [draft?.name ?? ''])} onClose={() => !pending && setRemove(false)} actions={<><Btn disabled={pending} onClick={() => setRemove(false)}>{tr("Keep connection")}</Btn><Btn variant="danger" disabled={pending} onClick={async () => {
-                if (!draft?.id)
+                if (!draft?.id || pending)
                     return;
                 setPending(true);
                 try {

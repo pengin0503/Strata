@@ -132,6 +132,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
 
 void RemoteExperts::close() {
     if (device_ < 0) return;
+    std::lock_guard<std::mutex> read_lock(read_mu_);
     DeviceScope scope(device_);
     if (scope.ok) {
         if (stream_ != nullptr) cudaStreamSynchronize(stream_);
@@ -327,6 +328,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     }
     const int64_t n = (int64_t) n_u64;
     std::fill(owned_.begin(), owned_.begin() + n, 0);
+    groups_ = 0;
     group_id_.clear(); ptr_.clear(); start_.clear(); dst_.clear(); tok_.clear(); original_row_.clear();
     if (!layers_present_[(size_t) layer]) return true;
     std::fill(group_of_.begin(), group_of_.begin() + n, -1);
@@ -386,15 +388,20 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     meta->count = (int32_t) group_id_.size();
     const bool reduce = remote_opt_ && remote_opt_->active();
     if (reduce) remote_opt_->prepare(*this, meta + 1);
+    auto reset_pending = [&]() {
+        groups_ = 0;
+        group_id_.clear();
+        original_row_.clear();
+    };
     DeviceScope scope(device_);
-    if (!scope.ok) { err = scope.error(device_); return false; }
+    if (!scope.ok) { reset_pending(); err = scope.error(device_); return false; }
     groups_ = (int32_t) group_id_.size();
     const cudaStream_t s = stream_;
     const bool staged =
         (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, x_bytes, cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
         check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
                               cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
-    if (!staged) return false;
+    if (!staged) { reset_pending(); return false; }
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
         const auto& fmt = lay.fmt[(size_t) layer];
@@ -415,11 +422,15 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                                                groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_,
                                                zero_copy_ && !reduce ? z_out_ : d_out_, s, (int) n_tok);
     }
+    if (!check(cudaGetLastError(), "expert kernel launch", err, device_)) {
+        reset_pending();
+        return false;
+    }
     const uint64_t compact_bytes = (uint64_t) (reduce ? (size_t) n_tok : dst_.size()) * (uint64_t) H * sizeof(float);
     if (reduce) {
-        if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
+        if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) { reset_pending(); return false; }
     } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
-               "copy results", err, device_)) return false;
+               "copy results", err, device_)) { reset_pending(); return false; }
     ++launched_layers_;
     returned_bytes_ += compact_bytes;
     full_row_bytes_ += (uint64_t) n * (uint64_t) H * sizeof(float);
@@ -432,10 +443,8 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto w0 = std::chrono::steady_clock::now();
 #if defined(STRATA_USE_HIP)
-    static const bool spin = [] {
-        const char* v = std::getenv("STRATA_REMOTE_SPIN");
-        return !(v != nullptr && v[0] == '0');
-    }();
+    const char* spin_env = std::getenv("STRATA_REMOTE_SPIN");
+    const bool spin = !(spin_env != nullptr && spin_env[0] == '0');
     if (spin) {
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
@@ -464,14 +473,15 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         return false;
     }
     std::fill(hit, hit + n, 0);
+    std::lock_guard<std::mutex> lock(read_mu_);
     if (device_ < 0 || read_stream_ == nullptr) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
-    std::lock_guard<std::mutex> lock(read_mu_);
     bool queued = false;
     for (size_t i = 0; i < n; ++i) {
-        if (dst[i] == nullptr || layers[i] < 0) continue;
+        if (dst[i] == nullptr || layers[i] < 0 || (size_t) layers[i] >= layers_present_.size() ||
+            experts[i] < 0 || experts[i] >= n_expert_) continue;
         const int32_t slot = cache_.slot_of(layers[i], experts[i]);
         if (slot < 0) continue;
         const size_t bytes = (size_t) lay.blob_bytes(layers[i]);

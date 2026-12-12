@@ -29,6 +29,7 @@ export const NATIVE_FIELDS=[
  {id:'mcp_max_rounds',label:'Maximum tool rounds',group:'Tools',type:'number',min:1,max:100},
  {id:'mcp_max_result_chars',label:'Maximum tool result characters',group:'Tools',type:'number',min:100,max:1000000},
 ];
+const NATIVE_FIELD_MAP=new Map(NATIVE_FIELDS.map(f=>[f.id,f]));
 /** Engine environment names the app shows and edits: STRATA_*. Any other name in a model's file is kept untouched and not shown. */
 export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
 /**
@@ -41,6 +42,7 @@ export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
  */
 /* The table (ids, words, defaults, environment entries) is generated from strata_control/speed_switches.py into policy-generated.mjs; this file only adds the group the screen lists them under and the rules for where a switch applies (below), which tests/speed-switches.test.mjs and tests/terminal/test_speed_switches.py run against the same cases. */
 export const SPEED_SWITCHES=SPEED_SWITCH_TABLE.map(s=>({id:s.id,label:s.label,group:s.group??'Speed',hint:s.hint,default:s.default,env:s.env,...(s.legacy?{legacy:s.legacy}:{}),...(s.words?{words:s.words}:{}),...(s.choices?{choices:s.choices,choiceNote:s.choiceNote}:{})}));
+const SPEED_SWITCH_MAP=new Map(SPEED_SWITCHES.map(s=>[s.id,s]));
 const GFX12=/^gfx120[01]$/i, RADEON_9000=/\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b/i;
 /**
  * Which switches make sense for this model on this PC: only those are shown. `backend` is the engine's (cuda, hip, sycl, metal, cpu). `arch` is the "arch"
@@ -58,7 +60,7 @@ const smallNvidia=gpus=>(Array.isArray(gpus)?gpus:[]).some(g=>{
 /** A Radeon RX 9000 / AI PRO R9700 (gfx1200 / gfx1201, or the name where the arch is not known). */
 const radeon9000=gpus=>(Array.isArray(gpus)?gpus:[]).some(g=>g&&typeof g==='object'&&(!g.vendor||g.vendor==='amd')&&(GFX12.test(String(g.arch??''))||(!g.arch&&RADEON_9000.test(String(g.name??'')))));
 export function speedSwitchApplies(id,context){
- const {deepseek=false,backend=null,gpus=[],arch=null,vision=false}=context&&typeof context==='object'?context:{};
+ const {deepseek=false,backend=null,gpus=[],arch=null}=context&&typeof context==='object'?context:{};
  if(deepseek)return false;                                              // a DeepSeek settings file (no longer run): no switch
  if(arch==='hy4flash'||arch==='inkling2_loop')return false;              // Hy4-Flash & Inkling-2-Mini read none of these Qwen environment switches
  if(id==='faster_long_prompts')return !arch&&(backend==='cuda'||backend==='hip');
@@ -68,13 +70,13 @@ export function speedSwitchApplies(id,context){
  return false;
 }
 /** The switch is outside its default when every entry it writes is in the environment with its value; anything less or other (a hand-edited file, STRATA_KVA=0) is the default state and is left alone. */
-export function speedSwitchIsSet(env,id){const sw=SPEED_SWITCHES.find(s=>s.id===id),has=entries=>!!entries&&Object.keys(entries).length>0&&Object.entries(entries).every(([name,value])=>env?.[name]===value);return !!sw&&(has(sw.env)||has(sw.legacy));}
+export function speedSwitchIsSet(env,id){const sw=SPEED_SWITCH_MAP.get(id),safeEnv=env&&typeof env==='object'&&!Array.isArray(env)?env:null,has=entries=>!!safeEnv&&!!entries&&Object.keys(entries).length>0&&Object.entries(entries).every(([name,value])=>Object.hasOwn(safeEnv,name)&&safeEnv[name]===value);return !!sw&&(has(sw.env)||has(sw.legacy));}
 /** Is the feature on for a launch with this environment? */
-export function speedSwitchIsOn(env,id){const sw=SPEED_SWITCHES.find(s=>s.id===id);return !!sw&&speedSwitchIsSet(env,id)!==(sw.default==='on');}
+export function speedSwitchIsOn(env,id){const sw=SPEED_SWITCH_MAP.get(id);return !!sw&&speedSwitchIsSet(env,id)!==(sw.default==='on');}
 /** The environment with the feature on or off: its default removes the switch's entries, the other state writes them. Nothing else in it changes. */
 export function setSpeedSwitch(env,id,on){
- const sw=SPEED_SWITCHES.find(s=>s.id===id);if(!sw)throw new Error(`Unknown speed switch: ${id}`);
- const write=on!==(sw.default==='on'),next={...(env??{})};for(const [name,value] of Object.entries(sw.env)){if(write)next[name]=value;else delete next[name];}if(!write)for(const name of Object.keys(sw.legacy??{}))delete next[name];return next;
+ const sw=SPEED_SWITCH_MAP.get(id);if(!sw)throw new Error(`Unknown speed switch: ${id}`);
+ const write=on!==(sw.default==='on'),next=env&&typeof env==='object'&&!Array.isArray(env)?{...env}:{};for(const [name,value] of Object.entries(sw.env)){if(write)next[name]=value;else delete next[name];}if(!write)for(const name of Object.keys(sw.legacy??{}))delete next[name];return next;
 }
 /** What the settings answer carries: each switch that applies, with its words, its default, the entries it writes outside the default, and whether the feature is on. */
 export function speedSwitchRows(env,context){return SPEED_SWITCHES.filter(s=>speedSwitchApplies(s.id,context)).map(s=>({...s,on:speedSwitchIsOn(env,s.id)}));}
@@ -88,9 +90,9 @@ const DFLASH2_NAMED=new RegExp(DFLASH2_NAMED_PATTERN,'i');
 /** `split` (Control's plan: the all-cards split engine will take this start) makes Auto the MTP, the draft layer that engine runs; a DFlash2 the person chose by name stays. */
 export function resolveDrafter(choice,model,served,split){
  const c=String(choice??'auto').toLowerCase();if(c==='off'||c==='mtp')return c;
- const name=String(model??'');
- const named=c==='dflash2'&&(DFLASH2_NAMED_FAMILIES.includes(name.toLowerCase())||DFLASH2_NAMED.test(name));   // #5240: the Coder runs DFlash2 when it is chosen by name; Auto stays the MTP there
- if(!(served===true&&(DRAFTING_FAMILIES.includes(name.toLowerCase())||DFLASH2_MODEL.test(name)||named)))return 'mtp';
+ const name=String(model??''),lower=name.toLowerCase();
+ const named=c==='dflash2'&&(DFLASH2_NAMED_FAMILIES.includes(lower)||DFLASH2_NAMED.test(name));   // #5240: the Coder runs DFlash2 when it is chosen by name; Auto stays the MTP there
+ if(!(served===true&&(DRAFTING_FAMILIES.includes(lower)||DFLASH2_MODEL.test(name)||named)))return 'mtp';
  return split===true&&c!=='dflash2'?'mtp':'dflash2';
 }
 /** The engine arguments without the draft layer: --mtp <folder or count>, --spec-min-p <p> (its confidence threshold) and --batch-mtp. --spec stays: prompt lookup still uses its windows. Same rule as strata_control/draft_layer.py. */
@@ -115,7 +117,7 @@ export function validateNativeSettings(values){
   if(key==='args'){if(!Array.isArray(value)||value.length>200||value.some(v=>typeof v!=='string'||v.length>4000||/[\n\r\0]/.test(v))||value.some(v=>['--host','--port','--api-key'].some(f=>v===f||v.startsWith(`${f}=`))))throw new Error('Engine arguments must be text values. Network access stays managed by Strata.');result.args=[...value];continue;}
   if(key==='env'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Engine environment must be an object.');const env={};for(const [name,text] of Object.entries(value)){if(!ENV_FLAG.test(name)||typeof text!=='string'||text.length>4000||text.includes('\0'))throw new Error('Use STRATA_ environment flags with text values.');env[name]=text;}result.env=env;continue;}
   if(key==='sampling'){if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Sampling must be an object.');const limits={temperature:[0,10],top_p:[Number.MIN_VALUE,1],top_k:[1,64],min_p:[0,1],repetition_penalty:[Number.MIN_VALUE,10],presence_penalty:[0,10],frequency_penalty:[0,10],penalty_last_n:[0,1048576],seed:[1,2147483647]};for(const [name,n] of Object.entries(value)){if(name==='experimental_speed_projection'){if(typeof n!=='boolean')throw new Error('Speed projection must be on or off.');continue;}if(!Object.hasOwn(limits,name)||!Number.isFinite(n)||(['top_k','seed','penalty_last_n'].includes(name)&&!Number.isInteger(n))||n<limits[name][0]||n>limits[name][1])throw new Error(`Choose a valid sampling ${name}.`);}result.sampling={...value};continue;}
-  const field=NATIVE_FIELDS.find(f=>f.id===key);if(!field)throw new Error(`Unknown native setting: ${key}`);
+  const field=NATIVE_FIELD_MAP.get(key);if(!field)throw new Error(`Unknown native setting: ${key}`);
   if(value===null||value===''){result[key]=null;continue;}
   if(field.type==='number'&&(!Number.isFinite(value)||value<field.min||value>field.max||!Number.isInteger(value)))throw new Error(`${field.label}: choose a whole number from ${field.min} to ${field.max}.`);
   if(field.type==='boolean'&&typeof value!=='boolean')throw new Error(`${field.label}: choose on or off.`);
@@ -140,11 +142,11 @@ export function validateMcpServers(servers,previous={}){
   for(const key of Object.keys(s))if(!['command','args','env','cwd','url','headers','disabled'].includes(key))throw new Error(`${name}: unsupported property ${key}.`);
   if(s.command&&(typeof s.command!=='string'||s.command.length>1000||/[\n\r\0]/.test(s.command)))throw new Error(`${name}: choose a valid program.`);
   if(s.url){let url;try{url=new URL(s.url);}catch{throw new Error(`${name}: enter a valid HTTP URL.`);}if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error(`${name}: use an HTTP URL without embedded credentials.`);}
-  if(s.args&&(!Array.isArray(s.args)||s.args.length>100||s.args.some(v=>typeof v!=='string'||v.length>4000||v.includes('\0'))))throw new Error(`${name}: arguments must be a list of strings.`);
+  if(s.args!=null&&(!Array.isArray(s.args)||s.args.length>100||s.args.some(v=>typeof v!=='string'||v.length>4000||v.includes('\0'))))throw new Error(`${name}: arguments must be a list of strings.`);
   if(s.cwd!==undefined&&(typeof s.cwd!=='string'||s.cwd.length>4000||/[\r\n\0]/.test(s.cwd)))throw new Error(`${name}: choose a valid working directory.`);
   if(s.disabled!==undefined&&typeof s.disabled!=='boolean')throw new Error(`${name}: disabled must be true or false.`);
   const prevEntry=Object.hasOwn(prev,name)&&prev[name]&&typeof prev[name]==='object'?prev[name]:null;
-  out[name]={...s};for(const key of ['env','headers'])if(s[key]){if(typeof s[key]!=='object'||Array.isArray(s[key]))throw new Error(`${name}: ${key} must be an object.`);out[name][key]={};const prevMap=prevEntry&&Object.hasOwn(prevEntry,key)&&prevEntry[key]&&typeof prevEntry[key]==='object'?prevEntry[key]:null;for(const [k,v] of Object.entries(s[key])){if(typeof v!=='string'||v.length>16000||v.includes('\0')||(key==='headers'&&(/[\r\n]/.test(v)||!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k))))throw new Error(`${name}: ${key} values must be text.`);if(v===MASK){if(!prevMap||!Object.hasOwn(prevMap,k)||prevMap[k]===undefined)throw new Error(`${name}: enter the new ${k} value.`);out[name][key][k]=prevMap[k];}else out[name][key][k]=v;}}
+  out[name]={...s};for(const key of ['env','headers'])if(s[key]!=null){if(typeof s[key]!=='object'||Array.isArray(s[key]))throw new Error(`${name}: ${key} must be an object.`);out[name][key]={};const prevMap=prevEntry&&Object.hasOwn(prevEntry,key)&&prevEntry[key]&&typeof prevEntry[key]==='object'?prevEntry[key]:null;for(const [k,v] of Object.entries(s[key])){if(typeof v!=='string'||v.length>16000||v.includes('\0')||(key==='headers'&&(/[\r\n]/.test(v)||!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k))))throw new Error(`${name}: ${key} values must be text.`);if(v===MASK){if(!prevMap||!Object.hasOwn(prevMap,k)||prevMap[k]===undefined)throw new Error(`${name}: enter the new ${k} value.`);out[name][key][k]=prevMap[k];}else out[name][key][k]=v;}}
  }
  return out;
 }
@@ -154,5 +156,5 @@ export function publicNativeEnv(env){if(!env||typeof env!=='object'||Array.isArr
 /** #6772: the env a panel saves, as a change to what is in the file NOW. `panel` is what the form holds, `base` what it loaded, `current` the file's env: an entry the form added or
  *  changed is written, one it removed is removed, and everything else - an entry added to the file by hand while the panel was open - stays. Returns the public (masked) shape
  *  that restoreNativeEnv takes. */
-export function mergeEnvChanges(panel,base,current){const safePanel=panel&&typeof panel==='object'&&!Array.isArray(panel)?panel:{};const safeBase=base&&typeof base==='object'&&!Array.isArray(base)?base:{};const out=publicNativeEnv(current??{});for(const [name,value] of Object.entries(safePanel))if(safeBase[name]!==value)out[name]=value;for(const name of Object.keys(safeBase))if(!Object.hasOwn(safePanel,name))delete out[name];return out;}
+export function mergeEnvChanges(panel,base,current){const safePanel=panel&&typeof panel==='object'&&!Array.isArray(panel)?panel:{};const safeBase=base&&typeof base==='object'&&!Array.isArray(base)?base:{};const out=publicNativeEnv(current??{});for(const [name,value] of Object.entries(safePanel))if(!Object.hasOwn(safeBase,name)||safeBase[name]!==value)out[name]=value;for(const name of Object.keys(safeBase))if(!Object.hasOwn(safePanel,name))delete out[name];return out;}
 export function restoreNativeEnv(env,previous={}){const safeEnv=env&&typeof env==='object'&&!Array.isArray(env)?env:{};const prev=previous&&typeof previous==='object'&&!Array.isArray(previous)?previous:{};const result=Object.fromEntries(Object.entries(prev).filter(([name])=>!ENV_FLAG.test(name)));for(const [name,value] of Object.entries(safeEnv)){if(value===MASK){if(!Object.hasOwn(prev,name)||prev[name]===undefined)throw new Error(`Enter a new value for ${name}.`);result[name]=prev[name];}else result[name]=value;}return result;}

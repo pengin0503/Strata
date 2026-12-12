@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -43,23 +44,44 @@ def evaluate_record(
     rejected = False
     warned = False
 
-    if kld is not None:
-        if kld > max_kld:
+    def _is_finite_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+    def _is_strict_int(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool)
+
+    if not (_is_finite_num(max_kld) and max_kld >= 0.0 and _is_finite_num(warn_kld) and warn_kld >= 0.0):
+        rejected = True
+        reasons.append(f"Invalid KLD thresholds: warn_kld={warn_kld!r}, max_kld={max_kld!r}")
+    elif kld is not None:
+        if not _is_finite_num(kld) or kld < 0.0:
+            rejected = True
+            reasons.append(f"Invalid KLD value: {kld!r}")
+        elif kld > max_kld:
             rejected = True
             reasons.append(f"KLD {kld:.6f} exceeds hard cap {max_kld:.6f}")
         elif kld > warn_kld:
             warned = True
             reasons.append(f"KLD {kld:.6f} in warn zone ({warn_kld:.6f}..{max_kld:.6f})")
 
-    if needle_passed < needle_total:
+    if (not _is_strict_int(needle_passed) or not _is_strict_int(needle_total)
+            or needle_total <= 0 or needle_passed < 0 or needle_passed != needle_total):
         rejected = True
         reasons.append(f"Needle parity failed: {needle_passed}/{needle_total}")
 
-    if ppl_delta_pct is not None and ppl_delta_pct > max_ppl_delta_pct:
+    if not _is_finite_num(max_ppl_delta_pct):
         rejected = True
-        reasons.append(f"PPL delta {ppl_delta_pct:.2f}% exceeds {max_ppl_delta_pct:.2f}%")
+        reasons.append(f"Invalid PPL threshold: max_ppl_delta_pct={max_ppl_delta_pct!r}")
+    elif ppl_delta_pct is not None:
+        if not _is_finite_num(ppl_delta_pct):
+            rejected = True
+            reasons.append(f"Invalid PPL delta: {ppl_delta_pct!r}")
+        elif ppl_delta_pct > max_ppl_delta_pct:
+            rejected = True
+            reasons.append(f"PPL delta {ppl_delta_pct:.2f}% exceeds {max_ppl_delta_pct:.2f}%")
 
-    if swap_in_delta > 0 or swap_out_delta > 0:
+    if (not _is_strict_int(swap_in_delta) or not _is_strict_int(swap_out_delta)
+            or swap_in_delta != 0 or swap_out_delta != 0):
         rejected = True
         reasons.append(f"0-SSD violated: swap_in={swap_in_delta}, swap_out={swap_out_delta}")
 
@@ -115,16 +137,26 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     results: list[GuardResult] = []
 
+    def _opt_float(val: Any) -> Any:
+        if val is None or isinstance(val, bool):
+            return val
+        return float(val)
+
+    def _req_int(val: Any) -> Any:
+        if isinstance(val, bool):
+            return val
+        return int(val)
+
     if args.input:
         for rec in load_batch(args.input):
             results.append(
                 evaluate_record(
-                    kld=rec.get("kld"),
-                    needle_passed=int(rec.get("needle_passed", 3)),
-                    needle_total=int(rec.get("needle_total", 3)),
-                    ppl_delta_pct=rec.get("ppl_delta_pct"),
-                    swap_in_delta=int(rec.get("swap_in_delta", 0)),
-                    swap_out_delta=int(rec.get("swap_out_delta", 0)),
+                    kld=_opt_float(rec.get("kld")),
+                    needle_passed=_req_int(rec.get("needle_passed", 3)),
+                    needle_total=_req_int(rec.get("needle_total", 3)),
+                    ppl_delta_pct=_opt_float(rec.get("ppl_delta_pct")),
+                    swap_in_delta=_req_int(rec.get("swap_in_delta", 0)),
+                    swap_out_delta=_req_int(rec.get("swap_out_delta", 0)),
                     max_kld=args.max_kld,
                     warn_kld=args.warn_kld,
                     max_ppl_delta_pct=args.max_ppl_delta_pct,
@@ -149,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-    if any(r.verdict == "REJECT" for r in results):
+    if not results or any(r.verdict == "REJECT" for r in results):
         overall = "REJECT"
     elif any(r.verdict == "WARN_PASS" for r in results):
         overall = "WARN_PASS"

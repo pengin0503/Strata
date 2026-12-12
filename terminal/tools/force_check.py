@@ -164,7 +164,8 @@ def scorer_args(cfg, total_tokens, extra):
     base, out, i = list(cfg["args"]), [], 0
     while i < len(base):
         x = base[i]
-        if x in SCORER_DROP_FLAG:
+        flag = x.split("=", 1)[0]
+        if x in SCORER_DROP_FLAG or (("=" in x) and flag in SCORER_DROP_VALUE):
             i += 1
         elif x in SCORER_DROP_VALUE:
             i += 2
@@ -195,6 +196,7 @@ def cmd_gen(a):
         sel += [r for r in rows if r["kind"] == k][a.offset:a.offset + a.per_kind]
     if mem_available_gb() < a.min_free_gb:
         raise SystemExit("only %.0f GB available (< %d): not starting an engine" % (mem_available_gb(), a.min_free_gb))
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     eng = Engine(cfg, fresh_profile(cfg, list(cfg["args"]), a.out), kv_env(a.env), a.out + ".engine.log")
     items = []
     try:
@@ -220,6 +222,7 @@ def cmd_score(a):
         raise SystemExit("score: %s has no items" % a.set)
     total = max(len(i["prompt"]) + len(i["cont"]) for i in items)
     out = pathlib.Path(a.out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
     env = kv_env(a.env)
@@ -232,10 +235,14 @@ def cmd_score(a):
             for it in items:
                 ff.write(",".join(map(str, it["cont"])) + chr(10))
         env.update({"STRATA_FOLLOW": follow, "STRATA_FOLLOW_LOGPOS": str(out), "STRATA_LOGPOS_TOPK": "2"})
-        args = list(cfg["args"])
-        if "--prompt-cache" in args:
-            i = args.index("--prompt-cache")
-            del args[i:i + 2]
+        args, i = list(cfg["args"]), 0
+        while i < len(args):
+            if args[i] == "--prompt-cache":
+                del args[i:i + 2]
+            elif isinstance(args[i], str) and args[i].startswith("--prompt-cache="):
+                del args[i]
+            else:
+                i += 1
         args += ["--prompt-cache", "0"] + extra
     else:
         env.update({"STRATA_LOGPOS": str(out), "STRATA_LOGPOS_TOPK": "2", "STRATA_ROUTE_TAIL_SKIP": env.get("STRATA_ROUTE_TAIL_SKIP", "0")})
@@ -312,7 +319,19 @@ def ceil8(x):
 
 
 def binom_tail_ge(k, n, p):
-    return sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1))
+    if k <= 0:
+        return 1.0
+    if k > n or n <= 0:
+        return 0.0
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    lp, lq, ln = math.log(p), math.log1p(-p), math.lgamma(n + 1)
+    total = 0.0
+    for i in range(k, n + 1):
+        total += math.exp(ln - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * lp + (n - i) * lq)
+    return min(1.0, total)
 
 
 def check(stock, cand, delta=None, seed=1, boots=4000):
@@ -461,6 +480,7 @@ def cmd_gen_neutral(a):
     if a.writer_lib:
         k = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[k] = os.pathsep.join(d for d in a.writer_lib + [env.get(k, "")] if d)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     log = open(a.out + ".writer.log", "w", encoding="utf-8")
     try:
         log.write("# " + " ".join(cmd) + "\n")
@@ -495,17 +515,29 @@ def cmd_gen_neutral(a):
             print("%s: %d prompt, %d forced tokens (writer)" % (r["id"], len(r["ids"]), len(toks)), flush=True)
     finally:
         try:
-            if os.name == "nt":
-                p.terminate()
-            else:
-                os.killpg(p.pid, signal.SIGTERM)
-            p.wait(timeout=60)
-        except Exception:
             try:
-                p.kill()
+                if os.name == "nt":
+                    p.terminate()
+                else:
+                    os.killpg(p.pid, signal.SIGTERM)
+                p.wait(timeout=60)
             except Exception:
-                pass
-        log.close()
+                try:
+                    if os.name == "nt":
+                        p.kill()
+                    else:
+                        os.killpg(p.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                try:
+                    p.wait(timeout=10)
+                except Exception:
+                    pass
+        finally:
+            log.close()
     _write_json_atomic(a.out, {"config": "writer: " + " ".join(cmd), "writer": "neutral", "env": [], "items": items})
     return 0
 

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -94,7 +95,8 @@ int io_threads(int dflt) {
 
 // Branchless power-of-2 O_DIRECT alignment check (avoids integer division on every read req).
 inline bool valid_read_req(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) noexcept {
-    if (length == 0 || align == 0) return false;
+    if (buffer == nullptr || length == 0 || align == 0) return false;
+    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(length)) return false;
     if ((align & (align - 1u)) == 0u) {
         const uint64_t mask = static_cast<uint64_t>(align - 1u);
         return ((offset | static_cast<uint64_t>(length) | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer))) & mask) == 0u;
@@ -208,7 +210,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         return false;
     }
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(impl_->file, &sz)) {
+    if (!GetFileSizeEx(impl_->file, &sz) || sz.QuadPart < 0) {
         err = "DirectFile: cannot size " + path;
         close();
         return false;
@@ -287,6 +289,7 @@ int DirectFile::submit_batch(const ReadReq* reqs, int count, std::string& err) {
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0) return 0;
     int n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -318,7 +321,8 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         c.bytes = entries[i].dwNumberOfBytesTransferred;
         // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
-        out[n++] = c;
+        if (n < max) out[n++] = c;
+        else impl_->immediate.push_back(c);
         impl_->free_reqs.push_back(r);
     }
     return n;
@@ -446,13 +450,26 @@ struct DirectFile::Impl {
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
-            ssize_t got = -1;
-            do {
-                got = pread(fd, p.buffer, p.length, (off_t) p.offset);
-            } while (got < 0 && errno == EINTR);
+            uint32_t total = 0;
+            bool ok = true;
+            while (total < p.length) {
+                ssize_t got = -1;
+                do {
+                    got = ::pread(fd, static_cast<uint8_t*>(p.buffer) + total, p.length - total,
+                                  static_cast<off_t>(p.offset + total));
+                } while (got < 0 && errno == EINTR);
+                if (got < 0) {
+                    ok = false;
+                    break;
+                }
+                if (got == 0) break;  // EOF
+                total += static_cast<uint32_t>(got);
+                // Stop at EOF or an unaligned tail so we never issue an unaligned O_DIRECT pread.
+                if (p.offset + total >= size || (sector_align > 0 && (total % sector_align) != 0)) break;
+            }
             {
                 std::lock_guard<std::mutex> dlk(mu);
-                done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
+                done.push_back(Completion{p.tag, ok ? total : 0u, ok});
             }
             cv_done.notify_one();
             lk.lock();
@@ -465,6 +482,7 @@ struct DirectFile::Impl {
             stop = true;
         }
         cv_work.notify_all();
+        cv_done.notify_all();
         for (std::thread& t : pool) t.join();
         pool.clear();
         stop = false;
@@ -483,12 +501,12 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     // Strict read-only NVMe direct I/O (0 B SSD writes, O_DIRECT bypasses page cache, O_CLOEXEC prevents fd leak).
     impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 #endif
-    if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
+    if (impl_->fd < 0) { err = "DirectFile: cannot open " + path + " (" + std::strerror(errno) + ")"; return false; }
 #if defined(__linux__)
     (void) ::posix_fadvise(impl_->fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
     struct stat st;
-    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
+    if (fstat(impl_->fd, &st) != 0 || st.st_size < 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
 #if defined(__linux__) && defined(STATX_DIOALIGN)
     struct statx stx{};
@@ -513,7 +531,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
 #if defined(__linux__)
-    if (impl_->use_aio) impl_->destroy_aio();
+    if (impl_->use_aio || impl_->aio_ctx != 0 || impl_->wake_efd >= 0) impl_->destroy_aio();
 #endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
@@ -605,8 +623,10 @@ void DirectFile::wake() {
         if (impl_->wake_efd >= 0 && !impl_->wake_pending) {
             impl_->wake_pending = true;
             uint64_t one = 1;
-            const ssize_t r = ::write(impl_->wake_efd, &one, sizeof(one));
-            (void) r;
+            ssize_t r = 0;
+            do {
+                r = ::write(impl_->wake_efd, &one, sizeof(one));
+            } while (r < 0 && errno == EINTR);
         }
         return;
     }
@@ -665,8 +685,10 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                     std::lock_guard<std::mutex> lk(impl_->wake_mu);
                     if (impl_->wake_efd >= 0) {
                         uint64_t v = 0;
-                        const ssize_t r = ::read(impl_->wake_efd, &v, sizeof(v));
-                        (void) r;
+                        ssize_t r = 0;
+                        do {
+                            r = ::read(impl_->wake_efd, &v, sizeof(v));
+                        } while (r < 0 && errno == EINTR);
                         impl_->wake_pending = false;
                         (void) impl_->arm_wake_locked();
                     }
@@ -683,7 +705,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
-        auto ready = [&] { return !impl_->done.empty(); };
+        auto ready = [&] { return !impl_->done.empty() || impl_->stop; };
         if (timeout_ms < 0) impl_->cv_done.wait(lk, ready);
         else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     }

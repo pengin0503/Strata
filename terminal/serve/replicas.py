@@ -70,14 +70,28 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
                                      f'groups ("replicas": [{{"gpus": [0, 1]}}, ...]) or change the count')
         n = len(cards) // spec
         return [cards[i * n:(i + 1) * n] for i in range(spec)]
+    def _backend_key(raw) -> str:
+        b = str(raw or "").strip().lower()
+        if b in ("amd", "rocm", "hip"):
+            return "hip"
+        if b in ("nvidia", "cuda"):
+            return "cuda"
+        if b in ("intel", "sycl"):
+            return "sycl"
+        return b
+
+    default_backend = _backend_key(cfg.get("backend"))
     groups = []
+    tagged = []
     for e in spec:
         g = e.get("gpus") if isinstance(e, dict) else e
-        groups.append(_cards(g))
+        cards_g = _cards(g)
+        groups.append(cards_g)
+        bk = _backend_key(e.get("backend")) if isinstance(e, dict) and e.get("backend") is not None else default_backend
+        tagged.extend((bk, c) for c in cards_g)
     if any(not g for g in groups):
         raise ReplicaConfigError('every replica needs its cards: {"gpus": [0, 1]}')
-    flat = [c for g in groups for c in g]
-    if len(set(flat)) != len(flat):
+    if len(set(tagged)) != len(tagged):
         raise ReplicaConfigError(f"a card is in two replicas: {groups}")
     if len(groups) < 2:
         return []
@@ -255,7 +269,7 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     """The config of replica i: its own cards, log and learned-profile file; the entry's "env" and "args" added."""
     c = copy.deepcopy(cfg)
     spec = cfg.get("replicas")
-    entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
+    entry = spec[i] if isinstance(spec, list) and 0 <= i < len(spec) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
     c.pop("gpu_roles", None)                   # parent roles belong to the full machine, not a single replica
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
@@ -584,14 +598,14 @@ class ReplicaEngine:
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
         e = self.engines[k]
-        self.tl.cur = e
-        _ = self.last                                         # the caller's figures exist before this request (#2892)
         produced: list[int] = []
         held = False
         gen = None
         native_before = None
         nonfinite = False
         try:
+            self.tl.cur = e
+            _ = self.last                                     # the caller's figures exist before this request (#2892)
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)

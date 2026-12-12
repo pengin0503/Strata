@@ -9,11 +9,13 @@ export interface ConfigDocument {
 }
 
 export function configDocument(engine: EngineConfig): ConfigDocument {
+  const ctx = typeof engine.beginner?.contextLength === 'string' && engine.beginner.contextLength ? engine.beginner.contextLength : 'recommended';
+  const expertList = Array.isArray(engine.expert) ? engine.expert : [];
   return {
     ...(engine.extra ?? {}),
     schema: 'strata.engine/1',
     beginner: { ...engine.beginner },
-    expert: { ...Object.fromEntries(engine.expert.map(p => [p.id, p.value])), 'ctx.length': engine.beginner.contextLength === 'recommended' ? '128K' : engine.beginner.contextLength.toUpperCase() },
+    expert: { ...Object.fromEntries(expertList.map(p => [p.id, p.value])), 'ctx.length': ctx === 'recommended' ? '128K' : ctx.toUpperCase() },
   };
 }
 
@@ -51,10 +53,12 @@ export function configPatch(doc: ConfigDocument) {
 }
 
 export function draftParams(engine: EngineConfig, doc: ConfigDocument): ExpertParam[] {
-  const known = new Set(engine.expert.map(p => p.id));
+  const expertList = Array.isArray(engine.expert) ? engine.expert : [];
+  const docExpert = doc.expert ?? {};
+  const known = new Set(expertList.map(p => p.id));
   return [
-    ...engine.expert.map(p => ({ ...p, value: doc.expert[p.id] ?? p.value })),
-    ...Object.entries(doc.expert).filter(([id]) => !known.has(id)).map(([id, value]) => ({
+    ...expertList.map(p => ({ ...p, value: Object.prototype.hasOwnProperty.call(docExpert, p.id) ? docExpert[p.id] : p.value })),
+    ...Object.entries(docExpert).filter(([id]) => !known.has(id)).map(([id, value]) => ({
       id, value, recommended: value, label: id, group: 'Additional settings',
       effect: 'Preserved; no verified engine mapping in this build.',
       type: (typeof value === 'boolean' ? 'toggle' : typeof value === 'number' ? 'number' : 'text') as ExpertParam['type'],
@@ -65,6 +69,8 @@ export function draftParams(engine: EngineConfig, doc: ConfigDocument): ExpertPa
 /** Locate the first grammar error consistently across browser JSON.parse messages. */
 export function jsonErrorOffset(text:string):number {
   let i=0;
+  let depth=0;
+  const MAX_DEPTH=128;
   const whitespace=()=>{while(/[\t\r\n ]/.test(text[i]??'!'))i++;};
   const fail=()=>{throw i;};
   const string=()=>{
@@ -85,10 +91,11 @@ export function jsonErrorOffset(text:string):number {
     whitespace();const c=text[i];
     if(c==='"'){string();return;}
     if(c==='{'||c==='['){
-      const object=c==='{',end=object?'}':']';i++;whitespace();if(text[i]===end){i++;return;}
+      if(++depth>MAX_DEPTH)fail();
+      const object=c==='{',end=object?'}':']';i++;whitespace();if(text[i]===end){i++;depth--;return;}
       while(i<text.length){
         if(object){string();whitespace();if(text[i++]!==':'){i--;fail();}}
-        value();whitespace();if(text[i]===end){i++;return;}
+        value();whitespace();if(text[i]===end){i++;depth--;return;}
         if(text[i++]!==','){i--;fail();}whitespace();
       }fail();
     }

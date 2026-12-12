@@ -87,11 +87,11 @@ function ExpertInput({ param, disabled, onChange }: {
         return <Select ariaLabel={tr(param.label)} value={String(param.value ?? '')} disabled={disabled} options={param.options.map(value => ({ value, label: value }))} onChange={onChange}/>;
     if (param.type === 'toggle')
         return <button className="st-toggle" role="switch" aria-label={tr(param.label)} aria-checked={!!param.value} disabled={disabled} onClick={() => onChange(!param.value)}/>;
-    const emit = (raw: string, isComposing: boolean) => {
+    const emit = (raw: string, isComposing: boolean, commit = false) => {
         if (isComposing || param.type !== 'number') { onChange(raw); return; }
         const normalized = normalizeNumeric(raw);
         const trimmed = normalized.trim();
-        if (trimmed !== '' && !/(?:\.$|^-0?$|-0\.$)/.test(trimmed) && Number.isFinite(Number(trimmed))) {
+        if (trimmed !== '' && (commit || !/(?:\.\d*0$|\.$|^-0?$)/.test(trimmed)) && Number.isFinite(Number(trimmed))) {
             onChange(Number(trimmed));
             return;
         }
@@ -100,5 +100,6 @@ function ExpertInput({ param, disabled, onChange }: {
     return <input id={`run-param-${param.id}`} className="st-input" disabled={disabled} aria-label={tr(param.label)} inputMode={param.type === 'number' ? 'decimal' : undefined} value={String(param.value ?? '')}
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={e => { composing.current = false; emit(e.currentTarget.value, false); }}
+        onBlur={e => { composing.current = false; if (param.type === 'number') emit(e.currentTarget.value, false, true); }}
         onChange={e => emit(e.target.value, composing.current)}/>;
 }

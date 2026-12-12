@@ -33,16 +33,19 @@ struct SpecProbConfig {
             c.enabled = (std::atoi(v) != 0);
         }
         if (const char* v = std::getenv("STRATA_SPEC_MIN_TEMP")) {
-            const float f = std::strtof(v, nullptr);
-            if (std::isfinite(f) && f >= 0.0f) c.min_temp = f;
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end != v && std::isfinite(f) && f >= 0.0f) c.min_temp = f;
         }
         if (const char* v = std::getenv("STRATA_SPEC_PROB_DT")) {
-            const float f = std::strtof(v, nullptr);
-            if (std::isfinite(f) && f >= 0.0f) c.draft_temp = f;
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end != v && std::isfinite(f) && f >= 0.0f) c.draft_temp = f;
         }
         if (const char* v = std::getenv("STRATA_SPEC_PROB_GATE")) {
-            const float f = std::strtof(v, nullptr);
-            if (std::isfinite(f) && f >= 0.0f && f <= 1.0f) c.accept_gate = f;
+            char* end = nullptr;
+            const float f = std::strtof(v, &end);
+            if (end != v && std::isfinite(f) && f >= 0.0f && f <= 1.0f) c.accept_gate = f;
         }
         return c;
     }
@@ -111,6 +114,7 @@ struct SpecProbScratch {
     }
 
     void ensure_target_rows(int n_rows, int full_vocab) {
+        if (n_rows <= 0 || full_vocab <= 0) return;
         if (static_cast<int>(target_p.size()) < n_rows) {
             const size_t old_sz = target_p.size();
             target_p.resize(static_cast<size_t>(n_rows));
@@ -164,7 +168,7 @@ inline int32_t sample_spec_prob_draft(
     if (!draft_logits || draft_rows <= 0) return 0;
 
     SamplerConfig dcfg;
-    dcfg.temperature = std::max(draft_temp, 1e-4f);
+    dcfg.temperature = (std::isfinite(draft_temp) && draft_temp > 1e-4f) ? draft_temp : 1e-4f;
     dcfg.top_k = std::min(draft_rows, 256);
     dcfg.top_p = 1.0f;
     dcfg.min_p = 0.0f;
@@ -178,6 +182,7 @@ inline int32_t sample_spec_prob_draft(
     if (cands.empty()) return 0;
 
     for (const auto& c : cands) {
+        if (c.id < 0 || c.id >= draft_rows) continue;
         const int32_t full_id = frspec_ids ? frspec_ids[c.id] : c.id;
         if (full_id >= 0 && full_id < full_vocab) {
             out_q[static_cast<size_t>(full_id)] = c.prob;
@@ -205,7 +210,7 @@ inline int32_t sample_spec_prob_draft(
     if (!draft_logits || draft_rows <= 0 || full_vocab <= 0) return 0;
 
     SamplerConfig dcfg;
-    dcfg.temperature = std::max(draft_temp, 1e-4f);
+    dcfg.temperature = (std::isfinite(draft_temp) && draft_temp > 1e-4f) ? draft_temp : 1e-4f;
     dcfg.top_k = std::min(draft_rows, 256);
     dcfg.top_p = 1.0f;
     dcfg.min_p = 0.0f;
@@ -219,6 +224,7 @@ inline int32_t sample_spec_prob_draft(
     if (cands.empty()) return 0;
 
     for (const auto& c : cands) {
+        if (c.id < 0 || c.id >= draft_rows) continue;
         const int32_t full_id = frspec_ids ? frspec_ids[c.id] : c.id;
         if (full_id >= 0 && full_id < full_vocab) {
             out_q[static_cast<size_t>(full_id)] = c.prob;
@@ -242,6 +248,12 @@ inline SpeculativeResult verify_dense_rows_exact(
     const std::vector<std::vector<float>>& draft_q_rows,
     const std::vector<std::vector<float>>& target_p_rows,
     Rng& rng) {
+    if (K < 0) {
+        throw std::invalid_argument("K must be >= 0");
+    }
+    if (K > 0 && draft_ids == nullptr) {
+        throw std::invalid_argument("draft_ids must not be null when K > 0");
+    }
     const size_t ku = static_cast<size_t>(K);
     if (draft_q_rows.size() < ku) {
         throw std::invalid_argument("draft_probs.size() must be >= K");
@@ -310,8 +322,10 @@ inline int32_t sample_categorical_sparse_exact(
     }
     sorted_ids.assign(touched.begin(), touched.end());
     std::sort(sorted_ids.begin(), sorted_ids.end());
+    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()), sorted_ids.end());
     double total = 0.0;
     for (int32_t id : sorted_ids) {
+        if (id < 0 || static_cast<size_t>(id) >= probs.size()) continue;
         const float p = probs[static_cast<size_t>(id)];
         if (std::isfinite(p) && p > 0.0f) {
             total += static_cast<double>(p);
@@ -323,8 +337,9 @@ inline int32_t sample_categorical_sparse_exact(
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     const double target = uni(rng) * total;
     double cumsum = 0.0;
-    int32_t last_positive = sorted_ids[0];
+    int32_t last_positive = -1;
     for (int32_t id : sorted_ids) {
+        if (id < 0 || static_cast<size_t>(id) >= probs.size()) continue;
         const float p = probs[static_cast<size_t>(id)];
         if (std::isfinite(p) && p > 0.0f) {
             last_positive = id;
@@ -334,7 +349,7 @@ inline int32_t sample_categorical_sparse_exact(
             }
         }
     }
-    return last_positive;
+    return last_positive >= 0 ? last_positive : LosslessSampler::sample_categorical(probs, rng);
 }
 
 template <typename Rng>
@@ -350,10 +365,17 @@ inline int32_t sample_residual_sparse_exact(
     }
     sorted_ids.assign(target_touched.begin(), target_touched.end());
     std::sort(sorted_ids.begin(), sorted_ids.end());
+    sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()), sorted_ids.end());
     sparse_res.resize(sorted_ids.size());
     double sum = 0.0;
     for (size_t k = 0; k < sorted_ids.size(); ++k) {
-        const size_t idx = static_cast<size_t>(sorted_ids[k]);
+        const int32_t raw_id = sorted_ids[k];
+        if (raw_id < 0 || static_cast<size_t>(raw_id) >= target_p.size() ||
+            static_cast<size_t>(raw_id) >= draft_q.size()) {
+            sparse_res[k] = 0.0;
+            continue;
+        }
+        const size_t idx = static_cast<size_t>(raw_id);
         const double tp = (std::isfinite(target_p[idx]) && target_p[idx] > 0.0f)
                               ? static_cast<double>(target_p[idx])
                               : 0.0;
@@ -374,7 +396,7 @@ inline int32_t sample_residual_sparse_exact(
     std::uniform_real_distribution<double> uni(0.0, 1.0);
     const double u = uni(rng) * sum;
     double cumsum = 0.0;
-    int32_t last_positive = sorted_ids[0];
+    int32_t last_positive = -1;
     for (size_t k = 0; k < sorted_ids.size(); ++k) {
         if (sparse_res[k] > 0.0) {
             last_positive = sorted_ids[k];
@@ -384,7 +406,8 @@ inline int32_t sample_residual_sparse_exact(
             }
         }
     }
-    return last_positive;
+    return last_positive >= 0 ? last_positive
+                              : sample_categorical_sparse_exact(target_p, target_touched, sorted_ids, rng);
 }
 
 template <typename Rng>
@@ -397,12 +420,21 @@ inline SpeculativeResult verify_sparse_rows_exact(
     std::vector<int32_t>& sorted_ids,
     std::vector<double>& sparse_res,
     Rng& rng) {
+    if (K < 0) {
+        throw std::invalid_argument("K must be >= 0");
+    }
+    if (K > 0 && draft_ids == nullptr) {
+        throw std::invalid_argument("draft_ids must not be null when K > 0");
+    }
     const size_t ku = static_cast<size_t>(K);
     if (draft_q_rows.size() < ku) {
         throw std::invalid_argument("draft_probs.size() must be >= K");
     }
     if (target_p_rows.size() < ku + 1) {
         throw std::invalid_argument("target_probs.size() must be >= K + 1");
+    }
+    if (target_p_touched.size() < ku + 1) {
+        throw std::invalid_argument("target_p_touched.size() must be >= K + 1");
     }
 
     SpeculativeResult result;
@@ -468,16 +500,26 @@ inline SpeculativeResult verify_spec_prob_round(
     std::vector<int32_t>& mutable_history,
     const SamplerConfig& target_cfg,
     Rng& rng) {
+    if (K < 0 || full_vocab <= 0 || target_logits_flat == nullptr || (K > 0 && draft_ids == nullptr)) {
+        throw std::invalid_argument("invalid arguments to verify_spec_prob_round");
+    }
     const int N = K + 1;
     scratch.ensure_target_rows(N, full_vocab);
     const size_t base_hist_len = mutable_history.size();
     mutable_history.reserve(base_hist_len + static_cast<size_t>(K));
+    struct HistoryGuard {
+        std::vector<int32_t>& h;
+        size_t n;
+        ~HistoryGuard() { h.resize(n); }
+    } hist_guard{mutable_history, base_hist_len};
 
     for (int i = 0; i < N; ++i) {
         auto& dense = scratch.target_p[static_cast<size_t>(i)];
         auto& touched = scratch.target_p_touched[static_cast<size_t>(i)];
         for (int32_t id : touched) {
-            dense[static_cast<size_t>(id)] = 0.0f;
+            if (id >= 0 && id < full_vocab) {
+                dense[static_cast<size_t>(id)] = 0.0f;
+            }
         }
         touched.clear();
 
@@ -485,12 +527,13 @@ inline SpeculativeResult verify_spec_prob_round(
         LosslessSampler::compute_candidates_into(
             row, static_cast<size_t>(full_vocab), mutable_history, target_cfg, scratch.cands);
         for (const auto& c : scratch.cands) {
-            dense[static_cast<size_t>(c.id)] = c.prob;
-            touched.push_back(c.id);
+            if (c.id >= 0 && c.id < full_vocab) {
+                dense[static_cast<size_t>(c.id)] = c.prob;
+                touched.push_back(c.id);
+            }
         }
         if (i < K) mutable_history.push_back(draft_ids[i]);
     }
-    mutable_history.resize(base_hist_len);
 
     return detail::verify_sparse_rows_exact(
         draft_ids, K, scratch.draft_q, scratch.target_p, scratch.target_p_touched,
@@ -509,6 +552,9 @@ inline SpeculativeResult verify_spec_prob_round(
     const std::vector<int32_t>& base_history,
     const SamplerConfig& target_cfg,
     Rng& rng) {
+    if (K < 0 || full_vocab <= 0 || target_logits_flat == nullptr || (K > 0 && draft_ids == nullptr)) {
+        throw std::invalid_argument("invalid arguments to verify_spec_prob_round");
+    }
     const int N = K + 1;
     thread_local SpecProbScratch tl_scratch;
     thread_local std::vector<int32_t> tl_history;
@@ -520,7 +566,9 @@ inline SpeculativeResult verify_spec_prob_round(
         auto& dense = tl_scratch.target_p[static_cast<size_t>(i)];
         auto& touched = tl_scratch.target_p_touched[static_cast<size_t>(i)];
         for (int32_t id : touched) {
-            dense[static_cast<size_t>(id)] = 0.0f;
+            if (id >= 0 && id < full_vocab) {
+                dense[static_cast<size_t>(id)] = 0.0f;
+            }
         }
         touched.clear();
 
@@ -528,8 +576,10 @@ inline SpeculativeResult verify_spec_prob_round(
         LosslessSampler::compute_candidates_into(
             row, static_cast<size_t>(full_vocab), tl_history, target_cfg, tl_scratch.cands);
         for (const auto& c : tl_scratch.cands) {
-            dense[static_cast<size_t>(c.id)] = c.prob;
-            touched.push_back(c.id);
+            if (c.id >= 0 && c.id < full_vocab) {
+                dense[static_cast<size_t>(c.id)] = c.prob;
+                touched.push_back(c.id);
+            }
         }
         if (i < K) tl_history.push_back(draft_ids[i]);
     }

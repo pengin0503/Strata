@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/client';
+import { useImeKeys } from '../lib/ime-keys';
 import { Btn } from './ui';
 
 export type KldTierCode = 'OFF' | 'GOLD_AUTO_ACCEPT' | 'SILVER_ACCEPTABLE' | 'REJECT';
@@ -135,8 +136,12 @@ export function LocalRlhfSetting() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const ime = useImeKeys();
   const mounted = useRef(true);
   const opSeq = useRef(0);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const refreshController = useRef<AbortController | null>(null);
 
   const isEnabled = status.enabled === true;
 
@@ -154,14 +159,18 @@ export function LocalRlhfSetting() {
         : typeof (data as { autoTest?: boolean } | null | undefined)?.autoTest === 'boolean'
           ? (data as { autoTest: boolean }).autoTest
           : prev.rlvrEnabled;
+    const nextPairCount =
+      typeof data?.pairCount === 'number' && Number.isFinite(data.pairCount) && data.pairCount >= 0
+        ? Math.floor(data.pairCount)
+        : prev.pairCount;
     return {
       ...prev,
       ...data,
       enabled,
       rlvrEnabled: enabled && rawRlvr === true,
       hybridAlpha: clampAlpha(rawAlpha),
-      pairCount: typeof data?.pairCount === 'number' && Number.isFinite(data.pairCount) ? data.pairCount : prev.pairCount,
-      rewardModelStatus: data?.rewardModelStatus ?? prev.rewardModelStatus,
+      pairCount: nextPairCount,
+      rewardModelStatus: typeof data?.rewardModelStatus === 'string' && data.rewardModelStatus ? data.rewardModelStatus : prev.rewardModelStatus,
       activeAdapter: data?.activeAdapter ?? null,
       abMode: data?.abMode ?? prev.abMode ?? 'all_turns',
       deltaKld: enabled ? (typeof data?.deltaKld === 'number' && Number.isFinite(data.deltaKld) ? data.deltaKld : prev.deltaKld ?? 0) : 0,
@@ -172,16 +181,19 @@ export function LocalRlhfSetting() {
     };
   };
 
-  const refreshStatus = async (signal?: AbortSignal) => {
+  const refreshStatus = async (signal?: AbortSignal, expectedSeq?: number) => {
     const data = await api.get<Partial<LocalRlhfStatus>>(ROUTES.status, signal);
     if (!mounted.current || signal?.aborted) return;
+    if (expectedSeq !== undefined && expectedSeq !== opSeq.current) return;
     setStatus(prev => mergeStatus(prev, data));
   };
 
   useEffect(() => {
     mounted.current = true;
+    const initSeq = opSeq.current;
     const controller = new AbortController();
-    refreshStatus(controller.signal)
+    refreshController.current = controller;
+    refreshStatus(controller.signal, initSeq)
       .catch(() => {
         if (mounted.current && !controller.signal.aborted) {
           setError('ローカル RLHF の状態を取得できませんでした（現在は OFF・ΔKLD = 0）。');
@@ -193,16 +205,19 @@ export function LocalRlhfSetting() {
     return () => {
       mounted.current = false;
       controller.abort();
+      refreshController.current?.abort();
     };
   }, []);
 
   const persistSettings = async (patch: Partial<LocalRlhfSettings>) => {
+    refreshController.current?.abort();
     const seq = ++opSeq.current;
-    const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : status.enabled === true;
+    const current = statusRef.current;
+    const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : current.enabled === true;
     const nextSettings: LocalRlhfSettings = {
       enabled: nextEnabled,
-      rlvrEnabled: nextEnabled ? (patch.rlvrEnabled ?? status.rlvrEnabled) === true : false,
-      hybridAlpha: clampAlpha(patch.hybridAlpha ?? status.hybridAlpha),
+      rlvrEnabled: nextEnabled ? (patch.rlvrEnabled ?? current.rlvrEnabled) === true : false,
+      hybridAlpha: clampAlpha(patch.hybridAlpha ?? current.hybridAlpha),
     };
 
     setStatus(prev => ({ ...prev, ...nextSettings }));
@@ -232,7 +247,9 @@ export function LocalRlhfSetting() {
   };
 
   const triggerTrain = async () => {
-    if (status.enabled !== true) return;
+    const current = statusRef.current;
+    if (current.enabled !== true) return;
+    refreshController.current?.abort();
     const seq = ++opSeq.current;
     setBusy(true);
     setNotice('');
@@ -241,15 +258,18 @@ export function LocalRlhfSetting() {
       const res = await api.post<{ ok?: boolean; message?: string; status?: Partial<LocalRlhfStatus> }>(
         ROUTES.train,
         {
-          rlvrEnabled: status.rlvrEnabled,
-          hybridAlpha: clampAlpha(status.hybridAlpha),
+          rlvrEnabled: current.rlvrEnabled,
+          hybridAlpha: clampAlpha(current.hybridAlpha),
         },
       );
       if (!mounted.current || seq !== opSeq.current) return;
       if (res?.status) {
         setStatus(prev => mergeStatus(prev, res.status));
       } else {
-        await refreshStatus();
+        refreshController.current?.abort();
+        const controller = new AbortController();
+        refreshController.current = controller;
+        await refreshStatus(controller.signal, seq);
       }
       if (mounted.current && seq === opSeq.current) {
         setNotice(res?.message ?? '軽量学習（Reward + lm_head LoRA）を実行しました。');
@@ -264,6 +284,7 @@ export function LocalRlhfSetting() {
   };
 
   const triggerRollback = async () => {
+    refreshController.current?.abort();
     const seq = ++opSeq.current;
     setBusy(true);
     setNotice('');
@@ -278,7 +299,10 @@ export function LocalRlhfSetting() {
         setStatus(prev => mergeStatus(prev, { ...res.status, activeAdapter: null, deltaKld: 0 }));
       } else {
         setStatus(prev => ({ ...prev, activeAdapter: null, deltaKld: 0, kldTier: DEFAULT_STATUS.kldTier }));
-        await refreshStatus().catch(() => undefined);
+        refreshController.current?.abort();
+        const controller = new AbortController();
+        refreshController.current = controller;
+        await refreshStatus(controller.signal, seq).catch(() => undefined);
       }
       if (mounted.current && seq === opSeq.current) {
         setNotice(res?.message ?? 'アダプタを解除し、ΔKLD = 0 の初期状態に戻しました。');
@@ -298,16 +322,16 @@ export function LocalRlhfSetting() {
   const kldTier = status.kldTier ?? DEFAULT_STATUS.kldTier!;
   const tierTone = kldTierTone(isEnabled ? kldTier.tier : 'OFF');
   const rawBonN = status.adaptiveBon?.scheduledN;
-  const bonScheduledN = isEnabled ? (typeof rawBonN === 'number' && Number.isFinite(rawBonN) ? rawBonN : 4) : 1;
+  const bonScheduledN = isEnabled ? (typeof rawBonN === 'number' && Number.isFinite(rawBonN) && rawBonN >= 1 ? Math.floor(rawBonN) : 4) : 1;
   const rawAccept = status.rsd?.acceptRate;
   const rsdAcceptPct = typeof rawAccept === 'number' && Number.isFinite(rawAccept) ? Math.min(100, Math.max(0, Math.round(rawAccept * 100))) : 0;
   const rawSavings = status.rsd?.estimatedFlopsSavingsRatio;
   const rsdSavingsPct = typeof rawSavings === 'number' && Number.isFinite(rawSavings) ? Math.min(100, Math.max(0, Math.round(rawSavings * 100))) : 0;
   const rawCap = status.vram?.safeCapMiB;
-  const safeCapMiB = typeof rawCap === 'number' && Number.isFinite(rawCap) ? rawCap : 14848;
+  const safeCapMiB = typeof rawCap === 'number' && Number.isFinite(rawCap) && rawCap > 0 ? Math.round(rawCap) : 14848;
   const rawHeadroom = status.vram?.headroom?.headroomMiB;
-  const headroomMiB = typeof rawHeadroom === 'number' && Number.isFinite(rawHeadroom) ? rawHeadroom : undefined;
-  const safePairCount = Number.isFinite(status.pairCount) ? status.pairCount : 0;
+  const headroomMiB = typeof rawHeadroom === 'number' && Number.isFinite(rawHeadroom) ? Math.max(0, Math.round(rawHeadroom)) : undefined;
+  const safePairCount = Number.isFinite(status.pairCount) && status.pairCount >= 0 ? Math.floor(status.pairCount) : 0;
 
   return (
     <section className="st-card stack" aria-label="ローカル RLHF 設定">
@@ -365,8 +389,9 @@ export function LocalRlhfSetting() {
               setStatus(prev => ({ ...prev, hybridAlpha: nextAlpha }));
             }}
             onMouseUp={e => void persistSettings({ hybridAlpha: clampAlpha(Number((e.target as HTMLInputElement).value)) })}
+            {...ime.events}
             onKeyDown={e => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) {
+              if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') {
                 if (e.key === 'Enter' || e.key === 'Escape') {
                   e.preventDefault();
                   e.stopPropagation();
@@ -374,7 +399,7 @@ export function LocalRlhfSetting() {
               }
             }}
             onKeyUp={e => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') return;
               if (RANGE_COMMIT_KEYS.has(e.key)) {
                 void persistSettings({ hybridAlpha: clampAlpha(Number((e.target as HTMLInputElement).value)) });
               }
@@ -411,7 +436,7 @@ export function LocalRlhfSetting() {
                 background: tierTone.background,
               }}
             >
-              {isEnabled ? kldTier.label : 'OFF (ΔKLD = 0)'}
+              {isEnabled ? (kldTier.label || 'OFF (ΔKLD = 0)') : 'OFF (ΔKLD = 0)'}
             </span>
           </div>
           <div className="row" style={{ justifyContent: 'space-between' }}>

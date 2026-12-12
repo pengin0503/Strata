@@ -15,12 +15,11 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 import json
 import math
 import re
-import sys
 from typing import Any, Deque, Dict, List, NamedTuple, Optional, Tuple
 
 
@@ -114,18 +113,27 @@ class CoSchedulerConfig:
             )
         if self.explore_k_min < 1 or self.explore_k_max > 2 or self.explore_k_min > self.explore_k_max:
             raise ValueError("explore_k bounds must satisfy 1 <= explore_k_min <= explore_k_max <= 2.")
+        if self.tool_call_k_min < 1 or self.tool_call_k_max < self.tool_call_k_min:
+            raise ValueError("Invalid tool_call_k bounds.")
         if self.answer_k_min < 1 or self.answer_k_max < self.answer_k_min:
             raise ValueError("Invalid answer_k bounds.")
+        if self.converge_k_cap < 1 or self.default_fixed_k < 1:
+            raise ValueError("converge_k_cap and default_fixed_k must be >= 1.")
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
-        if not isinstance(self.base_decode_ms, (int, float)) or not math.isfinite(self.base_decode_ms) or self.base_decode_ms <= 0.0:
+        if not isinstance(self.base_decode_ms, (int, float)) or isinstance(self.base_decode_ms, bool) or not math.isfinite(self.base_decode_ms) or self.base_decode_ms <= 0.0:
             raise ValueError("base_decode_ms must be finite and > 0.")
         for _fname, _fval in (
             ("draft_token_ms", self.draft_token_ms),
             ("verify_linear_slope", self.verify_linear_slope),
             ("verify_quad_slope", self.verify_quad_slope),
+            ("explore_entropy_threshold", self.explore_entropy_threshold),
+            ("converge_entropy_threshold", self.converge_entropy_threshold),
+            ("sam_repeat_threshold", self.sam_repeat_threshold),
+            ("sam_tree_boost_alpha_bonus", self.sam_tree_boost_alpha_bonus),
+            ("sam_draft_cost_discount", self.sam_draft_cost_discount),
         ):
-            if not isinstance(_fval, (int, float)) or not math.isfinite(_fval) or _fval < 0.0:
+            if not isinstance(_fval, (int, float)) or isinstance(_fval, bool) or not math.isfinite(_fval) or _fval < 0.0:
                 raise ValueError(f"{_fname} must be finite and >= 0.")
 
 
@@ -143,6 +151,7 @@ DECS_NRP_PATTERNS: Tuple[re.Pattern[str], ...] = (
 )
 
 _TOKEN_SPLIT_RE = re.compile(r"\w+|[^\w\s]", re.UNICODE)
+_TOOL_CALL_TAG_RE = re.compile(r"<\s*(/?)\s*tool_call\b[^>]*>", re.IGNORECASE)
 
 
 class AutoSAMTracker:
@@ -228,7 +237,7 @@ class ToolCallGuard:
         if chunk:
             combined = self._carry + chunk
             # Count open and close tags in order
-            for match in re.finditer(r"<\s*(/?)\s*tool_call\b[^>]*>", combined, re.IGNORECASE):
+            for match in _TOOL_CALL_TAG_RE.finditer(combined):
                 is_close = bool(match.group(1))
                 if is_close:
                     self._depth = max(0, self._depth - 1)
@@ -269,7 +278,7 @@ def estimate_acceptance_from_entropy(
     z = max(-60.0, min(60.0, 1.30 * (h - 1.30)))
     alpha = 1.0 / (1.0 + math.exp(z))
     if sam_tree_boost and sam_match_len >= 3:
-        bonus_cap = sam_alpha_bonus if isinstance(sam_alpha_bonus, (int, float)) and math.isfinite(sam_alpha_bonus) else 0.12
+        bonus_cap = sam_alpha_bonus if isinstance(sam_alpha_bonus, (int, float)) and not isinstance(sam_alpha_bonus, bool) and math.isfinite(sam_alpha_bonus) else 0.12
         bonus = min(max(0.0, bonus_cap), 0.03 * sam_match_len)
         alpha = min(0.96, alpha + bonus)
     return max(0.05, min(0.96, alpha))
@@ -338,6 +347,8 @@ def compute_verify_cost_optimal_k(
     sam_tree_boost: bool = False,
 ) -> Tuple[int, float]:
     """Select K in [k_min, k_max] maximizing MLSys 2026 verification-cost-adjusted throughput."""
+    if k_max < k_min:
+        k_max = k_min
     best_k = k_min
     best_tps = -1.0
     for k in range(k_min, k_max + 1):

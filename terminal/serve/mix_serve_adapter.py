@@ -11,6 +11,8 @@ Hardware-free module that provides:
 
 from __future__ import annotations
 
+import math
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Tuple
 
@@ -148,8 +150,10 @@ def compute_safe_prefill_chunk(
     requested_chunk: int = 2048,
 ) -> MixServeBudget:
     """Compute resident/peak VRAM and step down prefill chunk to preserve 512 MiB margin."""
-    if n_ctx <= 0:
+    if type(n_ctx) is not int or n_ctx <= 0:
         raise ValueError("n_ctx must be positive.")
+    if type(requested_chunk) is not int or requested_chunk <= 0:
+        raise ValueError("requested_chunk must be a positive integer.")
     fmt = select_kv_format(n_ctx, kv_format)
     canonical_profile = normalize_os_profile(os_profile)
     safe_cap = OS_VRAM_CAPS_MIB[canonical_profile]
@@ -207,6 +211,9 @@ def build_mix_serve_plan(
     """Build ``strata-mix --serve`` argv and sanitized environment variables."""
     if frspec_profile not in VALID_FRSPEC_PROFILES:
         raise ValueError(f"Unsupported FR-Spec profile: {frspec_profile!r}")
+    if (not isinstance(temperature, (int, float)) or isinstance(temperature, bool)
+            or not math.isfinite(temperature) or temperature < 0.0):
+        raise ValueError(f"temperature must be a finite non-negative number, got {temperature!r}")
 
     budget = compute_safe_prefill_chunk(
         n_ctx=n_ctx,
@@ -232,16 +239,19 @@ def build_mix_serve_plan(
 
     # Auto-attach sibling MTP drafter if present beside model_path for 2x+ decode speedup.
     if model_path:
-        import os as _os
-        _mdir = _os.path.dirname(model_path)
-        if _mdir and _os.path.isdir(_mdir):
+        _mdir = os.path.dirname(model_path)
+        if _mdir and os.path.isdir(_mdir):
+            try:
+                _entries = os.listdir(_mdir)
+            except OSError:
+                _entries = []
             _mtp_cands = sorted(
-                f for f in _os.listdir(_mdir)
+                f for f in _entries
                 if f.endswith(".strata") and "mtp" in f.lower()
             )
             if _mtp_cands:
                 _ptq = [f for f in _mtp_cands if "ptq" in f.lower()]
-                _mtp_file = _os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
+                _mtp_file = os.path.join(_mdir, _ptq[0] if _ptq else _mtp_cands[0])
                 argv.extend(["--mtp", _mtp_file, "--spec", "auto"])
 
     env: Dict[str, str] = {}
@@ -389,23 +399,39 @@ def parse_mix_serve_line(line: str) -> Dict[str, object]:
                 kv[k] = v
         return {"kind": "INFO", "fields": kv}
     if tag == "READY" and len(parts) >= 2:
-        return {
-            "kind": "READY",
-            "max_ctx": int(parts[1]),
-            "supports_stop": "stop" in parts[2:],
-        }
+        try:
+            return {
+                "kind": "READY",
+                "max_ctx": int(parts[1]),
+                "supports_stop": "stop" in parts[2:],
+            }
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
     if tag == "RESUME" and len(parts) >= 2:
-        return {"kind": "RESUME", "reused_tokens": int(parts[1])}
+        try:
+            return {"kind": "RESUME", "reused_tokens": int(parts[1])}
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
     if tag == "PP" and len(parts) >= 5:
-        return {
-            "kind": "PP",
-            "done": int(parts[1]),
-            "total": int(parts[2]),
-            "ms": float(parts[3]),
-            "tok_s": float(parts[4]),
-        }
+        try:
+            done, total = int(parts[1]), int(parts[2])
+            ms, tok_s = float(parts[3]), float(parts[4])
+            if not (math.isfinite(ms) and math.isfinite(tok_s)):
+                return {"kind": "UNKNOWN", "raw": stripped}
+            return {
+                "kind": "PP",
+                "done": done,
+                "total": total,
+                "ms": ms,
+                "tok_s": tok_s,
+            }
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
     if tag == "T" and len(parts) >= 2:
-        return {"kind": "T", "token_id": int(parts[1])}
+        try:
+            return {"kind": "T", "token_id": int(parts[1])}
+        except ValueError:
+            return {"kind": "UNKNOWN", "raw": stripped}
     if tag in ("STAT", "DONE"):
         kv = {}
         for item in parts[1:]:
@@ -447,6 +473,8 @@ class MockMixServeSession:
         if len(parts) < 3:
             raise ValueError("GEN requires <max_new> and comma-separated token IDs.")
         max_new = int(parts[1])
+        if max_new < 0:
+            raise ValueError("max_new must be non-negative.")
         token_str = parts[-1]
         prompt_tokens = [int(t) for t in token_str.split(",") if t]
         params: Dict[str, str] = {}
@@ -456,6 +484,8 @@ class MockMixServeSession:
                 params[k] = v
 
         temperature = float(params.get("temperature", "0.0"))
+        if not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError("temperature must be a finite non-negative number.")
         can_resume = (
             len(self.last_tokens) > 0
             and len(prompt_tokens) >= len(self.last_tokens)

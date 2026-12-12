@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,7 @@ constexpr int A_STRIDE = 48;
 #define STRATA_DENSE_FP4_DEV 1
 #endif
 
+#if defined(STRATA_DENSE_FP4_DEV)
 template <int O>
 __device__ __forceinline__ float warp_xor_f32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
@@ -70,7 +72,6 @@ __device__ __forceinline__ uint32_t ld32_fast(const uint8_t* p, bool aligned4) {
     return aligned4 ? __ldg(reinterpret_cast<const uint32_t*>(p)) : ld32_u(p);
 }
 
-#if defined(STRATA_DENSE_FP4_DEV)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
     return (uint32_t) __cvta_generic_to_shared(p);
 }
@@ -424,19 +425,19 @@ bool available() {
 }
 
 bool enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_DENSE_FP4");
-        if (v == nullptr || v[0] == '\0') return 1;
-        return std::atoi(v) != 0 ? 1 : 0;
-    }();
-    return env != 0 && available();
+    const char* v = std::getenv("STRATA_PF_DENSE_FP4");
+    const bool env_on = (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
+    return env_on && available();
 }
 
 bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_t T, int64_t N, int64_t K,
                     int64_t ldy, float beta, void* stream) {
     if (!enabled()) return false;
+    if (X_f16 == nullptr || W_nvfp4 == nullptr || Y == nullptr) return false;
     if (T < 32 || N < 64 || K < 64 || (K & 63) != 0) return false;
     if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    if (T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX) return false;
 
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
@@ -457,6 +458,7 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
                 st.act_buf = nullptr;
                 st.act_cap = 0;
             }
+            if (need > ~(size_t) 65535u) return false;
             const size_t alloc = (need + 65535u) & ~(size_t) 65535u;
             if (cudaMalloc((void**) &st.act_buf, alloc) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -470,6 +472,7 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const unsigned qgrid = (unsigned) std::min<int64_t>((nblk + 7) / 8, 0x7fffffffLL);
     quant_f16_to_nvfp4_kernel<<<qgrid, 256, 0, cs>>>(X_f16, nblk, x_act);
+    if (cudaGetLastError() != cudaSuccess) return false;
 
     const unsigned gx = (unsigned) ((T + BN - 1) / BN);
     const unsigned gy = (unsigned) std::min<int64_t>((N + BM - 1) / BM, 65535LL);
@@ -478,10 +481,13 @@ bool gemm_f16_nvfp4(const uint16_t* X_f16, const void* W_nvfp4, float* Y, int64_
                                               (int) K, (int) ldy, beta);
     if (cudaGetLastError() != cudaSuccess) return false;
 
-    if (!st.logged) {
-        st.logged = true;
-        std::fprintf(stderr, "strata prefill: Blackwell mxf4nvf4 Tensor Core dense NVFP4 GEMM active "
-                             "(STRATA_PF_DENSE_FP4=0 disables)\n");
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!st.logged) {
+            st.logged = true;
+            std::fprintf(stderr, "strata prefill: Blackwell mxf4nvf4 Tensor Core dense NVFP4 GEMM active "
+                                 "(STRATA_PF_DENSE_FP4=0 disables)\n");
+        }
     }
     return true;
 }

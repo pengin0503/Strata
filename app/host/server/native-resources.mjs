@@ -9,6 +9,7 @@ const ENGINE_DEFAULT_RESERVE_MIB=700;
 const COMPUTE_ONLY_RESERVE_MIB=512;
 
 const wholeMib=v=>(typeof v==='number'||(typeof v==='string'&&v.trim()!==''))&&Number.isFinite(Number(v))&&Number(v)>=0?Math.trunc(Number(v)):null;
+const plainObj=v=>v&&typeof v==='object'&&!Array.isArray(v)?v:null;
 
 /** The graphics memory the person asked to keep free, or null when they asked for nothing (#3215 #3270): the Expert setting of this load,
  *  "user_args", the setting saved for the model ("vram_reserve_mib", unless it is the value the app itself wrote last), or a value written by hand into "args"
@@ -32,10 +33,11 @@ export function defaultReserves(config,hardware,baselineReserve=0){
  const safeBaseline=wholeMib(baselineReserve)??0;
  const placement=Array.isArray(cfg.gpu)?cfg.gpu:[cfg.gpu??0];
  const placed=(Array.isArray(hardware?.gpus)?hardware.gpus:[]).filter(g=>g&&typeof g==='object'&&placement.includes(g.index)),gpuMemory=placed.map(g=>Number(g.vram_gb)).filter(n=>Number.isFinite(n)&&n>0);
+ const minVram=gpuMemory.length?Math.min(...gpuMemory):0;
  const headless=placed.length>0&&placed.every(computeOnly);   // no display on the card (the desktop is on an integrated GPU): no desktop to keep room for
  /* Only a picture reader that runs on the GPU needs VRAM of its own: the CPU reader (vision.gpu false) took the same 2048 floor and cost a 12 GB card a quarter of its expert cache (0.2.3 tuning, notes-023-tune.md). */
  const pictures=cfg.vision?(typeof cfg.vision==='object'?Boolean(cfg.vision.gpu):true):false;
- const floor=headless?(pictures?ENGINE_DEFAULT_RESERVE_MIB:COMPUTE_ONLY_RESERVE_MIB):gpuMemory.length&&Math.min(...gpuMemory)>16?1024:1536;
+ const floor=headless?(pictures?ENGINE_DEFAULT_RESERVE_MIB:COMPUTE_ONLY_RESERVE_MIB):minVram>16?1024:1536;
  const safety=headless?floor:Math.max(pictures?2048:floor,safeBaseline);
  /* A card that shares the PC's memory (Strix Halo, other APUs) has no memory of its own to keep a fifth of: that fifth is RAM, and "Leave 20% for my work" already keeps it
   *  through the RAM budget. A fifth of the shared pool here held back 16 GB of expert cache for nothing (#3510); the display floor stays. */
@@ -47,8 +49,8 @@ export function defaultReserves(config,hardware,baselineReserve=0){
   *  the floor below, as before (with no reserve at all a Windows engine applies its own 2560 MiB floor, which hung UD-Q4_K_XL on Strix Halo: G16). */
  if(shared){const own=safeBaseline>0?safeBaseline:placement.length===1&&placed.length===1&&wholeMib(placed[0].setup_reserve_mib)>0?wholeMib(placed[0].setup_reserve_mib):null;if(own!==null)return {work:own,performance:own};}
  /* "work" keeps a fifth of the card, but on a card of 16 GB or less no more than 1536 MiB: a fifth of 12 GB (2457) cost 20% of the speed against 1536, which already leaves 1.1 GiB of VRAM free after the load (RTX 5070, Gyro-S 64K, 5 pairs; notes-023-tune.md). */
- const fifth=gpuMemory.length?Math.floor(Math.min(...gpuMemory)*1024*.2):0,cap=gpuMemory.length&&Math.min(...gpuMemory)<=16?1536:Infinity;
- return {work:gpuMemory.length&&!headless&&!shared?Math.max(safety,Math.min(fifth,cap)):safety,performance:safety};
+ const fifth=minVram>0?Math.floor(minVram*1024*.2):0,cap=minVram>0&&minVram<=16?1536:Infinity;
+ return {work:minVram>0&&!headless&&!shared?Math.max(safety,Math.min(fifth,cap)):safety,performance:safety};
 }
 
 /** The reserve the person asked for (null: nothing) and the default for each profile. A 0.2.0-beta file has the key and the same number in "args" with no note that the
@@ -72,8 +74,7 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
  const args=[...(Array.isArray(cfg.args)?cfg.args:[])];
  const remove=flag=>{for(let at=args.indexOf(flag);at>=0;at=args.indexOf(flag))args.splice(at,at+1<args.length&&!String(args[at+1]).startsWith('--')?2:1);};
  const value=flag=>{const at=args.indexOf(flag);if(at<0||at+1>=args.length)return 0;const n=Number(args[at+1]);return Number.isFinite(n)&&n>0?n:0;};
- const first=reserveChoice(cfg,hardware,values).asked;
- const baseline=cfg.ui_resource_baseline&&typeof cfg.ui_resource_baseline==='object'?cfg.ui_resource_baseline:{workers:value('--pool-workers'),reserve:first!==null?0:Math.max(wholeMib(cfg.vram_reserve_mib)??0,value('--vram-reserve-mib'))};
+ const baseline=plainObj(cfg.ui_resource_baseline)??{workers:value('--pool-workers'),reserve:reserveChoice(cfg,hardware,values).asked!==null?0:Math.max(wholeMib(cfg.vram_reserve_mib)??0,value('--vram-reserve-mib'))};
  const {asked,defaults}=reserveChoice(cfg,hardware,values,baseline.reserve);
  if(profile==='performance'&&cfg.ui_resource_profile==='work'){
   remove('--pool-workers');if(Number.isFinite(baseline.workers)&&baseline.workers>0)args.push('--pool-workers',String(Math.trunc(baseline.workers)));
@@ -96,20 +97,22 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
  // unchanged, which every engine understands: a RAM budget of 80% of the PC (--resident-budget-gib, which implies --mmap-experts) when the model's experts do not fit there (the setup rule: experts plus
  // 10 GB), and a STRATA_RESIDENT_HEADROOM_GIB of 20% of the RAM. Full performance (and `strata serve`) pass nothing: the whole system, the arena whenever it fits; either rule is taken out again.
  if(baseline.ramBudget)remove('--resident-budget-gib');
+ const baseEnv=plainObj(cfg.env);
  let env=null;
- const dropEnv=name=>{if(config.env&&name in config.env){env={...(env??config.env)};delete env[name];}};
+ const dropEnv=name=>{if(baseEnv&&Object.hasOwn(baseEnv,name)){if(!env)env={...baseEnv};delete env[name];}};
  if(baseline.ramHeadroom)dropEnv('STRATA_RESIDENT_HEADROOM_GIB');
  if(baseline.ramKeep)dropEnv('STRATA_RAM_KEEP_GIB');
  const rawRam=Number(hardware?.ram_gb),ram=Number.isFinite(rawRam)&&rawRam>0?rawRam:0,rawArena=Number(model?.arenaGb),arena=Number.isFinite(rawArena)&&rawArena>0?rawArena:0;let ramKeep=false,ramBudget=false,ramHeadroom=false;
  // The person's own RAM choice wins: a RAM mode or --ram-keep-gib in their args, and STRATA_RAM_KEEP_GIB or STRATA_RESIDENT_HEADROOM_GIB of theirs in the env (the engine reads those first).
- const mineEnv=Boolean((env??config.env)?.STRATA_RAM_KEEP_GIB);
+ const curEnv=env??baseEnv;
+ const mineEnv=Boolean(curEnv?.STRATA_RAM_KEEP_GIB);
  const modes=['--resident-experts','--mmap-experts','--resident-budget-gib','--ram-keep-gib'];
  if(profile==='work'&&ram>0&&arena>0&&!modes.some(f=>args.includes(f))){
-  if(engineKnowsRamKeep(engineVersionOfExe(config?.exe)??model?.engineVersion)){
-   if(!mineEnv){env={...(env??config.env??{}),STRATA_RAM_KEEP_GIB:String(ramKeepGib(ram))};ramKeep=true;}
+  if(engineKnowsRamKeep(engineVersionOfExe(cfg.exe)??model?.engineVersion)){
+   if(!mineEnv){env={...(curEnv??{}),STRATA_RAM_KEEP_GIB:String(ramKeepGib(ram))};ramKeep=true;}
   }else if(ram*.8<arena+10){
    args.push('--resident-budget-gib',String(Math.max(8,Math.min(Math.floor(ram*.8)-10,Math.floor(arena/1.073741824)))));ramBudget=true;
-   if(!(env??config.env)?.STRATA_RESIDENT_HEADROOM_GIB){env={...(env??config.env??{}),STRATA_RESIDENT_HEADROOM_GIB:String(Math.ceil(ram*.2))};ramHeadroom=true;}
+   if(!curEnv?.STRATA_RESIDENT_HEADROOM_GIB){env={...(curEnv??{}),STRATA_RESIDENT_HEADROOM_GIB:String(Math.ceil(ram*.2))};ramHeadroom=true;}
   }
  }
  return {args,vram_reserve_mib:reserve,...(asked!==null?{}:{ui_reserve_applied:reserve}),...(env?{env}:{}),ui_resource_baseline:{...baseline,ramBudget,ramHeadroom,ramKeep}};
@@ -141,7 +144,7 @@ export function validRamReserve(value) {
 /** Apply the shared reserve to the launch copy. Clearing it restores the saved model options. */
 export function withRamReserve(config,reserve) {
  if(!config||typeof config!=='object'||!validRamReserve(reserve))return config;
- const env={...config.env,STRATA_RAM_KEEP_GIB:String(reserve)};
+ const env={...(plainObj(config.env)??{}),STRATA_RAM_KEEP_GIB:String(reserve)};
  const curHeadroom=Number(env.STRATA_RESIDENT_HEADROOM_GIB);
  if(env.STRATA_RESIDENT_HEADROOM_GIB!==undefined&&(!Number.isFinite(curHeadroom)||curHeadroom<reserve))
   env.STRATA_RESIDENT_HEADROOM_GIB=String(reserve);
@@ -154,9 +157,10 @@ export function withRamReserve(config,reserve) {
 /** The first engine version that reads STRATA_RAM_KEEP_GIB / --ram-keep-gib (the setting was added in 0.1.56, the engine of the 0.2.9 update; the released 0.2.9 engine is 0.1.55). An engine older than this, or one whose version cannot be read, gets the
  *  rule of 0.2.9 instead. Lower it (or raise the engine's version) only together with the release that carries the setting. */
 export const RAM_KEEP_MIN_ENGINE='0.1.56';
+const RAM_KEEP_MIN_PARSED=parseEngineVersion(RAM_KEEP_MIN_ENGINE);
 /** True when the engine with this version string knows the setting. Unknown or unreadable: false (the 0.2.9 rule works on every engine, an ignored env variable would keep no room). */
 export function engineKnowsRamKeep(version){
- const have=parseEngineVersion(version),need=parseEngineVersion(RAM_KEEP_MIN_ENGINE);
+ const have=parseEngineVersion(version),need=RAM_KEEP_MIN_PARSED;
  if(!have||!need)return false;
  for(let i=0;i<4;i++){const a=have[i]??0,b=need[i]??0;if(a!==b)return a>b;}
  return true;
@@ -197,7 +201,7 @@ export function saferStart(config,hardware,model,failure){
   if(!notes.length)return null;
   return {config:{...config,args},words:`This graphics card had no room left for the model's expert cache, so Strata started again with ${notes.join(' and ')}. Nothing is saved; change it in the model's settings if you want it permanently.`,detail:notes.join('; ')};
  }
- const args=[...(Array.isArray(config.args)?config.args:[])],env={...(config.env&&typeof config.env==='object'?config.env:{})};
+ const args=[...(Array.isArray(config.args)?config.args:[])],env={...(plainObj(config.env)??{})};
  const rawRam=Number(hardware?.ram_gb),ram=Number.isFinite(rawRam)&&rawRam>0?rawRam:0,rawArena=Number(model?.arenaGb),arena=Number.isFinite(rawArena)&&rawArena>0?rawArena:0;
  // Windows lets a program lock only about half the RAM for the graphics card; the engine pins the model's experts up to that.
  // When it ran out of locked memory, pin less of them: they stay in RAM, a little slower to reach.

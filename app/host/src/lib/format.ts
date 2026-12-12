@@ -158,8 +158,10 @@ export function clamp(n: number, min = 0, max = 1): number {
     const hi = Number.isFinite(max) ? max : 1;
     const low = Math.min(lo, hi);
     const high = Math.max(lo, hi);
-    if (typeof n !== 'number' || !Number.isFinite(n))
-        return Number.isNaN(n) ? low : n < 0 ? low : high;
+    if (typeof n !== 'number' || Number.isNaN(n))
+        return low;
+    if (!Number.isFinite(n))
+        return n < 0 ? low : high;
     return Math.min(high, Math.max(low, n));
 }
 export function cx(...parts: (string | false | null | undefined)[]): string {

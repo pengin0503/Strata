@@ -20,10 +20,11 @@ __device__ __forceinline__ VecT load_vec16(const SrcT* p) {
 __device__ __forceinline__ void grouped_tile_origin(int b, int M, int N, int bm, int bn, int& m0, int& n0) {
     const int num_m = (M + bm - 1) / bm;
     const int num_n = (N + bn - 1) / bn;
-    const int group = b / (GM * num_n);
+    const int group_tiles = GM * num_n;
+    const int group = b / group_tiles;
     const int first_m = group * GM;
-    const int gsize = min(GM, num_m - first_m);
-    const int rem = b % (GM * num_n);
+    const int gsize = max(1, min(GM, num_m - first_m));
+    const int rem = b - group * group_tiles;
     m0 = (first_m + rem % gsize) * bm;
     n0 = (rem / gsize) * bn;
 }
@@ -54,6 +55,7 @@ __global__ void __launch_bounds__(256, 1) kernel(const _Float16* __restrict__ X,
                                                  float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
                                                  int ldx, int ldw) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (M <= 0 || N <= 0 || K <= 0) return;
     constexpr int TN = WN / 16, NB = BN / 64;
     __shared__ __align__(16) _Float16 sA[2][BM][LDK];
     __shared__ __align__(16) _Float16 sB[2][BN][LDK];
@@ -70,7 +72,10 @@ __global__ void __launch_bounds__(256, 1) kernel(const _Float16* __restrict__ X,
         return *reinterpret_cast<const uint4*>(W + (size_t) min(n0 + r, N - 1) * ldw + k0 + 8 * sq);
     };
     f8 acc[4][TN];
-    for (int i = 0; i < 4; ++i) for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = f8{0, 0, 0, 0, 0, 0, 0, 0};
     uint4 ra0 = ldA(0, sr), ra1 = ldA(0, sr + 64), rb0 = ldB(0, sr), rb1 = ldB(0, sr + 64), rb2 = rb0, rb3 = rb0;
     if constexpr (NB > 2) { rb2 = ldB(0, sr + 128); rb3 = ldB(0, sr + 192); }
     int buf = 0;
@@ -122,6 +127,7 @@ __global__ void __launch_bounds__(256, 1) kernel_bk64(const _Float16* __restrict
                                                       float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
                                                       int ldx, int ldw) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (M <= 0 || N <= 0 || K <= 0) return;
     constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + kLdsPadHalf;
     __shared__ __align__(16) _Float16 sA[BM][LDK64];
     __shared__ __align__(16) _Float16 sB[BN][LDK64];
@@ -199,6 +205,7 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown(const uint16_t* __restri
     __shared__ __align__(16) uint16_t sB[BN][LDK64];
     static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_hcdown LDS exceeds gfx1101 64 KiB/CU");
     const int N = nd + ni;
+    if (M <= 0 || N <= 0 || K <= 0) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wm = wave & 1, wn = wave >> 1;
     int m0 = 0, n0 = 0;
@@ -279,8 +286,12 @@ template <int HX_N_T, int HX_BN_T, int HX_K_T>
 __global__ void __launch_bounds__(HX_NT, 1) kernel_hcd_exact(const uint16_t* __restrict__ X, int ldx,
                                                              const uint16_t* __restrict__ W, float* __restrict__ Y, int M) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    if (M <= 0) return;
     constexpr int K = HX_K_T, BN = HX_BN_T, BMT = HX_BM, BK = HX_BK, NT = HX_NT;
+    static_assert(HX_N_T == 2 * BN && BN % 32 == 0 && K % BK == 0 && BN * 8 <= NT * 7,
+                  "pfg::kernel_hcd_exact tile geometry mismatch");
     constexpr int NW = BN / 32;
+    constexpr bool HAS_RB6 = (BN * 8 > NT * 6);
     __shared__ __align__(16) uint16_t sA[BMT][HX_LDK];
     __shared__ __align__(16) uint16_t sB[BN][HX_LDK];
     static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_hcd_exact LDS exceeds gfx1101 64 KiB/CU");
@@ -294,8 +305,8 @@ __global__ void __launch_bounds__(HX_NT, 1) kernel_hcd_exact(const uint16_t* __r
 #define HX_LDB(v, i) { const int idx = min(tid + NT * (i), BN * 8 - 1), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q); }
 #define HX_STA(v, i) { const int idx = tid + NT * (i); *reinterpret_cast<hx_u4*>(&sA[idx >> 3][8 * (idx & 7)]) = v; }
 #define HX_STB(v, i) { const int idx = tid + NT * (i); if (idx < BN * 8) *reinterpret_cast<hx_u4*>(&sB[idx >> 3][8 * (idx & 7)]) = v; }
-#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) HX_LDB(rb6, 6) }
-#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) HX_STB(rb6, 6) }
+#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) if constexpr (HAS_RB6) { HX_LDB(rb6, 6) } }
+#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) if constexpr (HAS_RB6) { HX_STB(rb6, 6) } }
     f8 acc[2][NW];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -356,6 +367,7 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
     __shared__ __align__(16) uint16_t sB[BN][LDK64];
     static_assert(sizeof(sA) + sizeof(sB) <= kGfx1101LdsMaxBytes, "pfg::kernel_hcdown_silu LDS exceeds gfx1101 64 KiB/CU");
     const int N = nd + ni;
+    if (M <= 0 || N <= 0 || K <= 0) return;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int wm = wave & 1, wn = wave >> 1;
     int m0 = 0, n0 = 0;
@@ -425,7 +437,7 @@ __global__ void __launch_bounds__(256, 1) kernel_hcdown_silu(const uint16_t* __r
                     const float v = acc[i][j][e];
                     if (n < nd) {
                         const float x = v * inv_hc;
-                        const float s = x / (1.0f + __expf(-x));
+                        const float s = (x < -88.0f) ? 0.0f : x / (1.0f + __expf(-x));
                         if constexpr (OUT_F16) {
                             const float sc = isnan(s) ? s : fminf(fmaxf(s, -65504.0f), 65504.0f);
                             lo16[(size_t) m * nd + n] = __half_as_ushort(__float2half_rn(sc));

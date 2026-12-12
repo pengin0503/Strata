@@ -9,10 +9,11 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
 // STRATA_COLD_TRACE=1 (diagnostic): the wall time of the first 80 dense projections of the process, each synchronized, to show
 // which first calls pay a one-time cost (library / code object loads).
 struct ColdTrace {
-    bool on; int n = 0; std::chrono::steady_clock::time_point t0;
-    ColdTrace() { static const bool kOn = [] { const char* e = std::getenv("STRATA_COLD_TRACE"); return e != nullptr && e[0] == '1'; }(); on = kOn; }
+    int n = 0; std::chrono::steady_clock::time_point t0;
     bool begin() {
-        if (!on || n >= 80) return false;
+        if (n >= 80) return false;
+        const char* e = std::getenv("STRATA_COLD_TRACE");
+        if (e == nullptr || e[0] != '1') return false;
         cudaDeviceSynchronize();
         t0 = std::chrono::steady_clock::now();
         return true;
@@ -41,10 +42,17 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
         // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
+        if (w->elements <= 0) { err = "prefill: empty STRATA_HC_REQ8 tensor"; return false; }
         static uint16_t* scratch = nullptr;
         static int64_t cap = 0;
         if (w->elements > cap) {
-            if (scratch) cudaFree(scratch);
+            if (scratch) {
+                if (stream) cudaStreamSynchronize((cudaStream_t) stream);
+                else cudaDeviceSynchronize();
+                cudaFree(scratch);
+                scratch = nullptr;
+                cap = 0;
+            }
             if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
                 scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
             }
@@ -82,7 +90,7 @@ const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"}
 template <int kCount, bool kDedupeRepeats = false, bool kPeerDevice = false>
 class PrefillEventTimer {
 public:
-    bool on = [] { static const bool v = env_cfg::prefill_timing(); return v; }();
+    bool on = env_cfg::prefill_timing();
     int dev = -1;
     std::vector<cudaEvent_t> ev;
     std::vector<int> ph;
@@ -100,7 +108,7 @@ public:
         }
         if (used == ev.size()) {
             cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
+            if (cudaEventCreate(&e) != cudaSuccess) return;
             ev.push_back(e);
             ph.push_back(0);
         }
@@ -136,15 +144,17 @@ public:
     }
 
     ~PrefillEventTimer() {
+        if (ev.empty()) return;
         if constexpr (kPeerDevice) {
             if (dev < 0) return;
             int prev = 0;
-            cudaGetDevice(&prev);
-            cudaSetDevice(dev);
-            for (cudaEvent_t e : ev) cudaEventDestroy(e);
-            cudaSetDevice(prev);
+            const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                for (cudaEvent_t e : ev) if (e) cudaEventDestroy(e);
+                if (have_prev) cudaSetDevice(prev);
+            }
         } else {
-            for (cudaEvent_t e : ev) cudaEventDestroy(e);
+            for (cudaEvent_t e : ev) if (e) cudaEventDestroy(e);
         }
     }
 };
@@ -155,12 +165,13 @@ using PeTimer = PrefillEventTimer<kPeCount, false, true>;
 // ---- Shared run_impl / lm_run helpers (debug dump, embeddings, PLE, HC, GDN, QSA) -------------------------
 
 inline void dump_final_residuals_64(const float* R_dev, int64_t T, int64_t p0, int64_t c0, cudaStream_t cs) {
-    if (static const char* const dump = env_cfg::prefill_dump_r_path(); dump != nullptr) {   // debug: the final residuals, every 64th position
-        cudaStreamSynchronize(cs);
+    if (T <= 0 || p0 < 0) return;
+    if (const char* const dump = env_cfg::prefill_dump_r_path(); dump != nullptr) {   // debug: the final residuals, every 64th position
+        if (cudaStreamSynchronize(cs) != cudaSuccess) return;
         if (std::FILE* f = std::fopen(dump, c0 == 0 ? "wb" : "ab")) {
             std::vector<float> row((size_t) D);
             for (int64_t t = (64 - p0 % 64) % 64; t < T; t += 64) {
-                cudaMemcpy(row.data(), R_dev + t * D, (size_t) D * 4, cudaMemcpyDeviceToHost);
+                if (cudaMemcpy(row.data(), R_dev + t * D, (size_t) D * 4, cudaMemcpyDeviceToHost) != cudaSuccess) break;
                 const int64_t pos = p0 + t;
                 std::fwrite(&pos, sizeof pos, 1, f);
                 std::fwrite(row.data(), 4, row.size(), f);
@@ -217,6 +228,10 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+        if (T > 0 && SB <= 0) {
+            err = "prefill PLE: scratch region too small for batched PLE";
+            return false;
+        }
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
             const int64_t nb = std::min(SB, T - s0);
             uint8_t* q = m.region;
@@ -226,8 +241,8 @@ bool run_ple_block(ImplT& m, float* ple_hist, const strata::kernels::PleWeights&
             float* gated = carve_f((size_t) nb * HD);
             float* val = carve_f((size_t) nb * N);
             float* gate = carve_f((size_t) nb * 4);
-            uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-            uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
+            uint16_t* e16 = (uint16_t*) carve_f(((size_t) nb * N + 1) / 2);
+            uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f(((size_t) nb * N + 1) / 2) : nullptr;
             const float* emb = m.ple_emb + s0 * N;
             if (pw.key_bf16 != nullptr) {
                 to_bf16(emb, e16, nb * N, cs, e16_lo);
@@ -306,11 +321,12 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
 #endif
     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
     pt.mark(kPfGdnRec, cs);
-    if (fused_gdn) {
-    } else if (kva_state_only && !kva_gdn_norm) {
-        gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, cs);
-    } else {
-        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, ld_y);
+    if (!fused_gdn) {
+        if (kva_state_only && !kva_gdn_norm) {
+            gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, cs);
+        } else {
+            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs, ld_y);
+        }
     }
     pt.mark(kPfGdnOut, cs);
     if (!kva_state_only)
@@ -321,7 +337,7 @@ bool run_gdn_mixer(ImplT& m, const core::ModelGeometry& g, const core::LayerView
 template <typename ImplT>
 void run_qsa_kv_append(ImplT& m, const core::QsaState& st, const strata::kernels::QsaShapes& s, int64_t T, int64_t p0,
                        bool staged, cudaStream_t cs) {
-    static const bool kv_host_dma = env_cfg::kv_host_dma();
+    const bool kv_host_dma = env_cfg::kv_host_dma();
     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
     const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
     if (st.kv_hybrid) {
@@ -379,7 +395,7 @@ bool run_qsa_q_and_indexer_prep(ImplT& m, const core::QsaState& st, const strata
     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
     pt.mark(kPfQsaIdx, cs);
     try {
-        static const bool per_token = env_cfg::indexer_per_token();
+        const bool per_token = env_cfg::indexer_per_token();
         if (!per_token) {
             strata::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                              EPS, ib, s, st.max_cells,
@@ -411,13 +427,19 @@ struct KvaTap {
     std::vector<uint16_t> bf;       // their bf16 image
     std::string err;
 
+    KvaTap() = default;
+    KvaTap(const KvaTap&) = delete;
+    KvaTap& operator=(const KvaTap&) = delete;
+
     bool open(const std::string& d, bool is_fp32) {
+        close();
         dir = d;
         fp32 = is_fp32;
         f.assign(128, nullptr);
         next_pos.assign(128, 0);
         return true;
     }
+    ~KvaTap() { close(); }
     void close() {
         for (std::FILE*& p : f) { if (p != nullptr) std::fclose(p); p = nullptr; }
     }
@@ -431,6 +453,7 @@ struct KvaTap {
 
     /// The chunk's rows of `layer` from the device residual `R` - a capture.
     bool write(int64_t layer, const float* R, int64_t T, int64_t p0, int64_t D, cudaStream_t cs) {
+        if (T < 0 || D <= 0 || p0 < 0) { err = "kva capture: invalid dimensions"; return false; }
         if (layer < 0 || layer >= (int64_t) f.size()) { err = "kva capture: layer out of range"; return false; }
         if (next_pos[(size_t) layer] != p0) {
             err = "kva capture: layer " + std::to_string((long long) layer) + " expects position " +
@@ -450,16 +473,23 @@ struct KvaTap {
             if (p == nullptr) { err = "kva capture: cannot write " + path(layer); return false; }
         }
         if (fp32) {
-            std::fwrite(host.data(), 4, (size_t) T * D, p);
+            if (std::fwrite(host.data(), 4, (size_t) T * D, p) != (size_t) T * D) {
+                err = "kva capture: short write to " + path(layer);
+                return false;
+            }
         } else {
             bf.resize((size_t) T * D);
-            for (size_t i = 0; i < bf.size(); ++i) {   // round to nearest even, as STRATA_PREFILL_DUMP_R_ALL does
+            for (size_t i = 0; i < bf.size(); ++i) {   // round to nearest even, NaN-safe, as STRATA_PREFILL_DUMP_R_ALL does
                 uint32_t u;
                 std::memcpy(&u, &host[i], 4);
-                u += 0x7fffu + ((u >> 16) & 1u);
+                if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0) u |= 0x00400000u;
+                else u += 0x7fffu + ((u >> 16) & 1u);
                 bf[i] = (uint16_t) (u >> 16);
             }
-            std::fwrite(bf.data(), 2, bf.size(), p);
+            if (std::fwrite(bf.data(), 2, bf.size(), p) != bf.size()) {
+                err = "kva capture: short write to " + path(layer);
+                return false;
+            }
         }
         std::fflush(p);
         next_pos[(size_t) layer] = p0 + T;
@@ -468,6 +498,7 @@ struct KvaTap {
 
     /// The chunk's rows of `layer` into the device residual `R` - an oracle replay.
     bool read(int64_t layer, float* R, int64_t T, int64_t p0, int64_t D, cudaStream_t cs) {
+        if (T < 0 || D <= 0 || p0 < 0) { err = "kva oracle: invalid dimensions"; return false; }
         if (layer < 0 || layer >= (int64_t) f.size()) { err = "kva oracle: layer out of range"; return false; }
         std::FILE*& p = f[(size_t) layer];
         if (p == nullptr) {
@@ -504,7 +535,8 @@ struct KvaTap {
                 std::memcpy(&host[i], &u, 4);
             }
         }
-        if (cudaMemcpyAsync(R, host.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+        if (cudaMemcpyAsync(R, host.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
             err = "kva oracle: the upload failed";
             return false;
         }

@@ -15,8 +15,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
-#include <vector>
 
 #if !defined(STRATA_AVXVNNI)
 #define STRATA_AVXVNNI 0
@@ -41,14 +41,20 @@ struct AlignedScratch {
     T* ptr = nullptr;
     size_t cap = 0;
 
+    AlignedScratch() = default;
+    AlignedScratch(const AlignedScratch&) = delete;
+    AlignedScratch& operator=(const AlignedScratch&) = delete;
     ~AlignedScratch() {
         if (ptr) ::operator delete[](ptr, std::align_val_t{64});
     }
     T* ensure(size_t n) {
         if (n > cap) {
+            if (n > std::numeric_limits<size_t>::max() - 63u) throw std::bad_alloc();
             const size_t new_cap = (n + 63u) & ~size_t(63u);
+            if (new_cap > std::numeric_limits<size_t>::max() / sizeof(T)) throw std::bad_alloc();
+            T* new_ptr = static_cast<T*>(::operator new[](new_cap * sizeof(T), std::align_val_t{64}));
             if (ptr) ::operator delete[](ptr, std::align_val_t{64});
-            ptr = static_cast<T*>(::operator new[](new_cap * sizeof(T), std::align_val_t{64}));
+            ptr = new_ptr;
             cap = new_cap;
         }
         return ptr;
@@ -161,11 +167,10 @@ inline float hsum8(__m256 v) {
 }
 
 int prefetch_distance() {
-    static const int d = [] {
-        const char* v = std::getenv("STRATA_IQ_PREFETCH");
-        return v ? std::atoi(v) : 2048;
-    }();
-    return d;
+    const char* v = std::getenv("STRATA_IQ_PREFETCH");
+    if (!v || !*v) return 2048;
+    const int d = std::atoi(v);
+    return d < 0 ? 0 : (d > 65536 ? 65536 : d);
 }
 
 // Dual-level Zen 5 L1D (48 KiB) + L2 (1 MiB) software prefetch.
@@ -361,7 +366,7 @@ STRATA_ZEN5_512_FN void q8k_quant_zen5_avx512(const float* x, block_q8_K* y, int
             m1 = _mm512_max_ps(_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + j + 16)), absm)), m1);
         }
         const float amax = _mm512_reduce_max_ps(_mm512_max_ps(m0, m1));
-        if (!amax) {
+        if (!amax || !std::isfinite(amax)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
             std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -376,6 +381,12 @@ STRATA_ZEN5_512_FN void q8k_quant_zen5_avx512(const float* x, block_q8_K* y, int
                 mx = x[j + (int) __builtin_ctz((unsigned) msk)];
                 break;
             }
+        }
+        if (mx == 0.f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
         const float iscale = -127.f / mx;
         const __m512 vis = _mm512_set1_ps(iscale);
@@ -426,9 +437,10 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
         h = _mm_max_ps(h, _mm_movehl_ps(h, h));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         const float amax = _mm_cvtss_f32(h);
-        if (!amax) {
+        if (!amax || !std::isfinite(amax)) {
             y[i].d = 0;
             std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
             continue;
         }
         float mx = 0.f;
@@ -445,6 +457,12 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
 #endif
                 break;
             }
+        }
+        if (mx == 0.f) {
+            y[i].d = 0;
+            std::memset(y[i].qs, 0, QK_K);
+            std::memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
         }
         const float iscale = -127.f / mx;
         const __m256 vis = _mm256_set1_ps(iscale);
@@ -476,7 +494,7 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
 
 void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* act, float* ff, int r0, int r1) {
-    if (!blob || !act || !ff || n <= 0 || r0 >= r1) return;
+    if (!blob || !act || !ff || n <= 0 || r0 < 0 || r0 >= r1) return;
     const auto* y = (const block_q8_K*) act;
     const bool g = (iq256_variant() & kIq256Gather) != 0;
 #define STRATA_DISPATCH_EXACT_ONE(NS)                                                                    \
@@ -506,7 +524,7 @@ int iq256_variants() noexcept { return kIq256Gather | (vnni_on() ? kIq256Vnni : 
 
 void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                      const void* const* act, int nt, float* const* ff, int r0, int r1) {
-    if (!blob || !act || !ff || n <= 0 || nt <= 0 || r0 >= r1) return;
+    if (!blob || !act || !ff || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
@@ -521,7 +539,7 @@ void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, 
 
 void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                   float* const* out, int r0, int r1) {
-    if (!w || !act || !out || n <= 0 || nt <= 0 || r0 >= r1) return;
+    if (!w || !act || !out || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
@@ -548,7 +566,7 @@ bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || ty
 
 void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                  int r0, int r1) {
-    if (!w || !act || !out || n <= 0 || nt <= 0 || r0 >= r1) return;
+    if (!w || !act || !out || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
     const int variant = iq256_variant();
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
@@ -564,7 +582,7 @@ void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
 
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1) {
-    if (!w || !hq || !out || n <= 0 || nt <= 0 || r0 >= r1) return;
+    if (!w || !hq || !out || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int m = nt - t0 < 8 ? nt - t0 : 8;
         alignas(64) const block_q8_0* y[8];
@@ -700,7 +718,7 @@ void rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, floa
 
 void iq4nl_reference_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
                           int r0, int r1) {
-    if (!w || !hq || !out || n <= 0 || nt <= 0 || r0 >= r1) return;
+    if (!w || !hq || !out || n <= 0 || nt <= 0 || r0 < 0 || r0 >= r1) return;
 #if defined(__GNUC__) || defined(__clang__)
     if (cpu_avx512_ok()) {
         for (int at = 0; at < nt; at += 4) {

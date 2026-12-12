@@ -34,7 +34,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA_NAME = "BENCHMARK_RECORD_SCHEMA"
 SCHEMA_VERSION = "1.4.0"
@@ -63,13 +63,21 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -187,7 +195,7 @@ def compare_power_efficiency(
         jpy_1m_delta = round(cand_eff["jpy_per_1m_tok"] - base_eff["jpy_per_1m_tok"], 2)
 
     return {
-        "jpy_kwh": jpy_per_kwh,
+        "jpy_kwh": rate,
         "tok_j": cand_eff["tok_j"],
         "jpy_1m": cand_eff["jpy_per_1m_tok"],
         "base_tok_j": base_eff["tok_j"],
@@ -296,9 +304,9 @@ def _extract_entry_summary(kind: str, record: Dict[str, Any]) -> Dict[str, Any]:
                 "arms": len(arms),
                 "max_dkld": max(
                     (
-                        float(a["dkld"])
+                        dk
                         for a in arms
-                        if isinstance(a, dict) and _safe_float(a.get("dkld")) is not None
+                        if isinstance(a, dict) and (dk := _safe_float(a.get("dkld"))) is not None
                     ),
                     default=None,
                 ),
@@ -420,6 +428,8 @@ def ingest_record(
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(_canonical_json(entry) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
     return {
         "schema": SCHEMA_NAME,
@@ -596,7 +606,8 @@ def _audit_track1_record(
         c_kld = _safe_float(record.get("candidate_kld"))
         r_kld = _safe_float(record.get("reference_kld"))
         if c_kld is not None and r_kld is not None:
-            dkld = c_kld - r_kld
+            diff = c_kld - r_kld
+            dkld = diff if math.isfinite(diff) else None
     if dkld is None:
         gate_flags["kld_ok"] = False
         block_reasons.append("missing_delta_kld")
@@ -639,6 +650,8 @@ def audit_bundle(
     profiling_claim: bool = True,
 ) -> Dict[str, Any]:
     """Cross-audit a bundle of (kind, record) tuples against v1.4.0 hard gates."""
+    if not (math.isfinite(max_delta_kld) and math.isfinite(m9_min_tok_s)):
+        raise ValueError("max_delta_kld and m9_min_tok_s must be finite")
     reject_reasons: List[str] = []
     block_reasons: List[str] = []
     dead_end_reasons: List[str] = []
@@ -895,14 +908,17 @@ def render_markdown_ledger(
         "| Timestamp (UTC) | Run ID | Kind | Verdict | Key Metrics | SHA-256 |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
+    def _esc_cell(val: Any) -> str:
+        return str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
     for e in entries:
-        ts = str(e.get("timestamp_utc", "-"))
-        rid = str(e.get("run_id", "-")).replace("|", "\\|")
-        kind = str(e.get("kind", "-"))
+        ts = _esc_cell(e.get("timestamp_utc", "-"))
+        rid = _esc_cell(e.get("run_id", "-"))
+        kind = _esc_cell(e.get("kind", "-"))
         summary = e.get("summary") or {}
-        verdict = str(summary.get("verdict", "-")).replace("|", "\\|")
-        metrics_str = _format_summary_cell(kind, summary).replace("|", "\\|")
-        sha_short = str(e.get("sha256", ""))[:12]
+        verdict = _esc_cell(summary.get("verdict", "-"))
+        metrics_str = _esc_cell(_format_summary_cell(str(e.get("kind", "-")), summary))
+        sha_short = _esc_cell(str(e.get("sha256", ""))[:12])
         lines.append(f"| {ts} | {rid} | {kind} | {verdict} | {metrics_str} | `{sha_short}` |")
 
     if not entries:
@@ -1157,6 +1173,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.run_id:
                 entries = [e for e in entries if e.get("run_id") == args.run_id]
             for e in entries:
+                if "kind" not in e or not isinstance(e.get("record"), dict):
+                    raise ValueError("Malformed ledger entry: missing 'kind' or 'record' object.")
                 bundle.append((str(e["kind"]), e["record"]))
         for inp in args.input:
             rec = _load_json_file(inp)
@@ -1188,7 +1206,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             entries = [e for e in entries if e.get("run_id") == args.run_id]
         audit_res = None
         if args.with_audit and entries:
-            bundle = [(str(e["kind"]), e["record"]) for e in entries]
+            bundle = []
+            for e in entries:
+                if "kind" not in e or not isinstance(e.get("record"), dict):
+                    raise ValueError("Malformed ledger entry: missing 'kind' or 'record' object.")
+                bundle.append((str(e["kind"]), e["record"]))
             audit_res = audit_bundle(bundle, run_id=args.run_id or "ledger")
         md = render_markdown_ledger(entries, audit_result=audit_res)
         if args.output:

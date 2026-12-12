@@ -1,6 +1,7 @@
 // Split from engine/src/kernels/cpu/pool.cpp (Wave 19 modular split, <=55 KB per file).
 void ExpertPool::native_rows(int e, int r0, int r1) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
+    if (mjobs_[e].nt <= 0 || r1 <= r0) return;
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
     if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
@@ -45,10 +46,12 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         if (mode_ == 9) prefetch_task(id);
         else {
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
-            const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
-            const int nb = (int) (mrows_ / per);
-            if (r1 > r0)
-                for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
+            if (per > 0) {
+                const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
+                const int nb = (int) (mrows_ / per);
+                if (r1 > r0)
+                    for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
+            }
         }
         done_.fetch_add(1, std::memory_order_release);
         return;
@@ -72,11 +75,11 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
         } else if (mode_ == 1) {
             const int e = (int) i / parts_a_, part = (int) i % parts_a_;
-            const int r0 = FF * part / parts_a_, r1 = FF * (part + 1) / parts_a_;
+            const int r0 = (int) ((int64_t) FF * part / parts_a_), r1 = (int) ((int64_t) FF * (part + 1) / parts_a_);
             s2_expert_gu_rows(jobs_[e].blob, *jobs_[e].act, split_[(size_t) e].ff, r0, r1);
         } else if (mode_ == 2) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
-            const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
+            const int r0 = (int) ((int64_t) H * part / parts_b_), r1 = (int) ((int64_t) H * (part + 1) / parts_b_);
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
@@ -95,15 +98,17 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const NodeSync& ns = nsync_[(size_t) s];
                 R = ns.rows; T = ns.tasks; h = ns.h; row0 = ns.row0; j = ci - ns.base;
             }
-            const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
-            for (int64_t g = g0; g < g1;) {
-                const int e = (int) (g / h), l0 = (int) (g % h);
-                const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
-                const int r0 = row0 + l0, r1 = row0 + l1;
-                native_rows(e, r0, r1);
-                g += l1 - l0;
+            if (T > 0 && h > 0) {
+                const int64_t g0 = R * j / T, g1 = R * (j + 1) / T;
+                for (int64_t g = g0; g < g1;) {
+                    const int e = (int) (g / h), l0 = (int) (g % h);
+                    const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
+                    const int r0 = row0 + l0, r1 = row0 + l1;
+                    native_rows(e, r0, r1);
+                    g += l1 - l0;
+                }
             }
-        } else {
+        } else if (mtasks_ > 0) {
             // plan v0.3 P6: an equal range of the phase's rows across ALL its experts (a range may span two)
             const int per = mode_ == 3 ? FF : H;
             const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
@@ -142,14 +147,13 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
 void ExpertPool::dep_task(int i) {
-    const NativeFmt& f = *nfmt_;
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
-        const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+        const int h = (int) nfmt->n_ff;
+        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
@@ -165,15 +169,15 @@ void ExpertPool::dep_task(int i) {
     while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(*nfmt, sb.ff[t], sb.hq[t]);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
     }
-    const int h = (int) f.n_embd;
+    const int h = (int) nfmt->n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
@@ -228,7 +232,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
     if (n <= 0) return;
-    if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
+    if (n > kMaxSplit || n_ <= 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
     const bool dg = diag_pool_on();
     const auto t0 = dg ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     jobs_ = jobs;
@@ -244,7 +248,9 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
 }
 
 int ExpertPool::phase_tasks(int64_t rows) const {
-    return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
+    const int base = tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : tasks_;
+    if (rows <= 0) return 1;
+    return (int) (std::max<int64_t>)(1, (std::min<int64_t>)(rows, (int64_t) base));
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
@@ -252,8 +258,8 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
         // one token at a time through the single-token path (the oracle contract has no multi kernel)
         size_t total_jobs = 0;
-        for (int e = 0; e < n; ++e) total_jobs += (size_t) jobs[e].nt;
-        ExpertJob stack_single[128];
+        for (int e = 0; e < n; ++e) if (jobs[e].nt > 0) total_jobs += (size_t) jobs[e].nt;
+        alignas(64) ExpertJob stack_single[128];
         thread_local std::vector<ExpertJob> heap_single;
         ExpertJob* dst = stack_single;
         if (total_jobs > 128) {
@@ -333,7 +339,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto b = dg ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
         const auto c = dg ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         mrows_ = (int64_t) nb * f.n_embd;
@@ -362,7 +368,8 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 }
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
-    if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    if (!static_slices_ || n_ <= 0 || q.router == nullptr || q.nt <= 0 || q.top <= 0 ||
+        q.n_expert <= 0 || q.n_embd <= 0 || q.k <= 0 || !q.blob || x == nullptr || res_row == nullptr) return;
     wait_parked("before a prefetch");
     pfq_ = q;
     const size_t nx = (size_t) q.nt * (size_t) q.n_embd;
@@ -384,7 +391,9 @@ void ExpertPool::prefetch_task(int j) {
     const int W = n_;
     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
-    const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
+    const int e0 = (int) ((int64_t) q.n_expert * j / W);
+    const int e1 = (int) ((int64_t) q.n_expert * (j + 1) / W);
+    const int ne = e1 - e0;
     if (ne > 0) {
         const size_t tmp_need = (size_t) ne * (size_t) (std::min)(8, q.nt);
         alignas(64) float stack_tmp[1024];
@@ -395,13 +404,18 @@ void ExpertPool::prefetch_task(int j) {
             tmp_ptr = heap_tmp.data();
         }
         for (int t0 = 0; t0 < q.nt; t0 += 8) {
+            if (stop()) return;
             const int nt = (std::min)(8, q.nt - t0);
             const uint16_t* rw = q.router + (size_t) e0 * (size_t) q.n_embd;
             const float* rx = pf_x_.data() + (size_t) t0 * (size_t) q.n_embd;
+            bool done_simd = false;
 #if defined(STRATA_NATIVE_EXPERTS)
             if (cpu_avx2_ok()) {
                 bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp_ptr);
-            } else {
+                done_simd = true;
+            }
+#endif
+            if (!done_simd) {
                 for (int t = 0; t < nt; ++t) {
                     const float* xt = rx + (size_t) t * (size_t) q.n_embd;
                     float* ot = tmp_ptr + (size_t) t * (size_t) ne;
@@ -418,23 +432,6 @@ void ExpertPool::prefetch_task(int j) {
                     }
                 }
             }
-#else
-            for (int t = 0; t < nt; ++t) {
-                const float* xt = rx + (size_t) t * (size_t) q.n_embd;
-                float* ot = tmp_ptr + (size_t) t * (size_t) ne;
-                for (int r = 0; r < ne; ++r) {
-                    const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
-                    float s = 0.0f;
-                    for (int k = 0; k < q.n_embd; ++k) {
-                        const uint32_t u = (uint32_t) wr[k] << 16;
-                        float wv;
-                        std::memcpy(&wv, &u, sizeof(wv));
-                        s += wv * xt[k];
-                    }
-                    ot[r] = s;
-                }
-            }
-#endif
             for (int t = 0; t < nt; ++t)
                 std::memcpy(pf_logits_.data() + (size_t) (t0 + t) * (size_t) q.n_expert + (size_t) e0,
                             tmp_ptr + (size_t) t * (size_t) ne, (size_t) ne * sizeof(float));
@@ -447,8 +444,8 @@ void ExpertPool::prefetch_task(int j) {
         strata_cpu_pause();
     }
     // 3. the same picks on every worker: votes (k - rank) of the tokens' top k, experts not in VRAM, the best `top`
-    int32_t stack_order[512];
-    int32_t stack_votes[512];
+    alignas(64) int32_t stack_order[512];
+    alignas(64) int32_t stack_votes[512];
     thread_local std::vector<int32_t> heap_order;
     thread_local std::vector<int32_t> heap_votes;
     int32_t* order_ptr = stack_order;
@@ -465,7 +462,11 @@ void ExpertPool::prefetch_task(int j) {
         const float* lt = pf_logits_.data() + (size_t) t * (size_t) q.n_expert;
         for (int e = 0; e < q.n_expert; ++e) order_ptr[e] = e;
         std::partial_sort(order_ptr, order_ptr + k, order_ptr + q.n_expert, [&](int32_t a, int32_t b) {
-            return lt[(size_t) a] > lt[(size_t) b] || (lt[(size_t) a] == lt[(size_t) b] && a < b);
+            const float la = lt[(size_t) a], lb = lt[(size_t) b];
+            const bool a_nan = std::isnan(la), b_nan = std::isnan(lb);
+            if (a_nan != b_nan) return !a_nan;
+            if (a_nan) return a < b;
+            return la > lb || (la == lb && a < b);
         });
         for (int r = 0; r < k; ++r) {
             const int32_t ex = order_ptr[r];
@@ -486,8 +487,8 @@ void ExpertPool::prefetch_task(int j) {
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker
     const NativeFmt& f = q.fmt;
-    const int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
-    const int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
+    const int64_t g0 = (int64_t) f.n_ff * j / W, g1 = (int64_t) f.n_ff * (j + 1) / W;
+    const int64_t d0 = (int64_t) f.n_embd * j / W, d1 = (int64_t) f.n_embd * (j + 1) / W;
     uint64_t acc = 0;
     const bool l2_pf = zen5_l2_tile_blocking_on();
     auto touch = [&](const uint8_t* a, size_t n) -> bool {
@@ -513,8 +514,9 @@ void ExpertPool::prefetch_task(int j) {
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
     if (n <= 0) return;
-    if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
-        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
+    if (n_ <= 1) {   // no workers: run inline, so a single-core machine still produces a token
+        ExpertScratch& sc = (n_ == 1 && !scratch_.empty()) ? scratch_[0] : host_scratch_;
+        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, sc);
         return;
     }
     // Wait for every worker to be parked BEFORE touching the batch, so the publish below is the only thing

@@ -71,7 +71,13 @@ export const BATCH_MTP_MIN_VRAM_GB = 24;
 export const BATCH_MTP_DRAFTER_GB = 0.25;
 export const BATCH_MTP_MARGIN_GB = 2;
 
-const argValue = (args, flag) => { const at = args.indexOf(flag); return at >= 0 ? args[at + 1] : undefined; };
+const argValue = (args, flag) => {
+  const at = args.indexOf(flag);
+  if (at >= 0 && at + 1 < args.length) return args[at + 1];
+  const prefix = `${flag}=`;
+  const eq = args.find(a => a.startsWith(prefix));
+  return eq !== undefined ? eq.slice(prefix.length) : undefined;
+};
 
 /** Graphics memory (GB) one slot's session takes at `context` tokens. Flash-Next: 12 attention layers; Qwen3.6: 45 KB per token. */
 export function slotGb(opts) {
@@ -93,9 +99,9 @@ export function engineFacts(config = {}) {
   const gpus = Array.isArray(cfg.gpu) ? cfg.gpu : cfg.gpu === undefined || cfg.gpu === null ? [0] : [cfg.gpu];
   return {
     args, context, kv, family, gpus,
-    mtp: args.includes('--mtp') && cfg.mtp !== false,
+    mtp: args.some(a => a === '--mtp' || a.startsWith('--mtp=')) && cfg.mtp !== false,
     batchMtp: args.includes('--batch-mtp'),
-    explicitBatch: args.includes('--batch') || args.includes('--slots'),
+    explicitBatch: args.some(a => a === '--batch' || a === '--slots' || a.startsWith('--batch=') || a.startsWith('--slots=')),
   };
 }
 
@@ -131,14 +137,25 @@ export function chooseParallel(opts) {
   // DFlash2 (named, or Auto where the engine has it) and nobody chose a number of requests: one at a time, the app does not fill in slots beside it. (A number the person chose is kept
   // above: DFlash2 named runs it with that many requests; Auto keeps the MTP for several.)
   if ((drafter ?? ((safeValues.drafting ?? safeCfg.drafting) === 'dflash2' ? 'dflash2' : null)) === 'dflash2') return { slots: 1, batchMtp: false, explicit: false, requested, note: DFLASH2_NOTE, slotGb: slot };
-  const cards = (Array.isArray(hardware?.gpus) ? hardware.gpus : []).filter(g => g && typeof g === 'object' && facts.gpus.includes(g.index)).map(g => Number(g.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  const seenGpuIdx = new Set();
+  const cards = [];
+  for (const g of Array.isArray(hardware?.gpus) ? hardware.gpus : []) {
+    if (!g || typeof g !== 'object' || !facts.gpus.includes(g.index) || seenGpuIdx.has(g.index)) continue;
+    const vram = Number(g.vram_gb);
+    if (Number.isFinite(vram) && vram > 0) { seenGpuIdx.add(g.index); cards.push(vram); }
+  }
   // Without a hardware read nothing can be sized: one at a time is the safe default (a number can still be chosen).
   if (!cards.length) return { slots: PARALLEL_POLICY === 'fixed' ? requested : 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
   const total = cards.reduce((a, b) => a + b, 0);
   const oneCard = facts.gpus.length === 1 && cards.length === 1;
-  const soloCache = Math.max(0, total - (FIRST_CARD_OTHER_GB - MTP_VRAM_GB + (facts.mtp ? MTP_VRAM_GB : 0)) - NEXT_CARD_OTHER_GB * (cards.length - 1));
+  const firstCardOther = facts.mtp ? FIRST_CARD_OTHER_GB : FIRST_CARD_OTHER_GB - MTP_VRAM_GB;
+  const soloCache = Math.max(0, total - firstCardOther - NEXT_CARD_OTHER_GB * (cards.length - 1));
   let slots = requested;
-  if (PARALLEL_POLICY === 'fit') while (slots > 1 && slots * slot > CACHE_LOSS_SHARE * soloCache) slots -= 1;
+  if (PARALLEL_POLICY === 'fit' && slot > 0) {
+    const budget = CACHE_LOSS_SHARE * soloCache;
+    slots = Math.max(1, Math.min(requested, Math.floor(budget / slot) + 1));
+    while (slots > 1 && slots * slot > budget) slots -= 1;
+  }
   const note = slots >= requested ? null
     : slots > 1 ? `Your graphics card has room for ${slots} requests at once with this context size, so Strata set that. A smaller context size leaves room for more.`
       : 'Strata set this model to one request at a time: your graphics card is best used that way, because more at once would make every answer slower. Helper agents and a second chat take their turn instead. A smaller context size leaves room for more at once.';

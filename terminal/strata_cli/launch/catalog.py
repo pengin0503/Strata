@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -189,8 +189,7 @@ class ModelRow:
         """This row as it is when the download does fit after all (another drive, or the person's own files): the memory verdict alone."""
         if not self.mem_verdict:
             return self
-        import dataclasses
-        return dataclasses.replace(self, verdict=self.mem_verdict, words=self.mem_words, mem_verdict="", mem_words="", disk_need_gb=0.0, disk_free_gb=None)
+        return replace(self, verdict=self.mem_verdict, words=self.mem_words, mem_verdict="", mem_words="", disk_need_gb=0.0, disk_free_gb=None)
 
     @property
     def sentence(self) -> str:
@@ -247,7 +246,6 @@ class Computer:
     @property
     def new_card_note(self) -> tuple[str, str] | None:
         """(what, what to do) when a usable card is an Intel Arc B-series (Battlemage): allowed, but new to Strata and untested by the maintainers."""
-        import re
         from strata_control import gpu_fit
         for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
             if c.get("vendor") == "intel" and re.search(r"Arc (?:Pro )?B\d", str(c.get("name", ""))):
@@ -263,14 +261,16 @@ class Computer:
         """The computer in one line. `width`: the room it has; the graphics card's NAME gives way (ending in an ellipsis), never the memory and disk figures at the end
         (0217 item 11: "... · 28 GB" lost its "free" at 80 columns)."""
         g = self.usable_gpus
+        ram_val = _finite_float(self.ram_gb, 0.0)
+        disk_val = _finite_float(self.disk_free_gb, -1.0) if self.disk_free_gb is not None else -1.0
+        disk = f"{disk_val:,.0f} GB free" if disk_val >= 0.0 else ""
         if g and g[0].get("unified_gb"):                       # a Mac: one pool of memory, the chip is the graphics
-            disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
-            rest = " · ".join(x for x in (f"{self.ram_gb:.0f} GB unified memory" if self.ram_gb else "memory unknown", disk) if x)
-            return " · ".join((self._fit_name(g[0].get("name", "Apple silicon"), "", rest, width), rest))
-        name = g[0].get('name', 'GPU').replace('NVIDIA GeForce ', '').replace('AMD Radeon ', '') if g else "no usable graphics card found"
-        tail = (f" {g[0].get('vram_gb', 0):.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
-        ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM unknown"
-        disk = f"{self.disk_free_gb:,.0f} GB free" if self.disk_free_gb is not None else ""
+            rest = " · ".join(x for x in (f"{ram_val:.0f} GB unified memory" if ram_val > 0 else "memory unknown", disk) if x)
+            return " · ".join((self._fit_name(str(g[0].get("name") or "Apple silicon"), "", rest, width), rest))
+        name = str(g[0].get("name") or "GPU").replace("NVIDIA GeForce ", "").replace("AMD Radeon ", "") if g else "no usable graphics card found"
+        vram0 = _finite_float(g[0].get("vram_gb"), 0.0) if g else 0.0
+        tail = (f" {vram0:.0f} GB" + (f" x{len(g)}" if len(g) > 1 else "")) if g else ""
+        ram = f"{ram_val:.0f} GB RAM" if ram_val > 0 else "RAM unknown"
         rest = " · ".join(x for x in (ram, disk) if x)
         return " · ".join(x for x in (self._fit_name(name, tail, rest, width) + tail, rest) if x)
 
@@ -552,11 +552,12 @@ class Catalog:
                 cat, words = verdict(size.get("on_this_pc"))
                 out.append(ModelRow(
                     family=fam["family"], family_title=fam["title"], model=size["model"], id=size["id"],
-                    about=size["about"], download_gb=float(size["download_gb"]), need_vram_gb=f["vramUseGb"],
+                    about=size["about"], download_gb=_finite_float(size.get("download_gb"), 0.0), need_vram_gb=f["vramUseGb"],
                     need_ram_gb=f["ramUseGb"], spill_gb=f["spillGb"], verdict=cat, words=words,
                     experimental=bool(size.get("experimental") or fam.get("experimental")), images=bool(size.get("images")),
                     installed=self.installed_with_files(str(size["id"])), mem_total=bool(size.get("mem_total")),
-                    memory_gb=float(size.get("memory_gb") or 0), fit_gb=float(size.get("fit_gb") or size.get("memory_gb") or 0),
+                    memory_gb=_finite_float(size.get("memory_gb"), 0.0),
+                    fit_gb=_finite_float(size.get("fit_gb") if size.get("fit_gb") is not None else size.get("memory_gb"), 0.0),
                     recommended=(rec.get("family") == fam["family"] and rec.get("model") == size["model"]),
                     offered=size.get("offered", True) is not False, credit=str(size.get("credit") or ""), update=bool(size.get("update_available"))))
         self.apply_disk(out, hw, own)
@@ -568,28 +569,29 @@ class Catalog:
     def custom_rows(self, official: list[ModelRow], hw: dict | None = None) -> list[ModelRow]:
         """The custom builds installed here (the person's own .strata / .gguf files), one row each, grouped with the family of their base model. Their fit
         figures are the base model's, scaled to the size of the person's files; the verdict is the base model's. They need no download."""
-        import dataclasses
         from strata_cli.launch import custom
         rows: list[ModelRow] = []
+        hw_card = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw)).main_vram_gb if hw else 0.0
+        hw_ram = _finite_float(hw.get("ram_gb"), 0.0) if hw else 0.0
         for e in custom.entries(self):
             base = next((r for r in official if r.family == e["base_family"] and r.model == e["base_model"]), None)
             if base is None:
                 continue
-            gb = e["bytes"] / 1e9
+            cbytes = _finite_float(e.get("bytes"), 0.0)
+            gb = cbytes / 1e9
             ratio = (gb / base.download_gb) if gb > 0 and base.download_gb > 0 else 1.0
             vram, ram, spill, memory, fit = (round(base.need_vram_gb * ratio, 1), round(base.need_ram_gb * ratio, 1), round(base.spill_gb * ratio, 1),
                                             base.memory_gb * ratio, base.fit_gb * ratio)
-            if hw and e["bytes"] > 0 and e["base_family"] in ("inkling-2-mini", "hy4-flash"):
+            if hw and cbytes > 0 and e["base_family"] in ("inkling-2-mini", "hy4-flash"):
                 try:                                       # the closest published build's rules with the real size of the files (strata_control/custom_models.py)
                     from strata_control import custom_models
-                    card = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw)).main_vram_gb
-                    placed = custom_models.fit_placement(e["cfg"], float(card) if card else None, float(hw.get("ram_gb") or 0))
+                    placed = custom_models.fit_placement(e["cfg"], float(hw_card) if hw_card else None, hw_ram)
                     if isinstance(placed, dict) and "vram_gb" in placed and "ram_gb" in placed:
                         vram, ram, spill = round(float(placed["vram_gb"]), 1), round(float(placed["ram_gb"]), 1), round(float(placed.get("ssd_gb") or 0), 1)
                         memory = fit = vram + ram
                 except Exception:                          # noqa: BLE001 - the scaled figures above stand
                     pass
-            rows.append(dataclasses.replace(
+            rows.append(replace(
                 base, id=e["id"], custom=True, display_name=e["display_name"], custom_bytes=e["bytes"], installed=self.installed_with_files(e["id"]),
                 recommended=False, offered=True, update=False, experimental=False, credit="", download_gb=round(gb, 1) if gb > 0 else base.download_gb,
                 need_vram_gb=vram, need_ram_gb=ram, spill_gb=spill, memory_gb=memory, fit_gb=fit,
@@ -613,6 +615,9 @@ class Catalog:
                 r.disk_need_gb, r.disk_free_gb = 0.0, None
         free = hw.get("disk_free_gb")
         if free is None:
+            return
+        free_val = _finite_float(free, -1.0)
+        if free_val < 0.0:
             return
         try:
             base = Path(self.data_dir())
@@ -638,9 +643,6 @@ class Catalog:
                                   if not f.name.lower().startswith("mmproj")) / 1e9
                 except OSError:
                     got = 0.0
-            free_val = _finite_float(free, -1.0)
-            if free_val < 0.0:
-                continue
             need = max(_finite_float(r.download_gb, 0.0) - got, 0.0) + DISK_ROOM_GB
             if need > free_val:
                 r.mem_verdict, r.mem_words = r.verdict, r.words
@@ -697,7 +699,7 @@ class Catalog:
             return str(custom_id).lower()
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
-        return (all_families[family].get("tag", "") + model).lower()
+        return ((all_families.get(family) or {}).get("tag", "") + model).lower()
 
     def model_folder(self, base: Path, family: str, model: str) -> Path:
         """The folder a model's files are in under `base/models`. setup.py names it with the case kept (`models/IQ3_S`), the run-config tag is
@@ -714,7 +716,7 @@ class Catalog:
         if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
-        own = models / (all_families[family].get("tag", "") + model)
+        own = models / ((all_families.get(family) or {}).get("tag", "") + model)
         lower = models / self.tag_of(family, model)
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
@@ -754,10 +756,11 @@ class Catalog:
         the one rule of the app, the Terminal and setup). A Mac keeps its unified-memory rule."""
         from strata_control import default_context
         hw = hw or self.hardware()
-        if hw.get("mac") and hw.get("ram_gb") and family not in ("hy4-flash", "inkling-2-mini"):
+        mac_ram = _finite_float(hw.get("ram_gb"), 0.0)
+        if hw.get("mac") and mac_ram > 0.0 and family not in ("hy4-flash", "inkling-2-mini"):
             mac = self.strata.mac()                           # a Mac: the context by unified memory (strata_control/mac_fit.py)
             if mac is not None:
-                return int(mac.recommend_context(float(hw["ram_gb"])))
+                return int(mac.recommend_context(mac_ram))
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return inkling_family.DEFAULT_CONTEXT
@@ -848,8 +851,11 @@ class Catalog:
         name = f"strata-{tag.lower()}.json"
         for folder in [self.root, *[p.path for p in self.places if p.path != self.root]]:
             p = folder / name
-            if p.is_file():
-                return p
+            try:
+                if p.is_file():
+                    return p
+            except OSError:
+                continue
         return None
 
     def installed_with_files(self, tag: str) -> bool:
@@ -861,7 +867,7 @@ class Catalog:
             return False
         try:
             from strata_control import discovery
-            cfg = json.loads(path.read_text(encoding="utf-8", errors="replace"), parse_constant=_reject_non_finite_json)
+            cfg = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"), parse_constant=_reject_non_finite_json)
             if not isinstance(cfg, dict):
                 return True
             gone = {m.kind for m in discovery.footprint(cfg, path).missing()}

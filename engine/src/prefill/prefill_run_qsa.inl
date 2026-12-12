@@ -21,7 +21,7 @@
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, T, kNKv, kHeadDim, EPS, p0, strata::kernels::rope_scaling(), m.cs);
                     } else {
-                        rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
+                        rms_rows(m.Kc, (const float*) wkn->data, T * kNKv, kHeadDim, kHeadDim, EPS, m.cs);
                         rope(m.Kc, T, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), m.cs);
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
@@ -68,9 +68,9 @@
                     // only where the error bound reaches the cut-off; qsa_block_topk below returns the same cells.  Its
                     // scratch is m.attn, which the attention below writes and nothing reads before; the key norms are
                     // this layer's and chunk's (the indexer appends above are complete)
-                    static const bool tp_on = strata::kernels::qsa_two_pass_on();
-                    static const bool tp_check = tp_on && strata::kernels::qsa_two_pass_check_on();
-                    static const int64_t tp_min = strata::kernels::qsa_two_pass_min_blocks();
+                    const bool tp_on = strata::kernels::qsa_two_pass_on();
+                    const bool tp_check = tp_on && strata::kernels::qsa_two_pass_check_on();
+                    const int64_t tp_min = strata::kernels::qsa_two_pass_min_blocks();
                     const uint64_t tp_bytes = (uint64_t) m.T * ZV * sizeof(float);
                     const int64_t tp_nbid = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] : 0;
@@ -78,15 +78,15 @@
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs);
 #endif
+                    // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
+                    // STRATA_SELECT_OLD=1: the warp kernel
+                    const bool old_sel = env_cfg::select_old();
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
-                        // STRATA_SELECT_OLD=1: the warp kernel
-                        static const bool old_sel = env_cfg::select_old();
                         bool tp_call = false;
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
@@ -149,15 +149,19 @@
                     }
                     // STRATA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
-                    if (static const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
+                    if (const bool ovl = std::getenv("STRATA_SEL_OVERLAP") != nullptr; ovl && qsa_index == 0) {
                         std::vector<int32_t> ids((size_t) (T * m.cap));
-                        cudaMemcpyAsync(ids.data(), m.sel_ids, ids.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
+                        if (cudaMemcpyAsync(ids.data(), m.sel_ids, ids.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                            cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                            err = "STRATA_SEL_OVERLAP: D2H copy failed";
+                            return false;
+                        }
                         double sum_w = 0, sum_u = 0;
                         for (int64_t t0 = 0; t0 + 16 <= T; t0 += 16) {
                             std::vector<int32_t> u;
                             for (int64_t t = t0; t < t0 + 16; ++t) {
-                                const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+                                const int64_t raw_w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+                                const int64_t w = std::max<int64_t>(0, std::min<int64_t>(m.cap, raw_w));
                                 sum_w += (double) w;
                                 u.insert(u.end(), ids.begin() + t * m.cap, ids.begin() + t * m.cap + w);
                             }
@@ -171,16 +175,26 @@
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
+                    if (const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
                         static float *pooled16 = nullptr, *dead16 = nullptr;
                         static int32_t* ids16 = nullptr;
+                        static size_t pooled16_cap = 0, dead16_cap = 0, ids16_cap = 0;
                         static double shared = 0, cells = 0;
                         static long long queries = 0, same = 0, sel_queries = 0;
                         const int64_t rows = st.idx_pooled_rows;
-                        if (pooled16 == nullptr &&
-                            (cudaMalloc((void**) &pooled16, (size_t) rows * s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &dead16, (size_t) s.idx_dim * 4) != cudaSuccess ||
-                             cudaMalloc((void**) &ids16, (size_t) (m.T * m.cap) * 4) != cudaSuccess)) {
+                        const size_t need_pooled = (size_t) rows * (size_t) s.idx_dim * 4u;
+                        const size_t need_dead = (size_t) s.idx_dim * 4u;
+                        const size_t need_ids = (size_t) std::max<int64_t>(m.T, T) * (size_t) m.cap * 4u;
+                        auto ensure_buf = [](void** ptr, size_t& cap, size_t need) -> bool {
+                            if (*ptr != nullptr && cap >= need) return true;
+                            if (*ptr != nullptr) { cudaFree(*ptr); *ptr = nullptr; cap = 0; }
+                            if (cudaMalloc(ptr, need) != cudaSuccess) { (void) cudaGetLastError(); *ptr = nullptr; return false; }
+                            cap = need;
+                            return true;
+                        };
+                        if (!ensure_buf((void**) &pooled16, pooled16_cap, need_pooled) ||
+                            !ensure_buf((void**) &dead16, dead16_cap, need_dead) ||
+                            !ensure_buf((void**) &ids16, ids16_cap, need_ids)) {
                             err = "STRATA_IDX_FP16_CHECK: no room for its buffers";
                             return false;
                         }
@@ -195,11 +209,15 @@
                                                             ids16 + t0 * m.cap, m.cs);
                         }
                         std::vector<int32_t> a((size_t) (T * m.cap)), b((size_t) (T * m.cap));
-                        cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        cudaStreamSynchronize(m.cs);
+                        if (cudaMemcpyAsync(a.data(), m.sel_ids, a.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                            cudaMemcpyAsync(b.data(), ids16, b.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                            cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                            err = "STRATA_IDX_FP16_CHECK: D2H copy failed";
+                            return false;
+                        }
                         for (int64_t t = 0; t < T; ++t) {
-                            const int64_t w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+                            const int64_t raw_w = m.steps_host[(size_t) (t * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+                            const int64_t w = std::max<int64_t>(0, std::min<int64_t>(m.cap, raw_w));
                             const int32_t *x = a.data() + t * m.cap, *y = b.data() + t * m.cap;
                             int64_t i = 0, j = 0, c = 0;
                             while (i < w && j < w) {
@@ -219,21 +237,26 @@
                     // for tools/qsa_locality.py (how local the sparse attention's reads are: the KV-streaming question).
                     // STRATA_QSA_DUMP_LAYER=i: QSA layer i only; STRATA_QSA_DUMP_STEPS=1: each record then ends with the
                     // T * kStepCount steps too (tests/cuda/pa_bench.cpp replays such a record)
-                    if (static const char* dump = std::getenv("STRATA_QSA_DUMP"); dump != nullptr) {
-                        static const long long last = env_cfg::qsa_dump_last();
-                        static const int only = env_cfg::qsa_dump_layer();
+                    if (const char* dump = std::getenv("STRATA_QSA_DUMP"); dump != nullptr && dump[0] != '\0') {
+                        const long long last = env_cfg::qsa_dump_last();
+                        const int only = env_cfg::qsa_dump_layer();
                         if (p0 + T > pos0 + n - last && (only < 0 || only == (int) qsa_index)) {
                             std::vector<int32_t> h((size_t) (T * m.cap));
-                            cudaMemcpyAsync(h.data(), m.sel_ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                            cudaStreamSynchronize(m.cs);
+                            if (cudaMemcpyAsync(h.data(), m.sel_ids, h.size() * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                                err = "STRATA_QSA_DUMP: D2H copy failed";
+                                return false;
+                            }
                             if (std::FILE* f = std::fopen(dump, "ab")) {
                                 const int32_t hdr[4] = {(int32_t) qsa_index, (int32_t) p0, (int32_t) T, (int32_t) m.cap};
                                 std::fwrite(hdr, 4, 4, f);
                                 std::fwrite(h.data(), 4, h.size(), f);
-                                if (static const bool dump_steps = std::getenv("STRATA_QSA_DUMP_STEPS") != nullptr; dump_steps) {
+                                if (std::getenv("STRATA_QSA_DUMP_STEPS") != nullptr) {
                                     std::vector<int32_t> sv((size_t) (T * strata::kernels::kStepCount));
-                                    cudaMemcpy(sv.data(), m.steps_dev, sv.size() * 4, cudaMemcpyDeviceToHost);
-                                    std::fwrite(sv.data(), 4, sv.size(), f);
+                                    if (cudaMemcpyAsync(sv.data(), m.steps_dev, sv.size() * 4, cudaMemcpyDeviceToHost, m.cs) == cudaSuccess &&
+                                        cudaStreamSynchronize(m.cs) == cudaSuccess) {
+                                        std::fwrite(sv.data(), 4, sv.size(), f);
+                                    }
                                 }
                                 std::fclose(f);
                             }
@@ -246,15 +269,14 @@
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
-                    static const bool old_attn = env_cfg::prompt_attn_old();
+                    const bool old_attn = env_cfg::prompt_attn_old();
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                                     m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
                     {
-                        static bool told = false;   // once: which of the two fusions this run took
-                        if (!told) {
-                            told = true;
+                        static std::atomic<bool> told{false};   // once: which of the two fusions this run took
+                        if (!told.exchange(true, std::memory_order_relaxed)) {
                             std::fprintf(stderr, "strata prefill: QSA layers: norm + rope in one pass %s, attention gate in the attention epilogue %s\n",
                                          qsa_fuse_nr() ? "on" : "off", gated ? "on" : "off");
                         }

@@ -14,6 +14,14 @@ export class ApiError extends Error {
   }
 }
 
+function extractErrorMessage(text: string, data: unknown, parseErr: boolean, fallbackLabel: string): string {
+  const rawErr = !parseErr && data && typeof data === 'object' ? (data as { error?: unknown }).error : undefined;
+  const errMsg = typeof rawErr === 'string' && rawErr.trim() ? rawErr.trim() : undefined;
+  const trimmed = text.trim();
+  const textFallback = !parseErr ? undefined : trimmed.startsWith('<') ? undefined : trimmed.slice(0, 240) || undefined;
+  return errMsg ?? textFallback ?? fallbackLabel;
+}
+
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method,
@@ -32,9 +40,7 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
     }
   }
   if (!res.ok) {
-    const fallback = !parseErr ? undefined : text.trim().startsWith('<') ? undefined : text.trim().slice(0, 240) || undefined;
-    const message =
-      (data as { error?: string } | undefined)?.error ?? fallback ?? `Request failed (${res.status} ${res.statusText})`;
+    const message = extractErrorMessage(text, data, parseErr, `Request failed (${res.status} ${res.statusText})`);
     throw new ApiError(message, res.status, parseErr ? text : data);
   }
   if (parseErr) {
@@ -45,10 +51,10 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
 
 export const api = {
   get: <T>(path: string, signal?: AbortSignal) => request<T>('GET', path, undefined, signal),
-  post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
-  patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, body),
-  put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body),
-  del: <T>(path: string) => request<T>('DELETE', path),
+  post: <T>(path: string, body?: unknown, signal?: AbortSignal) => request<T>('POST', path, body, signal),
+  patch: <T>(path: string, body?: unknown, signal?: AbortSignal) => request<T>('PATCH', path, body, signal),
+  put: <T>(path: string, body?: unknown, signal?: AbortSignal) => request<T>('PUT', path, body, signal),
+  del: <T>(path: string, signal?: AbortSignal) => request<T>('DELETE', path, undefined, signal),
 };
 
 export interface StreamEvent {
@@ -59,14 +65,31 @@ export interface StreamEvent {
 /** Subscribe to the host event stream. Returns an unsubscribe function. */
 export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live' | 'offline') => void) {
   let source: EventSource | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let seenAt = Date.now();
   const names = ['engine', 'monitor', 'models', 'native', 'image-models', 'runtime', 'providers', 'serving', 'download', 'log', 'setup', 'skills', 'task', 'goal', 'timeskip', 'plan', 'queue', 'chats', 'chat-wake', 'browser-view'];
+  const scheduleReconnect = () => {
+    if (closed || reconnectTimer !== undefined) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      connect();
+    }, 2000);
+  };
   const connect = () => {
     if (closed) return;
+    if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
     source?.close();
+    source = undefined;
     seenAt = Date.now();
-    const current = new EventSource(`${BASE}/api/events`);
+    let current: EventSource;
+    try {
+      current = new EventSource(`${BASE}/api/events`);
+    } catch {
+      onStatus?.('offline');
+      scheduleReconnect();
+      return;
+    }
     source = current;
     for (const name of names) {
       current.addEventListener(name, ((ev: MessageEvent) => {
@@ -77,7 +100,11 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
       }) as EventListener);
     }
     current.addEventListener('open', () => { if (closed || source !== current) return; seenAt = Date.now(); onStatus?.('live'); });
-    current.addEventListener('error', () => { if (closed || source !== current) return; onStatus?.('offline'); });
+    current.addEventListener('error', () => {
+      if (closed || source !== current) return;
+      onStatus?.('offline');
+      if (current.readyState === EventSource.CLOSED) scheduleReconnect();
+    });
     current.addEventListener('message', ev => {
       if (closed || source !== current) return;
       seenAt = Date.now();
@@ -93,7 +120,13 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
     onStatus?.('offline');
     connect();
   }, 5000);
-  return () => { closed = true; clearInterval(watchdog); source?.close(); };
+  return () => {
+    closed = true;
+    clearInterval(watchdog);
+    if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+    source?.close();
+    source = undefined;
+  };
 }
 
 /** POST a JSON body and consume an NDJSON/SSE-ish stream of JSON frames. */
@@ -111,12 +144,27 @@ export async function streamPost(
   });
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => '');
-    throw new ApiError(text || `Stream failed (${res.status})`, res.status);
+    let data: unknown = undefined;
+    let parseErr = false;
+    if (text) {
+      try { data = JSON.parse(text) as unknown; }
+      catch { parseErr = true; }
+    }
+    const message = extractErrorMessage(text, data, parseErr, `Stream failed (${res.status})`);
+    throw new ApiError(message, res.status, parseErr ? text : data);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let streamDone = false;
+  const onAbort = () => { void reader.cancel().catch(() => {}); };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -124,6 +172,7 @@ export async function streamPost(
         streamDone = true;
         break;
       }
+      if (signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
       let idx: number;
       while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -137,16 +186,19 @@ export async function streamPost(
         }
       }
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      try {
-        onFrame(JSON.parse(buffer.trim()) as Record<string, unknown>);
-      } catch {
-        /* ignore */
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        try {
+          onFrame(JSON.parse(buffer.trim()) as Record<string, unknown>);
+        } catch {
+          /* ignore */
+        }
       }
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     if (!streamDone) void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    try { reader.releaseLock(); } catch { /* ignore release errors on cancelling stream */ }
   }
 }

@@ -17,8 +17,10 @@ inline long read_sysfs_long(const char* path) noexcept {
 }
 
 inline long read_cpu_topo_long(int cpu, const char* what) noexcept {
+    if (cpu < 0 || cpu >= 4096 || what == nullptr) return -1;
     char path[96];
-    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const int n = std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    if (n < 0 || (size_t) n >= sizeof path) return -1;
     return read_sysfs_long(path);
 }
 }  // namespace
@@ -37,9 +39,11 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     DWORD_PTR proc_mask = 0, sys_mask = 0;
     const bool limited = GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask);
     long core = 0;
-    for (const char* p = buf.data(); p < buf.data() + len; p += ((const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p)->Size) {
+    const char* const end = buf.data() + len;
+    for (const char* p = buf.data(); p < end;) {
         const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-        if (e->Relationship != RelationProcessorCore) continue;
+        if (e->Size == 0 || p + e->Size > end) break;
+        if (e->Relationship == RelationProcessorCore) {
         for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
             const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
             for (int bit = 0; bit < 64; ++bit)
@@ -47,6 +51,8 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
                     out.push_back({(int) (g.Group * 64 + bit), core});
         }
         ++core;
+        }
+        p += e->Size;
     }
 #elif defined(__linux__)
     std::vector<unsigned long> mask;
@@ -54,6 +60,7 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
     out.reserve(allowed.size());
     for (int cpu : allowed) {
+        if (cpu < 0 || cpu >= 4096) continue;
         const long pkg = read_cpu_topo_long(cpu, "physical_package_id");
         const long core = read_cpu_topo_long(cpu, "core_id");
         out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
@@ -221,13 +228,9 @@ PoolPlanInput pool_plan_input(const CpuTopology& topo) {
             if (c.first == pkg) { ++c.second; return; }
         counts.emplace_back(pkg, 1);
     };
-    if (topo.host_core >= 0) add(topo.host_package);
+    if (topo.host_core >= 0) add(topo.host_package);   // host package is always first in counts
     for (size_t i = 0; i < topo.worker_cores.size(); ++i)
         add(i < topo.worker_package.size() ? topo.worker_package[i] : -1);
-    if (topo.host_core >= 0) {   // (the host package first even when it has no worker core listed)
-        auto it = std::find_if(counts.begin(), counts.end(), [&](const auto& c) { return c.first == topo.host_package; });
-        if (it != counts.begin()) std::iter_swap(counts.begin(), it);
-    }
     for (const auto& c : counts) in.cores_per_package.push_back(c.second);
     return in;
 }
@@ -273,6 +276,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         std::vector<CoreDesc> descs;
         while (p < end) {
             const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
+            if (e->Size == 0 || p + e->Size > end) break;
             if (e->Relationship == RelationProcessorCore) {
                 CoreDesc cd;
                 cd.efficiency = e->Processor.EfficiencyClass;
@@ -373,9 +377,10 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
     bool probe_capacity = true;
     auto cap_read = [&](int cpu) -> long {
-        if (!probe_capacity) return -1;
+        if (!probe_capacity || cpu < 0 || cpu >= 4096) return -1;
         char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        const int n = std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        if (n < 0 || (size_t) n >= sizeof path) return -1;
         const long v = read_sysfs_long(path);
         if (v < 0) probe_capacity = false;   // x86_64 AMD Zen 5 has no cpu_capacity sysfs file
         return v;
@@ -389,7 +394,9 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         const size_t n = std::fread(text, 1, sizeof text - 1, f);
         std::fclose(f);
         text[n] = '\0';
-        for (const char* p = text; *p;) {
+        const char* p = text;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        while (*p) {
             char* end = nullptr;
             const long lo = std::strtol(p, &end, 10);
             if (end == p) break;
@@ -397,10 +404,13 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             if (*end == '-') {
                 p = end + 1;
                 hi = std::strtol(p, &end, 10);
+                if (end == p) break;
             }
-            for (long c = lo; c <= hi && c < 4096; ++c) out.push_back((int) c);
+            if (lo >= 0 && hi >= lo && lo < 4096) {
+                for (long c = lo; c <= hi && c < 4096; ++c) out.push_back((int) c);
+            }
             p = end;
-            while (*p == ',' || *p == ' ' || *p == '\n')  ++p;
+            while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
         }
         return !out.empty();
     };
@@ -425,6 +435,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     long max_cap = 0;
 
     for (int cpu : allowed) {
+        if (cpu < 0 || cpu >= 4096) continue;
         CoreLinux cl;
         cl.cpu = cpu;
         cl.pkg = read_cpu_topo_long(cpu, "physical_package_id");
@@ -568,7 +579,7 @@ std::string sysfs_root() {
 // Single-NUMA fast path (Ryzen 7 9700X): when STRATA_TEST_SYSFS_ROOT is unset and only node0 exists,
 // avoid up to 64 access() syscalls per logical CPU.
 int cpu_numa_node(int cpu) {
-    if (cpu < 0) return -1;
+    if (cpu < 0 || cpu >= 4096) return -1;
     const char* test_root = std::getenv("STRATA_TEST_SYSFS_ROOT");
     if (test_root == nullptr || *test_root == '\0') {
         static const int single_node = [] {
@@ -580,7 +591,8 @@ int cpu_numa_node(int cpu) {
     const char* root = sysfs_root_cstr();
     char path[512];
     for (int node = 0; node < 64; ++node) {
-        std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root, cpu, node);
+        const int n = std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root, cpu, node);
+        if (n < 0 || (size_t) n >= sizeof path) return -1;
         if (access(path, F_OK) == 0) return node;
     }
     return -1;
@@ -685,8 +697,8 @@ int64_t now_ns() {
 }
 // STRATA_DIAG_POOL=1: time the parts of run_split_multi_native (measuring build only)
 bool diag_pool_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_DIAG_POOL"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    const char* v = std::getenv("STRATA_DIAG_POOL");
+    return v != nullptr && v[0] == '1';
 }
 // CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.

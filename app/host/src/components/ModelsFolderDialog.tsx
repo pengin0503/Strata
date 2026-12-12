@@ -117,7 +117,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         finally { if (mounted.current) setPending(false); }
     }
 
-    function leave() { setPlan(null); setStage(null); setError(null); setTyping(false); }
+    function leave() { pickSeq.current++; setPending(false); setPlan(null); setStage(null); setError(null); setTyping(false); }
     async function pick(path = '') {
         const seq = ++pickSeq.current;
         setPending(true);
@@ -150,7 +150,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
         try {
             const result = await api.post<NativeJob & { done?: boolean; setAside?: string[] }>('/api/native/models-folder/start', { path: activePlan.picked, choice: activeChoice, stopRunning: true });
             if (!mounted.current) return;
-            if (result?.id) { setJobId(result.id); setOutcome(null); setStage(null); await refreshNative(true); if (mounted.current) setPlan(prev => prev); return; }
+            if (result?.id) { setJobId(result.id); setOutcome(null); setStage(null); await refreshNative(true); return; }
             setNotice(activeChoice === 'keep' ? tr('Strata now also uses {0}. New downloads go there, and your current models stay where they are.', [activePlan.shown])
                 : tr('Strata now uses {0}. Your old model files are still in {1}; Strata does not delete them.', [activePlan.shown, activePlan.current]));
             await refreshNative(true);
@@ -162,7 +162,7 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
     async function stop() {
         if (!moving) return;
         setStopping(true);
-        try { await nativeAction(`operations/${moving.id}/cancel`); }
+        try { await nativeAction(`operations/${encodeURIComponent(moving.id)}/cancel`); }
         catch (e) { if (mounted.current) { setStopping(false); setError({ message: e instanceof Error ? e.message : String(e) }); } }
     }
     function closeResult() { setOutcome(null); setJobId(null); setResumed(null); leave(); setNotice(''); }
@@ -170,9 +170,10 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
     const progress = moving?.progress as { done: number; total: number; file: string; group: string; index: number; count: number; secondsLeft: number; sameDrive: boolean } | null | undefined;
     const safeDone = progress && Number.isFinite(progress.done) && progress.done > 0 ? progress.done : 0;
     const safeTotal = progress && Number.isFinite(progress.total) && progress.total > 0 ? progress.total : 0;
+    const safeIndex = progress && Number.isFinite(progress.index) && progress.index > 0 ? progress.index : 0;
+    const safeCount = progress && Number.isFinite(progress.count) && progress.count > 0 ? progress.count : 0;
     const percent = safeTotal > 0 ? Math.min(100, Math.max(0, Math.round((safeDone / safeTotal) * 100))) : 0;
     const planNames = useMemo(() => (plan?.models ?? []).map(m => ({ ...m, label: modelName(m.group, native) })).filter(m => m.label), [plan, native]);
-    const savedPlan = useMemo(() => plan, [plan]);
     const ime = useImeKeys();
 
     return <>
@@ -182,9 +183,9 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
       <code className="storage-directory__path">{folder || tr('Reading model directory…')}</code>
       {free !== null ? <div className="models-free"><Bar value={used} label={tr('Disk use')}/><div className="models-free__row small"><span><strong>{tr('{0} free', [gb(free)])}</strong> {tr('on this drive')}</span><span className="muted">{tr('Your models use {0}', [gb(usage)])}</span></div></div> : null}
       {blocked && !moving ? <p className="small muted">{tr('Finish or stop the download to change the folder.')}</p> : null}
-      {typing ? <form className="storage-directory__edit" onSubmit={e => { e.preventDefault(); if (typed.trim()) void pick(typed.trim()); }}>
+      {typing ? <form className="storage-directory__edit" onSubmit={e => { e.preventDefault(); if (!pending && typed.trim()) void pick(typed.trim()); }}>
         <label htmlFor="models-folder-path" className="small">{tr('Directory path')}</label>
-        <input id="models-folder-path" className="st-input" value={typed} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }} placeholder={tr('Full path to an existing folder')} spellCheck={false} autoFocus/>
+        <input id="models-folder-path" className="st-input" value={typed} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); } return; } }} placeholder={tr('Full path to an existing folder')} spellCheck={false} autoFocus/>
         <div className="row"><Btn variant="primary" type="submit" disabled={pending || !typed.trim()}>{tr('Use this directory')}</Btn></div>
       </form> : null}
       {unfinished && !moving ? <div className="models-notice models-notice--info" role="alert"><Icon name="info" size={18}/><div>
@@ -222,11 +223,11 @@ export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
       <div className="models-free"><Bar value={percent} label={tr('Progress')}/><div className="models-free__row small"><span><strong>{tr('{0} of {1} GB', [progress ? (safeDone / 1e9 >= 10 ? Math.round(safeDone / 1e9) : (safeDone / 1e9).toFixed(1)) : 0, Math.round(safeTotal / 1e9)])}</strong></span><span className="muted">{progress && !progress.sameDrive ? timeLeft(progress.secondsLeft) : null}</span></div></div>
       <p className="small">{tr('Keep Strata open. You can keep using other apps. Your models cannot be loaded until the move is done.')}</p>
       {progress ? <details className="models-details"><summary>{tr('Details')}</summary><ul>
-        <li>{tr('Now copying: {0}, file {1} of {2}', [modelName(progress.group, native) ?? progress.group, progress.index, progress.count])}</li>
-        <li>{tr('From {0} to {1}', [savedPlan?.current ?? resumed?.from ?? '', savedPlan?.folder ?? resumed?.to ?? ''])}</li></ul></details> : null}
+        <li>{tr('Now copying: {0}, file {1} of {2}', [modelName(progress.group, native) ?? progress.group, safeIndex, safeCount])}</li>
+        <li>{tr('From {0} to {1}', [plan?.current ?? resumed?.from ?? '', plan?.folder ?? resumed?.to ?? ''])}</li></ul></details> : null}
     </Dialog>
 
-    <ResultDialog outcome={outcome?.job ?? null} plan={savedPlan} native={native} onClose={closeResult} onAgain={() => { closeResult(); void pick(); }}/>
+    <ResultDialog outcome={outcome?.job ?? null} plan={plan} native={native} onClose={closeResult} onAgain={() => { closeResult(); void pick(); }}/>
     </>;
 }
 

@@ -20,8 +20,11 @@ using StreamT = hipStream_t;
 using ErrorT  = hipError_t;
 inline constexpr unsigned long long kWave32Mask = 0xffffffffull;
 
-// Exclusive RX 7800 XT (gfx1101, Wave32, ROCm 10.2) DPP fast path on device compile.
-#if defined(__HIP_DEVICE_COMPILE__)
+// Exclusive RDNA3/RDNA4 (gfx1101 Wave32, ROCm 10.2) DPP fast path on device compile;
+// non-DPP HIP targets fall back cleanly to __shfl_*_sync.
+#if defined(__HIP_DEVICE_COMPILE__) && \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
 #define STRATA_GFX11_DPP 1
 #else
 #define STRATA_GFX11_DPP 0
@@ -183,6 +186,7 @@ __device__ __forceinline__ int64_t kv_pool_row(const K8V4Pools& p, int64_t pos, 
     if (p.page_table == nullptr) {
         return pos * (int64_t) n_kv_heads + kvh;
     }
+    if (p.page_size <= 0) return -1;
     const int64_t pg_idx = (p.page_size == 4) ? (pos >> 2) : (pos / p.page_size);
     const int64_t pg_off = (p.page_size == 4) ? (pos & 3)  : (pos % p.page_size);
     const int64_t page = (int64_t) __ldg(p.page_table + pg_idx);
@@ -327,7 +331,7 @@ __device__ __forceinline__ void unpack_v4_wave32(const K8V4Pools& p, int64_t row
 // Targets >= 120 workgroups (2-4 WGs/CU across 60 CUs) while keeping split scratch < 2 MiB.
 // -----------------------------------------------------------------------------
 inline int compute_gfx1101_splits(int seq_len, int n_head) {
-    if (seq_len <= 128) return 1;
+    if (seq_len <= 128 || n_head <= 0) return 1;
     // Stage 1 grid is (num_splits, n_head, 1) -> total WGs = num_splits * n_head.
     const int min_tokens_per_split = 64;
     const int max_by_len = (seq_len + min_tokens_per_split - 1) / min_tokens_per_split;
@@ -350,7 +354,7 @@ inline size_t split_kv_scratch_floats(int num_splits, int n_head, int head_dim) 
 // Works for both dense long-context (sel_ids == nullptr) and QSA sparse (sel_ids != nullptr).
 // -----------------------------------------------------------------------------
 template <int HEAD_DIM, bool ROTATE_K>
-__global__ void __launch_bounds__(32, 4)
+__global__ void __launch_bounds__(32, 8)
 split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HEAD_DIM]
                             K8V4Pools pools,
                             const int32_t* __restrict__ sel_ids,  // nullptr => dense [0, seq_len)
@@ -366,9 +370,10 @@ split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HE
     const int split = (int) blockIdx.x;
     const int qh    = (int) blockIdx.y;
     const int lane  = (int) threadIdx.x;
-    if (split >= num_splits || qh >= n_head) return;
+    if (split >= num_splits || qh >= n_head || n_kv_heads <= 0) return;
 
     const int gqa_group = n_head / n_kv_heads;
+    if (gqa_group <= 0) return;
     const int kvh       = qh / gqa_group;
     const int chunk     = (seq_len + num_splits - 1) / num_splits;
     const int t_start   = split * chunk;
@@ -409,10 +414,14 @@ split_kv_k8v4_stage1_kernel(const float* __restrict__ q_in,       // [n_head, HE
 #pragma unroll
         for (int j = 0; j < E; ++j) dot = fmaf(q_reg[j], k_reg[j], dot);
         const float score = wave32_sum(dot) * attn_scale;
+        if (!isfinite(score)) continue;
 
         const float m_new = fmaxf(m_run, score);
         const float alpha = (m_run == -FLT_MAX) ? 0.0f : safe_expf(m_run - m_new);
         const float p_wt  = safe_expf(score - m_new);
+        // Wave32-uniform fast skip: when p_wt underflows to 0 and m_new == m_run (alpha == 1),
+        // o_acc and l_run are bit-identical, saving V4 global/Infinity Cache reads.
+        if (p_wt == 0.0f && alpha == 1.0f) continue;
 
         float v_reg[E];
         unpack_v4_wave32<HEAD_DIM>(pools, row, lane, v_reg);
@@ -452,7 +461,8 @@ split_kv_k8v4_reduce_kernel(const float* __restrict__ part_o, // [num_splits, n_
     // Pass 1: Wave32-parallel global max across splits via in-register DPP reduction
     float m_local = -FLT_MAX;
     for (int s = lane; s < num_splits; s += kWaveSize) {
-        m_local = fmaxf(m_local, __ldg(part_m + (size_t) s * n_head + qh));
+        const float ms = __ldg(part_m + (size_t) s * n_head + qh);
+        if (isfinite(ms)) m_local = fmaxf(m_local, ms);
     }
     const float m_global = wave32_max(m_local);
 
@@ -510,7 +520,12 @@ inline ErrorT launch_pack_k8v4_hd(const K8V4Pools& pools, const float* k_in, con
 inline ErrorT launch_pack_k8v4(const K8V4Pools& pools, const float* k_in, const float* v_in,
                                const int32_t* pos_arr, int64_t pos0, int n_tokens, int n_kv_heads,
                                int head_dim, bool rotate_k, bool rotate_v, StreamT stream) {
-    if (n_tokens <= 0) return (ErrorT) 0;
+    if (n_tokens <= 0 || n_kv_heads <= 0) return (ErrorT) 0;
+    if (k_in == nullptr || v_in == nullptr ||
+        pools.k_q == nullptr || pools.k_scale == nullptr ||
+        pools.v_q4 == nullptr || pools.v_scale == nullptr) {
+        return hipErrorInvalidValue;
+    }
     if (head_dim == 256) return launch_pack_k8v4_hd<256>(pools, k_in, v_in, pos_arr, pos0, n_tokens, n_kv_heads, rotate_k, rotate_v, stream);
     if (head_dim == 128) return launch_pack_k8v4_hd<128>(pools, k_in, v_in, pos_arr, pos0, n_tokens, n_kv_heads, rotate_k, rotate_v, stream);
     if (head_dim == 64)  return launch_pack_k8v4_hd<64>(pools, k_in, v_in, pos_arr, pos0, n_tokens, n_kv_heads, rotate_k, rotate_v, stream);
@@ -533,6 +548,9 @@ inline ErrorT launch_split_kv_decode_hd(const SplitKvConfig& cfg, const float* q
         split_kv_k8v4_stage1_kernel<HEAD_DIM, false><<<grid1, 32, 0, stream>>>(
             q_in, pools, sel_ids, cfg.seq_len, cfg.n_head, cfg.n_kv_heads, num_splits, cfg.attn_scale, part_o, part_m, part_l);
 
+    const ErrorT err1 = hipGetLastError();
+    if (err1 != hipSuccess) return err1;
+
     const dim3 grid2((unsigned) cfg.n_head, 1u, 1u);
     if (cfg.rotate_v)
         split_kv_k8v4_reduce_kernel<HEAD_DIM, true><<<grid2, 32, 0, stream>>>(
@@ -547,6 +565,12 @@ inline ErrorT launch_split_kv_decode_hd(const SplitKvConfig& cfg, const float* q
 inline ErrorT launch_split_kv_decode(const SplitKvConfig& cfg, const float* q_in, const K8V4Pools& pools,
                                      const int32_t* sel_ids, float* scratch, float* out, StreamT stream) {
     if (cfg.seq_len <= 0) return (ErrorT) 0;
+    if (cfg.n_head <= 0 || cfg.n_kv_heads <= 0 || (cfg.n_head % cfg.n_kv_heads) != 0 ||
+        q_in == nullptr || scratch == nullptr || out == nullptr ||
+        pools.k_q == nullptr || pools.k_scale == nullptr ||
+        pools.v_q4 == nullptr || pools.v_scale == nullptr) {
+        return hipErrorInvalidValue;
+    }
     if (cfg.head_dim == 256) return launch_split_kv_decode_hd<256>(cfg, q_in, pools, sel_ids, scratch, out, stream);
     if (cfg.head_dim == 128) return launch_split_kv_decode_hd<128>(cfg, q_in, pools, sel_ids, scratch, out, stream);
     if (cfg.head_dim == 64)  return launch_split_kv_decode_hd<64>(cfg, q_in, pools, sel_ids, scratch, out, stream);

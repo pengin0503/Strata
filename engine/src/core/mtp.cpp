@@ -10,6 +10,9 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/core/sota_mtp_hook.hpp"
+#endif
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"

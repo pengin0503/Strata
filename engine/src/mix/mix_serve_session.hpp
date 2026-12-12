@@ -83,6 +83,25 @@ class GdnTurnCheckpointRing {
       return false;
     }
 
+    auto aliases_vec = [&](const std::vector<std::uint8_t>& v) noexcept {
+      if (size == 0 || v.empty()) return false;
+      const auto a = reinterpret_cast<std::uintptr_t>(data);
+      const auto b = reinterpret_cast<std::uintptr_t>(v.data());
+      return a >= b && a < b + v.size();
+    };
+    bool input_aliased = false;
+    for (const auto& e : entries_) {
+      if (aliases_vec(e.state_bytes)) {
+        input_aliased = true;
+        break;
+      }
+    }
+    std::vector<std::uint8_t> aliased_copy;
+    if (input_aliased) {
+      aliased_copy.assign(data, data + size);
+      data = aliased_copy.data();
+    }
+
     std::vector<std::uint8_t> recycled;
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
       if (it->turn_id == turn_id) {
@@ -104,9 +123,10 @@ class GdnTurnCheckpointRing {
       ++evicted_count_;
     }
 
-    recycled.resize(size);
     if (size > 0) {
-      std::memcpy(recycled.data(), data, size);
+      recycled.assign(data, data + size);
+    } else {
+      recycled.clear();
     }
     current_ram_bytes_ += size;
     entries_.push_back(GdnTurnCheckpoint{turn_id, token_pos, std::move(recycled)});
@@ -390,6 +410,9 @@ class StartupSlabCoalescer {
 
   CoalesceResult coalesce(const std::vector<TensorUploadDesc>& uploads,
                           bool pack_buffers = false) const {
+    if (uploads.empty()) {
+      return CoalesceResult{};
+    }
     std::vector<std::size_t> layer_counts(max_layers_, 0);
     for (std::size_t i = 0; i < uploads.size(); ++i) {
       if (uploads[i].layer_index >= max_layers_) {
@@ -407,7 +430,9 @@ class StartupSlabCoalescer {
       }
     }
 
-    std::vector<std::size_t> write_pos(layer_offsets.begin(), layer_offsets.begin() + max_layers_);
+    std::vector<std::size_t> write_pos(
+        layer_offsets.begin(),
+        layer_offsets.begin() + static_cast<std::ptrdiff_t>(max_layers_));
     std::vector<std::size_t> flat_indices(uploads.size());
     for (std::size_t i = 0; i < uploads.size(); ++i) {
       flat_indices[write_pos[uploads[i].layer_index]++] = i;

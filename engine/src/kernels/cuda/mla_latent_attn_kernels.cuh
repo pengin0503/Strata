@@ -3,6 +3,17 @@
 // Included inside namespace strata::kernels { namespace { ... } } in mla_latent_attn.cu.
 
 // ---- shared device helpers
+__device__ __forceinline__ void mla_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // gfx11 simm16: lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ void pdl_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -54,7 +65,9 @@ __device__ __forceinline__ float final_mult(float m, float l, const float* sinks
         const float sk = __ldg(sinks + h);
         const float m2 = fmaxf(m, sk);
         const float f = (m == neg_inf()) ? 0.0f : expf(m - m2);
-        return f / (l * f + expf(sk - m2));
+        const float sf = (sk == neg_inf()) ? 0.0f : expf(sk - m2);
+        const float denom = l * f + sf;
+        return denom > 0.0f ? f / denom : 0.0f;
     }
     return l > 0.0f ? 1.0f / l : 0.0f;
 }
@@ -227,8 +240,14 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
                     const float s = sc[u];
                     const uint32_t w[8] = {q0[u].x, q0[u].y, q0[u].z, q0[u].w, q1[u].x, q1[u].y, q1[u].z, q1[u].w};
                     const __half2 s2 = __half2half2(__float2half_rn(s)), bias = __float2half2_rn(1152.0f);
-                    auto dq2 = [&](uint32_t u, uint32_t sel) {   // two bytes of u (already + 128) -> half2 (x0 * s, x1 * s)
-                        const uint32_t hb = __byte_perm(u, 0x64646464u, sel);   // 0x64 b1 0x64 b0: halves 1024 + b0, 1024 + b1
+                    auto dq2 = [&](uint32_t u, uint32_t sel_cuda, uint32_t sel_amd) {   // two bytes of u (already + 128) -> half2 (x0 * s, x1 * s)
+#if defined(__HIP_DEVICE_COMPILE__)
+                        (void) sel_cuda;
+                        const uint32_t hb = __builtin_amdgcn_perm(u, 0x64646464u, sel_amd);
+#else
+                        (void) sel_amd;
+                        const uint32_t hb = __byte_perm(u, 0x64646464u, sel_cuda);   // 0x64 b1 0x64 b0: halves 1024 + b0, 1024 + b1
+#endif
                         const __half2 v = __hsub2(*reinterpret_cast<const __half2*>(&hb), bias);
                         const __half2 r = __hmul2(v, s2);
                         return *reinterpret_cast<const uint32_t*>(&r);
@@ -237,8 +256,8 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
                     for (int j = 0; j < 4; ++j) {
                         const uint32_t x = w[2 * j] ^ 0x80808080u, y = w[2 * j + 1] ^ 0x80808080u;
                         uint4 o;
-                        o.x = dq2(x, 0x5140u); o.y = dq2(x, 0x5342u);
-                        o.z = dq2(y, 0x5140u); o.w = dq2(y, 0x5342u);
+                        o.x = dq2(x, 0x5140u, 0x01050004u); o.y = dq2(x, 0x5342u, 0x03070206u);
+                        o.z = dq2(y, 0x5140u, 0x01050004u); o.w = dq2(y, 0x5342u, 0x03070206u);
                         dst[j] = o;
                     }
                 } else {
@@ -335,7 +354,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         if (pre_ok) {
             for (int e = tid; e < n_blk_units * kUnit; e += kThreads)
                 PreRow[e] = resolve_row(a, t, nkv, qpos, (s + (e >> 6) * a.nsplit) * kUnit + (e & (kUnit - 1)), end);
-            __syncthreads();
+            mla_lds_barrier();
         }
         if (tid < 32) {
             int tau0 = 0;
@@ -345,7 +364,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             const unsigned any = __ballot_sync(0xffffffffu, pr >= 0);
             if (tid == 0) { Pany[0] = any != 0u ? 1 : 0; Pnext[2] = tau0; }
         }
-        __syncthreads();
+        mla_lds_barrier();
     }
     Loader<CT> ld;
     if constexpr (CT == 0) ld.old_below = a.lat_old ? max(0, nkv - a.recent) : 0;
@@ -369,7 +388,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             }
             if (tid == 0) Pnext[buf ^ 1] = tn;
         }
-        __syncthreads();  // A: Cs holds this tile, Prow of the next tile is visible
+        mla_lds_barrier();  // A: Cs holds this tile, Prow of the next tile is visible
         const int tau_nx = Pnext[buf ^ 1];
         const bool has_next = tile_start(tau_nx) < end;
         const bool cur_valid = Pany[buf] != 0, nxt_valid = has_next && Pany[buf ^ 1] != 0;
@@ -430,7 +449,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
                 Ss[(rgi * SR + row_l) * kBN + key] = Prow[buf * kBN + key] >= 0 ? v[0] * a.scale : neg_inf();
             }
         }
-        __syncthreads();  // B
+        mla_lds_barrier();  // B
 
         // ---- online softmax: thread -> (row, key)
         if (tid < RM * kBN) {
@@ -454,7 +473,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
             Ps[key * RM + row] = p;
             if (key == 0) Corr[row] = corr;
         }
-        __syncthreads();  // C
+        mla_lds_barrier();  // C
 
         // ---- O += P C : thread -> RP rows x 8 columns
         {
@@ -493,10 +512,10 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         }
         }
         if (nxt_valid) {
-            __syncthreads();  // D: protect Cs before next-tile commit
+            mla_lds_barrier();  // D: protect Cs before next-tile commit
             ld.commit(Cs, tid);
         } else if (has_next && !cur_valid) {
-            __syncthreads();  // D: protect Pany[buf] when barriers B/C were skipped
+            mla_lds_barrier();  // D: protect Pany[buf] when barriers B/C were skipped
         }
         tau = tau_nx;
     }
@@ -506,7 +525,7 @@ __global__ void __launch_bounds__(kThreads) mla_fast_kernel(const DevArgs a) {
         Ss[tid >> 4] = l_run;
         Ss[RM + (tid >> 4)] = m_run;
     }
-    __syncthreads();
+    mla_lds_barrier();
     {
         const int rg = tid >> 6;
         const int c0 = lane * 4 + (w & 1) * 128, c1 = c0 + 256;
@@ -623,6 +642,7 @@ __global__ void __launch_bounds__(128) mla_merge_kernel(const DevArgs a) {
     pdl_wait();
     const int row = blockIdx.x, h = row / a.T, t = row - h * a.T, tid = threadIdx.x;
     const int ns = a.nsplit;
+    if (ns <= 0 || ns > kMaxSplit) return;
     const int64_t base = static_cast<int64_t>(row) * ns;
     float M = neg_inf();
     for (int k = 0; k < ns; ++k) M = fmaxf(M, __ldg(a.pmd + (base + k) * 2));

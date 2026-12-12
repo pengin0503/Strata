@@ -49,18 +49,23 @@ struct DevInfo { std::atomic<int> state{0}; int sm = 0, cc = 0, smem_optin = 0; 
 const DevInfo& dev_info() {
     static DevInfo infos[32];
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 32) dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
     DevInfo& d = infos[dev];
     if (d.state.load(std::memory_order_acquire) != 2) {
         int expected = 0;
         if (d.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
             int sm = 0, maj = 0, mnr = 0, so = 0;
-            cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev);
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-            cudaDeviceGetAttribute(&so, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-            d.sm = sm; d.cc = maj * 10 + mnr; d.smem_optin = so;
+            if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) (void) cudaGetLastError();
+            if (cudaDeviceGetAttribute(&so, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || so <= 0) {
+                (void) cudaGetLastError();
+                if (cudaDeviceGetAttribute(&so, cudaDevAttrMaxSharedMemoryPerBlock, dev) != cudaSuccess) (void) cudaGetLastError();
+            }
+            d.sm = sm > 0 ? sm : 1; d.cc = maj * 10 + mnr; d.smem_optin = so > 0 ? so : 49152;
             d.state.store(2, std::memory_order_release);
         } else {
             while (d.state.load(std::memory_order_acquire) != 2) {}
@@ -114,7 +119,7 @@ cudaError_t validate(const MlaLatentArgs& a) {
     if ((a.kv_pos || a.n_kv_cap_by_qpos) && !a.q_pos) return cudaErrorInvalidValue;
     if (a.sel_mask && a.mask_words <= 0) return cudaErrorInvalidValue;
     if (a.sel ? a.n_sel <= 0 : a.max_kv <= 0) return cudaErrorInvalidValue;
-    if (a.n_tok > 65535) return cudaErrorInvalidValue;
+    if (a.n_tok > 65535 || static_cast<int64_t>(a.n_head) * a.n_tok > 0x7fffffffLL) return cudaErrorInvalidValue;
     return cudaSuccess;
 }
 
@@ -123,7 +128,8 @@ int ceil_div(int a, int b) { return (a + b - 1) / b; }
 struct Chosen { int variant, rm, n_split, split_len; };
 
 bool mma_allowed(const MlaLatentArgs& a) {
-    static const bool env_off = [] { const char* e = std::getenv("STRATA_MLA_MMA"); return e && e[0] == '0'; }();
+    const char* e = std::getenv("STRATA_MLA_MMA");
+    const bool env_off = (e != nullptr && e[0] == '0');
     return a.allow_mma && !env_off;
 }
 
@@ -153,13 +159,15 @@ Chosen choose(const MlaLatentArgs& a) {
         if (d.smem_optin >= static_cast<int>(fast_smem_bytes(16))) { c.variant = kVarFast16; c.rm = 16; }
         else if (d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         // STRATA_MLA_FORCE=rm8|generic: test hooks that run the small-shared-memory (sm_75) variant or the generic kernel on any device
-        static const int force = [] { const char* e = std::getenv("STRATA_MLA_FORCE"); return !e ? 0 : !std::strcmp(e, "rm8") ? 1 : !std::strcmp(e, "generic") ? 2 : 0; }();
+        const char* force_env = std::getenv("STRATA_MLA_FORCE");
+        const int force = !force_env ? 0 : !std::strcmp(force_env, "rm8") ? 1 : !std::strcmp(force_env, "generic") ? 2 : 0;
         if (force == 1 && d.smem_optin >= static_cast<int>(fast_smem_bytes(8))) { c.variant = kVarFast8; c.rm = 8; }
         if (force == 2) { c.variant = kVarGeneric; c.rm = 1; }
         const bool want_tc = a.precision == MlaPrecision::kTcFast || a.precision == MlaPrecision::kTcSplit || (a.precision == MlaPrecision::kAuto && tc_by_default(a, d));
         if (force == 0 && want_tc && mma_allowed(a) && kTcCompiled && d.cc >= 75 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, false))) {
             c.variant = (a.precision == MlaPrecision::kTcFast) ? kVarTcFast : kVarTcSplit;
-            static const int split_mt2 = [] { const char* e = std::getenv("STRATA_MLA_SPLIT_MT"); return e ? std::atoi(e) : 2; }();
+            const char* mt_env = std::getenv("STRATA_MLA_SPLIT_MT");
+            const int split_mt2 = mt_env ? std::atoi(mt_env) : 2;
             c.rm = (c.variant == kVarTcSplit && split_mt2 == 2 && d.smem_optin >= static_cast<int>(tc_smem_bytes(false, 2, true)) && a.n_head % 32 == 0 && a.n_tok >= 16 && !a.bit_exact_per_query) ? 32 : (c.variant == kVarTcFast && a.n_head % 32 == 0 && (static_cast<long>(a.n_tok) * (a.n_head / 32) >= 16 || (a.type == MlaCacheType::kQ8_0 && a.n_head >= 128 && d.sm >= 96)) && !a.bit_exact_per_query) ? 32 : 16;
         }
     }
@@ -210,17 +218,21 @@ void set_smem(K kernel, size_t bytes) {
     static std::atomic<int> n_done{0};
     static std::mutex mu;
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return;
+    }
     const void* key = reinterpret_cast<const void*>(kernel);
     int n = n_done.load(std::memory_order_acquire);
     for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return;
     std::lock_guard<std::mutex> lk(mu);
     n = n_done.load(std::memory_order_relaxed);
     for (int i = 0; i < n; ++i) if (done[i].key == key && done[i].dev == dev) return;
-    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
-#if defined(STRATA_USE_HIP)
-    (void)hipGetLastError();
-#endif
+    const cudaError_t attr_err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+    if (attr_err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
     if (n < 128) { done[n] = {key, dev}; n_done.store(n + 1, std::memory_order_release); }
 }
 
@@ -308,7 +320,7 @@ cudaError_t get_buffers(const MlaLatentArgs& a, int ns, float** part, float** pm
 cudaError_t launch_merge(const MlaLatentArgs& a, const Chosen& c, float* part, float* pmd, cudaStream_t st) {
     DevArgs d;
     fill_dev(a, c, false, false, part, pmd, &d);
-    return launch_k(mla_merge_kernel, dim3(a.n_head * a.n_tok), dim3(128), 0, st, a.use_pdl, d);
+    return launch_k(mla_merge_kernel, dim3(static_cast<unsigned>(static_cast<int64_t>(a.n_head) * a.n_tok)), dim3(128), 0, st, a.use_pdl, d);
 }
 
 // Sets the dynamic shared-memory attributes of the kernels a call will use, so that a launch inside a captured graph configures nothing.
@@ -325,7 +337,9 @@ void prepare_kernels(const Chosen& c, const MlaLatentArgs& a) {
         if (c.rm == 32) { if (ct == 0) prep_tc<0, false, 2>(); else if (ct == 1) prep_tc<1, false, 2>(); else prep_tc<2, false, 2>(); }
         else { if (ct == 0) prep_tc<0, false, 1>(); else if (ct == 1) prep_tc<1, false, 1>(); else prep_tc<2, false, 1>(); }
     }
-    if (c.variant == kVarFast16) {
+    if (c.variant == kVarWmma) {
+        set_smem(mla_wmma_kernel, mw_smem_bytes());
+    } else if (c.variant == kVarFast16) {
         if (ct == 0) set_smem(mla_fast_kernel<16, 8, 0>, fast_smem_bytes(16)); else if (ct == 1) set_smem(mla_fast_kernel<16, 8, 1>, fast_smem_bytes(16)); else set_smem(mla_fast_kernel<16, 8, 2>, fast_smem_bytes(16));
     } else if (c.variant == kVarFast8) {
         if (ct == 0) set_smem(mla_fast_kernel<8, 4, 0>, fast_smem_bytes(8)); else if (ct == 1) set_smem(mla_fast_kernel<8, 4, 1>, fast_smem_bytes(8)); else set_smem(mla_fast_kernel<8, 4, 2>, fast_smem_bytes(8));
@@ -341,7 +355,8 @@ int mla_latent_suggest_splits(int n_head, int n_tok, int max_kv, MlaCacheType ty
     a.n_head = n_head; a.n_tok = n_tok; a.scale = 1.0f;
     a.q_abs = f; a.qa_tok = static_cast<int64_t>(n_head) * 512; a.qa_head = 512;
     a.q_rope = f; a.qr_tok = static_cast<int64_t>(n_head) * 64; a.qr_head = 64;
-    a.lat = f; a.type = type; a.pe = type == MlaCacheType::kF32 ? nullptr : f; a.lat_scales = f;
+    a.lat = f; a.type = type; a.pe = (type == MlaCacheType::kF32 || type == MlaCacheType::kF16x2) ? nullptr : f; a.lat_scales = f;
+    if (type == MlaCacheType::kF16x2) a.lat_stride = 1152;
     a.max_kv = max_kv; a.precision = precision; a.bit_exact_per_query = bit_exact_per_query;
     MlaLatentPlan p;
     return mla_latent_plan(a, &p) == cudaSuccess ? p.n_split : 1;
@@ -355,7 +370,7 @@ cudaError_t mla_latent_plan(const MlaLatentArgs& a, MlaLatentPlan* plan) {
         plan->n_split = c.n_split; plan->split_len = c.split_len; plan->variant = c.variant; plan->tensor_core = c.variant >= kVarTcFast;
         plan->part_floats = part_floats_of(a, c.n_split); plan->pmd_floats = pmd_floats_of(a, c.n_split);
         plan->workspace_bytes = c.n_split == 1 ? 0 : (((plan->part_floats + 63) & ~size_t(63)) + plan->pmd_floats) * 4;
-        plan->name = c.variant == kVarFast16 ? "simt-fp32-rm16" : c.variant == kVarFast8 ? "simt-fp32-rm8" : c.variant == kVarTcSplit ? "tc-split" : c.variant == kVarTcFast ? "tc-fast" : "generic";
+        plan->name = c.variant == kVarWmma ? "wmma-f16x2" : c.variant == kVarFast16 ? "simt-fp32-rm16" : c.variant == kVarFast8 ? "simt-fp32-rm8" : c.variant == kVarTcSplit ? "tc-split" : c.variant == kVarTcFast ? "tc-fast" : "generic";
     }
     return cudaSuccess;
 }

@@ -3,9 +3,8 @@ import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { plainTimeSkipError, replayTimeSkip, setTimeSkipResult, stopTimeSkip } from '../lib/store';
-import { realTimeSkipDocuments, timeSkipCheckOutcomes, timeSkipDocumentMarkdown, timeSkipDocuments, timeSkipExample, timeSkipResultState, type TimeSkipDocument, type TimeSkipRun, type TimeSkipVersion } from '../lib/time-skip';
+import { isForkJob, realTimeSkipDocuments, timeSkipCheckOutcomes, timeSkipDocumentMarkdown, timeSkipDocuments, timeSkipExample, timeSkipResultState, type TimeSkipDocument, type TimeSkipRun, type TimeSkipVersion } from '../lib/time-skip';
 import { TimeSkipWorking } from './TimeSkipWorking';
-import { isForkJob } from '../lib/time-skip';
 import { FloatingMenu } from './FloatingMenu';
 import { TimeSkipCompare } from './TimeSkipCompare';
 import { Btn, Dialog, Icon } from './ui';
@@ -19,7 +18,7 @@ function VersionTabs({ version, onChange, done, fork }: {
     return <div className="ts-version-tabs" role="tablist" aria-label={tr("Result version")} data-version={version}>
     <span className="ts-tab-selection" aria-hidden="true"/>
     {tr(options.map((which, i) => <button key={which} type="button" role="tab" id={`ts-result-tab-${which}`} aria-controls="ts-result" aria-selected={version === which} tabIndex={version === which ? 0 : -1} onClick={() => onChange(which)} onKeyDown={event => {
-                if (event.nativeEvent.isComposing || event.keyCode === 229)
+                if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process')
                     return;
                 if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
                     return;
@@ -45,7 +44,7 @@ function ImageResult({ document, original, compare }: {
       {tr(compare && original?.image ? <>
         <img className="ts-image-original" src={original.image.url} alt={tr(original.image.alt)} style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}/>
         <span className="ts-image-divider" style={{ left: `${position}%` }} aria-hidden="true"><span><Icon name="chevron" size={11}/><Icon name="chevron" size={11}/></span></span>
-        <input type="range" min="0" max="100" value={position} aria-label={tr("Image comparison divider")} aria-valuetext={`${position}% original, ${100 - position}% updated`} onChange={event => { const v = Number(event.target.value); if (Number.isFinite(v)) setPosition(Math.min(100, Math.max(0, v))); }} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229) { if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); } return; } }}/>
+        <input type="range" min="0" max="100" value={position} aria-label={tr("Image comparison divider")} aria-valuetext={`${position}% original, ${100 - position}% updated`} onChange={event => { const v = Number(event.target.value); if (Number.isFinite(v)) setPosition(Math.min(100, Math.max(0, v))); }} onKeyDown={event => { if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key === 'Process') { if (event.key === 'Enter' || event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); } return; } }}/>
       </> : null)}
     </div>
     <figcaption>{tr(compare ? <><Icon name="sliders" size={12}/>{tr("Drag to compare")}</> : 'Sample image · 1200 × 900')}</figcaption>
@@ -66,7 +65,7 @@ function ResultDocument({ document, original, highlight = false, label, imageCom
     <header><Icon name={document.image ? 'image' : 'file'} size={15}/><h3>{tr(document.title)}</h3><span className="ts-doc-label">{tr(label ?? (imageCompare ? 'Compare' : highlight ? 'Updated' : 'Original'))}</span></header>
     {document.image ? <ImageResult document={document} original={original} compare={imageCompare}/>
             : document.code ? <pre aria-label={`${document.title} · ${tr('code')}`}><code>{document.code.split('\n').map((line, i) => <span key={i} data-changed={highlight && !oldLines.has(line) || undefined}>{line}{'\n'}</span>)}</code></pre>
-                : <ol>{tr(steps.map((step, i) => <li key={step} style={{ '--ts-order': i } as React.CSSProperties} data-changed={highlight && original?.steps?.[i] !== step || undefined}><span className="ts-step-icon"><Icon name={step.startsWith('Invite') ? 'chat' : step.startsWith('Collect') ? 'clock' : 'tool'} size={15}/></span><span>{tr(step)}</span><span className="ts-step-number" aria-hidden="true">{tr(String(i + 1).padStart(2, '0'))}</span></li>))}</ol>}
+                : <ol>{tr(steps.map((step, i) => <li key={`${i}-${step}`} style={{ '--ts-order': i } as React.CSSProperties} data-changed={highlight && original?.steps?.[i] !== step || undefined}><span className="ts-step-icon"><Icon name={step.startsWith('Invite') ? 'chat' : step.startsWith('Collect') ? 'clock' : 'tool'} size={15}/></span><span>{tr(step)}</span><span className="ts-step-number" aria-hidden="true">{tr(String(i + 1).padStart(2, '0'))}</span></li>))}</ol>}
     {tr(!document.image && !document.hideCheck ? <section className="ts-success" data-defined={document.successCheck !== 'Not defined' || undefined}><h4><Icon name="shield" size={13}/>{tr("Success check")}{tr(goal ? <span>{tr("Setup goal")}</span> : null)}</h4><p>{tr(document.successCheck)}</p>{tr(goal ? <div className="ts-goal" aria-hidden="true"><div>{tr(Array.from({ length: total }, (_, i) => <i key={i} data-filled={i < (Number(goal[1]) || 0) || undefined}/>))}</div><span>{tr(goal[1])}<small>/{tr(goal[2])}</small></span></div> : null)}</section> : null)}
   </article>;
 }
@@ -126,12 +125,12 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
         return () => observer.disconnect();
     }, [inline]);
     useEffect(() => {
-        setNow(Date.now());
-        if (run.completedAt)
+        if (run.completedAt || real || frame.done)
             return;
+        setNow(Date.now());
         const timer = setInterval(() => setNow(Date.now()), 250);
         return () => clearInterval(timer);
-    }, [run.id, run.startedAt, run.completedAt]);
+    }, [run.id, run.startedAt, run.completedAt, real, frame.done]);
     useEffect(() => { setVersion(run.retainedVersion ?? 'updated'); setDetails(false); setMenu(false); setImageCompare(false); }, [run.id, run.startedAt, run.retainedVersion]);
     function openResult(which: TimeSkipVersion) {
         const document = documents[which];
@@ -177,7 +176,7 @@ export function TimeSkipPanel({ run, sessionId, inline, expanded, onCompare, onC
           </section>))}
         </div> : <div id="ts-result" role="tabpanel" aria-labelledby={`ts-result-tab-${version}`} className="ts-selected" key={version}>{tr(result(version))}</div>)}
         </>)}
-        {tr(!compareReal && ready && (!real || documents.changes.length > 0) ? <section className="ts-changes"><h3><Icon name="sliders" size={14}/>{tr("What changed")}<span>{tr(documents.changes.length)}{tr(" updates")}</span></h3><ul>{tr(documents.changes.map((change, i) => <li key={change}><Icon name={i === documents.changes.length - 1 ? 'shield' : 'pencil'} size={14}/><span>{tr(change)}</span><Icon name="check" size={11}/></li>))}</ul></section> : null)}
+        {tr(!compareReal && ready && (!real || documents.changes.length > 0) ? <section className="ts-changes"><h3><Icon name="sliders" size={14}/>{tr("What changed")}<span>{tr(documents.changes.length)}{tr(" updates")}</span></h3><ul>{tr(documents.changes.map((change, i) => <li key={`${i}-${change}`}><Icon name={i === documents.changes.length - 1 ? 'shield' : 'pencil'} size={14}/><span>{tr(change)}</span><Icon name="check" size={11}/></li>))}</ul></section> : null)}
         {tr(!real && kept === 'original' && frame.done ? <div className="ts-restored" role="status"><span>{tr("Original restored in this example.")}</span><button onClick={() => restore('updated')}>{tr("Undo")}</button></div> : null)}
         {real && forkRun && frame.done && (run.job?.files?.length ?? 0) > 0 ? <section className="ts-keep" aria-label={tr('Keep a version')}>
           <p>{tr(run.retainedVersion === 'original' ? 'Version A is in your files.' : run.retainedVersion === 'updated' ? 'Version B is in your files.' : 'Your files are unchanged. Choose the version to put in your folder; you can switch later.')}</p>

@@ -9,12 +9,16 @@
         const size_t need = rows.size();
         if (need > img_cap) {
             CK(cudaDeviceSynchronize());
-            if (d_img) CK(cudaFree(d_img));
+            if (d_img) {
+                CK(cudaFree(d_img));
+                d_img = nullptr;
+                img_cap = 0;
+            }
             CK(cudaMalloc((void**) &d_img, need * 4));
             img_cap = need;
         }
-        CK(cudaMemcpy(d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+        if (need > 0) CK(cudaMemcpy(d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
+        if (!mrope.empty()) CK(cudaMemcpy(d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
         img_map = cell_row;
         img_prompt_cells = n_prompt;
         img_active = true;
@@ -37,7 +41,7 @@
         bool any = false;
         for (int j = 0; j < T; ++j) {
             const int64_t c = c0 + j;
-            const int32_t v = c < (int64_t) img_map.size() ? img_map[(size_t) c] : -1;
+            const int32_t v = (c >= 0 && c < (int64_t) img_map.size()) ? img_map[(size_t) c] : -1;
             h_map[j] = v;
             any = any || v >= 0;
         }
@@ -52,6 +56,7 @@
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
+        if (n <= 0) return 0;
         const int N = (int) m->g.n_embd;
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
             if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
@@ -127,11 +132,20 @@
     /// it for the kept rows) and the sessions' positions stay.  The greedy picks end up in rows_pick (one per row), every
     /// row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
     void run_rows(const Group* gr, int G, bool verify) {
+        if (G <= 0) return;
+        if (G > kVerify) {
+            std::fprintf(stderr, "strata-q36: run_rows G=%d exceeds kVerify=%d\n", G, kVerify);
+            std::abort();
+        }
         sess[(size_t) cur].pos = pos;
         Q36RowMeta8 meta{};
         int64_t pmax = 0;
         int T = 0;
         for (int g = 0; g < G; ++g) {
+            if (gr[g].n < 0 || gr[g].n > 2 || T + gr[g].n > kVerify) {
+                std::fprintf(stderr, "strata-q36: run_rows group %d n=%d overflows kVerify=%d\n", g, gr[g].n, kVerify);
+                std::abort();
+            }
             const Sess& ss = sess[(size_t) gr[g].slot];
             meta.gslot[g] = gr[g].slot;
             meta.grow0[g] = T;
@@ -145,6 +159,7 @@
             }
             pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
         }
+        if (T == 0) return;
         k_q36_set_rows<<<1, 32, 0, st>>>(tok, d_rcell, d_rslot, d_rdelta, d_gslot, d_grow0, d_gcnt, meta, T, G);
         mtab_now = nullptr;
         map_on = false;
@@ -168,6 +183,11 @@
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
     void step_rows(const Row* rows, int nb) {
+        if (nb <= 0) return;
+        if (nb > kVerify) {
+            std::fprintf(stderr, "strata-q36: step_rows nb=%d exceeds kVerify=%d\n", nb, kVerify);
+            std::abort();
+        }
         Group gr[kVerify];
         for (int r = 0; r < nb; ++r) gr[r] = {rows[r].slot, 1, {rows[r].tok, 0}};
         run_rows(gr, nb, false);
@@ -175,6 +195,11 @@
     /// After run_rows(.., verify = true): the GDN state of group g takes its first keep[g] rows (the conv history and the
     /// recurrence run again over the rows' kept inputs, as commit() does) and the session advances by keep[g].
     void commit_rows(const Group* gr, const int* keep, int G) {
+        if (G <= 0) return;
+        if (G > kVerify) {
+            std::fprintf(stderr, "strata-q36: commit_rows G=%d exceeds kVerify=%d\n", G, kVerify);
+            std::abort();
+        }
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         sess[(size_t) cur].pos = pos;
@@ -187,7 +212,7 @@
             for (size_t l = 0; l < m->layers.size(); ++l) {
                 const Layer& L = m->layers[l];
                 if (L.attn) continue;
-                k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
+                k_conv_seq<<<dim3((unsigned) ((C + 127) / 128), (unsigned) G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
                                                              d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
                 k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm,
                                                                 m->eps, nullptr, HK, HV, 1, true, d_S_tab + l * n_sess,
@@ -208,6 +233,11 @@
     float* logits_mr = nullptr;
     int32_t* pick_mr = nullptr;
     void mtp_rows(const MtpRow* rows, int T) {
+        if (T <= 0) return;
+        if (T > kVerify) {
+            std::fprintf(stderr, "strata-q36: mtp_rows T=%d exceeds kVerify=%d\n", T, kVerify);
+            std::abort();
+        }
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (!logits_mr) {
@@ -258,7 +288,7 @@
     /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
     /// pictures' offset (for a conversation read in one session that continues in another).
     void copy_session(int src, int dst) {
-        if (src == dst) return;
+        if (src == dst || src < 0 || dst < 0 || src >= (int) sess.size() || dst >= (int) sess.size()) return;
         sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
         const Sess& a = sess[(size_t) src];
@@ -268,17 +298,19 @@
         const size_t sb = kv_scale_bytes((size_t) g.head_dim, kv_mode);   // its scales, when the width has them
         const size_t row = (size_t) ctx * rb;
         for (size_t l = 0; l < a.conv.size(); ++l) {
-            if (a.conv[l]) {
+            if (a.conv[l] && b.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
+            }
+            if (a.S[l] && b.S[l]) {
                 CK(cudaMemcpyAsync(b.S[l], a.S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4,
                                    cudaMemcpyDeviceToDevice, st));
             }
-            if (a.kc[l] && a.pos > 0) {
+            if (a.kc[l] && b.kc[l] && a.vc[l] && b.vc[l] && a.pos > 0) {
                 CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * rb, (size_t) g.n_head_kv,
                                      cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * rb, (size_t) g.n_head_kv,
                                      cudaMemcpyDeviceToDevice, st));
-                if (sb > 0 && b.ksc[l]) {   // the scales are [KV head][cell][sb bytes]: the same 2D copy
+                if (sb > 0 && a.ksc[l] && b.ksc[l] && a.vsc[l] && b.vsc[l]) {   // the scales are [KV head][cell][sb bytes]: the same 2D copy
                     CK(cudaMemcpy2DAsync(b.ksc[l], (size_t) ctx * sb, a.ksc[l], (size_t) ctx * sb, (size_t) a.pos * sb,
                                          (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
                     CK(cudaMemcpy2DAsync(b.vsc[l], (size_t) ctx * sb, a.vsc[l], (size_t) ctx * sb, (size_t) a.pos * sb,
@@ -312,6 +344,11 @@
                   const std::atomic<bool>* cancel = nullptr) {
         const int N = (int) m->g.n_embd;
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        D = std::max(0, std::min(D, kVerify - 1));
+        if (fix.size() >= (size_t) kVerify) {
+            std::fprintf(stderr, "strata-q36: spec_step fix.size()=%zu exceeds kVerify-1=%d\n", fix.size(), kVerify - 1);
+            std::abort();
+        }
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
         Q36Tok8 tv0{};
@@ -380,10 +417,11 @@
         reset();
         if (tmax > kGemmT + 1 && ctx > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
-        if (mtp_d > 0) {
+        if (mtp_d > 0 && ctx > 1) {
             std::vector<int32_t> fix, drafts;
-            int32_t picks[16];
-            spec_step(filler, fix, mtp_d, drafts, picks);
+            int32_t picks[kVerify > 16 ? kVerify : 16];
+            const int warm_d = std::min(mtp_d, std::max(0, ctx - 2));
+            spec_step(filler, fix, warm_d, drafts, picks);
         }
         CK(cudaStreamSynchronize(st));
         warming = false;

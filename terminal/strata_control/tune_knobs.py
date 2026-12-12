@@ -78,7 +78,7 @@ class Arm:
     dynamic: dict[str, str] = field(default_factory=dict)
 
     def requires_flags(self) -> list[str]:
-        return [f for f in self.set_args if self.set_args[f] is not None]
+        return list(dict.fromkeys([f for f in self.set_args if self.set_args[f] is not None] + list(self.dynamic)))
 
 
 ARMS: tuple[Arm, ...] = (
@@ -365,7 +365,7 @@ def keep_warnings(bound_problems: Sequence[str]) -> list[str]:
 
 
 def _flags_of(argv: Sequence[str]) -> set[str]:
-    return {a for a in argv if isinstance(a, str) and a.startswith("--")}
+    return {a.split("=", 1)[0] for a in argv if isinstance(a, str) and a.startswith("--")}
 
 
 def answer_class(args: dict[str, Any], env: dict[str, str | None] | None = None,
@@ -505,11 +505,14 @@ def _norm(value: Any) -> str | None:
 
 def _current(argv: Sequence[str], flag: str) -> str | None:
     """The value a flag has in an argv list: '' for a bare flag, None when absent (several values joined by a space)."""
+    prefix = flag + "="
     for i, a in enumerate(argv):
         if a == flag:
             if flag in BOOL_FLAGS or i + 1 >= len(argv) or str(argv[i + 1]).startswith("--"):
                 return ""
             return " ".join(str(x) for x in argv[i + 1:i + 1 + _value_count(argv, i)])
+        if isinstance(a, str) and a.startswith(prefix):
+            return "" if flag in BOOL_FLAGS else a[len(prefix):]
     return None
 
 
@@ -536,9 +539,12 @@ def apply_to_argv(argv: Sequence[str], args: dict[str, Any], bool_flags: frozens
     out = list(argv)
     for flag, value in args.items():
         i = 0
+        prefix = flag + "="
         while i < len(out):
             if out[i] == flag:
                 del out[i:i + 1 + _value_count(out, i, bool_flags)]
+            elif isinstance(out[i], str) and out[i].startswith(prefix):
+                del out[i]
             else:
                 i += 1
         if value is None or value is False:

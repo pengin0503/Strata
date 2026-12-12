@@ -117,7 +117,8 @@ export function resolveModel(routes, request = {}) {
   }
   // 4. A close guess: part of an id or a name, a small typo.
   const wanted = words(texts.join(' '));
-  const wantedSquashed = wanted.length && wanted.every(w => w.length >= 2) ? wanted.map(squash) : null;
+  const squashedWords = wanted.map(squash);
+  const wantedSquashed = wanted.length && wanted.every(w => w.length >= 2) && squashedWords.every(Boolean) ? squashedWords : null;
   const scored = [];
   for (const route of list) {
     const forms = looseForms(route);

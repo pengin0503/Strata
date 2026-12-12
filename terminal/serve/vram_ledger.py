@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import math
 import os
 import re
 import stat
@@ -85,6 +86,33 @@ RX7800XT_PROFILE_ALIASES: dict[str, str] = {
     "windows_11_wddm": "windows_11_wddm",
 }
 
+# Optional NVIDIA RTX 3060 (12 GiB CUDA sm_86) presets for heterogeneous multi-GPU setups.
+RTX3060_VRAM_SAFETY_MARGIN_MIB: int = 512
+
+RTX3060_VRAM_PRESETS: dict[str, VramCeilingPreset] = {
+    "ubuntu_2404_display": VramCeilingPreset(
+        profile="ubuntu_2404_display",
+        alias="linux-display",
+        safe_cap_mib=11776,
+        usable_ceiling_mib=11264,
+        margin_mib=RTX3060_VRAM_SAFETY_MARGIN_MIB,
+    ),
+    "ubuntu_2404_headless": VramCeilingPreset(
+        profile="ubuntu_2404_headless",
+        alias="linux-headless",
+        safe_cap_mib=12032,
+        usable_ceiling_mib=11520,
+        margin_mib=RTX3060_VRAM_SAFETY_MARGIN_MIB,
+    ),
+    "windows_11_wddm": VramCeilingPreset(
+        profile="windows_11_wddm",
+        alias="win11-wddm",
+        safe_cap_mib=11264,
+        usable_ceiling_mib=10752,
+        margin_mib=RTX3060_VRAM_SAFETY_MARGIN_MIB,
+    ),
+}
+
 FORBIDDEN_ENV_DEFAULTS: dict[str, str] = {
     "STRATA_HC_Q8": "0",
     "STRATA_KV_FP8": "0",
@@ -105,6 +133,11 @@ def normalize_rx7800xt_profile(os_profile: str) -> str:
 def get_rx7800xt_preset(os_profile: str = "ubuntu_2404_display") -> VramCeilingPreset:
     """Return the RX 7800 XT Dual-OS VRAM ceiling preset for ``os_profile``."""
     return RX7800XT_VRAM_PRESETS[normalize_rx7800xt_profile(os_profile)]
+
+
+def get_rtx3060_preset(os_profile: str = "ubuntu_2404_display") -> VramCeilingPreset:
+    """Return the RTX 3060 (12 GiB) Dual-OS VRAM ceiling preset for ``os_profile``."""
+    return RTX3060_VRAM_PRESETS[normalize_rx7800xt_profile(os_profile)]
 
 
 def sanitize_rx7800xt_env(
@@ -130,14 +163,13 @@ def assert_no_forbidden_flags(env: Mapping[str, str]) -> None:
         if actual != expected:
             raise ValueError(f"Forbidden flag invariant violated: {key}={actual!r} (expected {expected!r})")
     for key in FORBIDDEN_UNSET_ENV:
-        if key in env and env[key] != "":
-            raise ValueError(f"Forbidden flag invariant violated: {key} must be unset (got {env[key]!r})")
         if key in env:
-            raise ValueError(f"Forbidden flag invariant violated: {key} must be unset")
+            detail = f" (got {env[key]!r})" if env[key] != "" else ""
+            raise ValueError(f"Forbidden flag invariant violated: {key} must be unset{detail}")
 
 
 # ------------------------------------------------------------------ advisory file locks (POSIX & Windows)
-def _lock_acquire(f, blocking: bool = False, rewind: bool = False) -> None:
+def _lock_acquire(f, blocking: bool = False) -> None:
     if os.name == "nt":
         import msvcrt
 
@@ -166,6 +198,10 @@ def _lock_release(f) -> None:
 
         f.seek(0)
         getattr(msvcrt, "locking")(f.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 # ------------------------------------------------------------------ private per-user folder
@@ -303,9 +339,11 @@ def _win_process_start(pid: int) -> float | None:
 
 def process_start(pid: int) -> float | None:
     """When process ``pid`` started (stable per process), or None when no such process exists."""
+    if pid <= 0:
+        return None
     if sys.platform.startswith("linux"):
         try:
-            proc_stat = Path(f"/proc/{pid}/stat").read_text()
+            proc_stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
             return float(proc_stat.rsplit(")", 1)[1].split()[19])  # field 22: clock ticks since boot
         except (OSError, IndexError, ValueError):
             return None
@@ -323,6 +361,8 @@ def process_start(pid: int) -> float | None:
 
 def drm_process_memory_mib(pid: int, pci: str, proc: Path = Path("/proc")) -> int | None:
     """The process's DRM VRAM on one PCI device, with each DRM client counted once."""
+    if not pci:
+        return None
     try:
         files = list((proc / str(pid) / "fdinfo").iterdir())
     except OSError:
@@ -348,10 +388,10 @@ def drm_process_memory_mib(pid: int, pci: str, proc: Path = Path("/proc")) -> in
             elif key == "drm-client-id" and fields:
                 client = fields[0]
             elif key.startswith("drm-total-vram") or key == "drm-memory-vram":
-                if not fields or len(fields) > 2 or (len(fields) == 2 and fields[1] not in ("B", "KiB", "MiB")):
+                if not fields or len(fields) > 2 or (len(fields) == 2 and fields[1] not in ("B", "KiB", "MiB", "GiB")):
                     continue
                 try:
-                    mult = {"B": 1, "KiB": 1024, "MiB": 1048576}.get(fields[1], 1) if len(fields) == 2 else 1
+                    mult = {"B": 1, "KiB": 1024, "MiB": 1048576, "GiB": 1073741824}.get(fields[1], 1) if len(fields) == 2 else 1
                     value_bytes = int(fields[0]) * mult
                 except ValueError:
                     continue
@@ -387,7 +427,10 @@ def process_memory_mib(pid: int, pci: str, source: str | None) -> tuple[int, str
         try:
             from serve import telemetry
         except ImportError:
-            telemetry = None
+            try:
+                from terminal.serve import telemetry  # type: ignore[no-redef]
+            except ImportError:
+                telemetry = None
         nvml_fn = getattr(telemetry, "nvml_process_memory_mib", None) if telemetry is not None else None
         if callable(nvml_fn):
             used = nvml_fn(pid, pci)
@@ -415,7 +458,11 @@ class Ledger:
         self.margin_mib = margin_mib
         self.total_mib = int(total_mib)
         self.engine_total = engine_total
-        self.settle_s = float(settle_s)
+        self.settle_s = (
+            max(0.0, float(settle_s))
+            if isinstance(settle_s, (int, float)) and not isinstance(settle_s, bool) and math.isfinite(settle_s)
+            else SETTLE_S
+        )
         self.cap_mib = int(cap_mib) if cap_mib is not None else None
 
     @classmethod
@@ -429,6 +476,27 @@ class Ledger:
     ) -> Ledger:
         """Create a ``Ledger`` bound to an RX 7800 XT Dual-OS VRAM ceiling preset."""
         preset = get_rx7800xt_preset(os_profile)
+        return cls(
+            key=key,
+            margin_mib=preset.margin_mib,
+            settle_s=settle_s,
+            folder=folder,
+            total_mib=preset.safe_cap_mib,
+            engine_total=True,
+            cap_mib=preset.safe_cap_mib,
+        )
+
+    @classmethod
+    def for_rtx3060(
+        cls,
+        key: str,
+        os_profile: str = "ubuntu_2404_display",
+        *,
+        settle_s: float = SETTLE_S,
+        folder: str | None = None,
+    ) -> Ledger:
+        """Create a ``Ledger`` bound to an RTX 3060 (12 GiB) Dual-OS VRAM ceiling preset."""
+        preset = get_rtx3060_preset(os_profile)
         return cls(
             key=key,
             margin_mib=preset.margin_mib,
@@ -486,8 +554,17 @@ class Ledger:
         tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(state))
+            f = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+        try:
+            with f:
+                f.write(json.dumps(state, allow_nan=False))
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -496,8 +573,15 @@ class Ledger:
 
     @staticmethod
     def _alive(e: dict) -> bool:
-        start = process_start(int(e.get("pid", -1)))
-        return start is not None and abs(start - float(e.get("start", -1.0))) < 1e-3
+        if not isinstance(e, dict):
+            return False
+        try:
+            pid = int(e.get("pid", -1))
+            recorded = float(e.get("start", -1.0))
+        except (TypeError, ValueError):
+            return False
+        start = process_start(pid)
+        return start is not None and math.isfinite(start) and math.isfinite(recorded) and abs(start - recorded) < 1e-3
 
     def _drop(self, state: dict, gone: list, now: float) -> None:
         if gone:
@@ -511,8 +595,11 @@ class Ledger:
                     state["base_ready"] = now + self.settle_s
 
     def _purge(self, state: dict, now: float) -> None:
-        kept = [e for e in state["entries"] if self._alive(e)]
-        self._drop(state, [e for e in state["entries"] if e not in kept], now)
+        kept: list[dict] = []
+        gone: list[dict] = []
+        for e in state["entries"]:
+            (kept if self._alive(e) else gone).append(e)
+        self._drop(state, gone, now)
         state["entries"] = kept
 
     def _effective_free(self, device_free_mib: int | None) -> int | None:
@@ -577,10 +664,12 @@ class Ledger:
         start = process_start(pid)
         if start is None:
             return None
+        mib_i = max(0, int(mib))
+        clean_until = float(until) if (isinstance(until, (int, float)) and not isinstance(until, bool) and math.isfinite(until)) else None
         with self._locked() as state:
             self._purge(state, now)
             room = self._room(state, device_free_mib, now)
-            if room is not None and int(mib) > room:
+            if room is not None and mib_i > room:
                 return None
             eid = uuid.uuid4().hex
             state["entries"].append(
@@ -588,11 +677,11 @@ class Ledger:
                     "id": eid,
                     "pid": pid,
                     "start": start,
-                    "mib": int(mib),
+                    "mib": mib_i,
                     "purpose": purpose,
                     "state": RESERVED,
                     "time": now,
-                    "until": until,
+                    "until": clean_until,
                     "exact": False,
                     "base": 0,
                 }
@@ -614,15 +703,17 @@ class Ledger:
         start = process_start(pid)
         if start is None:
             return None
+        mib_i = max(0, int(mib))
+        clean_until = float(until) if (isinstance(until, (int, float)) and not isinstance(until, bool) and math.isfinite(until)) else None
         with self._locked() as state:
             self._purge(state, now)
             for e in state["entries"]:
                 if e.get("purpose") == purpose and int(e["pid"]) == pid:
                     changes = {
-                        "mib": int(mib),
+                        "mib": mib_i,
                         "state": ALLOCATED,
                         "exact": bool(exact),
-                        "until": until,
+                        "until": clean_until,
                         "whole": bool(whole),
                     }
                     if any(e.get(k) != v for k, v in changes.items()):
@@ -634,13 +725,13 @@ class Ledger:
                     "id": eid,
                     "pid": pid,
                     "start": start,
-                    "mib": int(mib),
+                    "mib": mib_i,
                     "purpose": purpose,
                     "state": ALLOCATED,
                     "time": 0.0 if exact else now,
-                    "until": until,
+                    "until": clean_until,
                     "exact": bool(exact),
-                    "base": int(mib) if in_base else 0,
+                    "base": mib_i if in_base else 0,
                     "whole": bool(whole),
                 }
             )
@@ -708,3 +799,50 @@ def other_holders(key: str, folder: str | None = None) -> str:
         for e in sorted(got, key=lambda e: -int(e.get("mib") or 0))
     )
     return f"; another engine holds the GPU's VRAM: {parts}"
+
+
+class MultiGpuLedgerPool:
+    """Per-GPU isolated VRAM ledger pool for heterogeneous multi-GPU setups (e.g., RX 7800 XT + RTX 3060).
+
+    Each GPU keeps its own lock file, ceiling preset, and reservation accounting so ROCm and CUDA
+    devices never share or cross-contaminate caps. Single-GPU callers continue using ``Ledger`` directly.
+    """
+
+    def __init__(self, ledgers: Mapping[str, Ledger]) -> None:
+        self._ledgers: dict[str, Ledger] = dict(ledgers)
+
+    @classmethod
+    def for_dream_team(
+        cls,
+        *,
+        rx7800xt_key: str = "rocm-rx7800xt",
+        rtx3060_key: str = "cuda-rtx3060",
+        os_profile: str = "ubuntu_2404_display",
+        settle_s: float = SETTLE_S,
+        folder: str | None = None,
+    ) -> MultiGpuLedgerPool:
+        """Create an isolated 2-GPU pool for AMD RX 7800 XT (16 GiB ROCm) + NVIDIA RTX 3060 (12 GiB CUDA)."""
+        rx_norm = re.sub(r"[^A-Za-z0-9_.-]", "_", rx7800xt_key)
+        rtx_norm = re.sub(r"[^A-Za-z0-9_.-]", "_", rtx3060_key)
+        if rx7800xt_key == rtx3060_key or rx_norm == rtx_norm:
+            raise ValueError(
+                f"MultiGpuLedgerPool requires distinct ledger keys for ROCm and CUDA GPUs (got {rx7800xt_key!r} and {rtx3060_key!r})"
+            )
+        return cls(
+            {
+                rx7800xt_key: Ledger.for_rx7800xt(rx7800xt_key, os_profile=os_profile, settle_s=settle_s, folder=folder),
+                rtx3060_key: Ledger.for_rtx3060(rtx3060_key, os_profile=os_profile, settle_s=settle_s, folder=folder),
+            }
+        )
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._ledgers.keys())
+
+    def get(self, key: str) -> Ledger:
+        return self._ledgers[key]
+
+    def rooms(self, device_free_by_key: Mapping[str, int | None]) -> dict[str, int | None]:
+        return {k: ledger.room(device_free_by_key.get(k)) for k, ledger in self._ledgers.items()}
+
+    def total_room_mib(self, device_free_by_key: Mapping[str, int | None]) -> int:
+        return sum(r for r in self.rooms(device_free_by_key).values() if r is not None)

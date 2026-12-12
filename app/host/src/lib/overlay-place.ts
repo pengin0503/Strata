@@ -120,7 +120,7 @@ export interface Frame { scale: number; viewport: Size }
  * big enough: the menu went below the sidebar's More item, off the window, at 125% and up. The fixed box is measured like every other rectangle, so
  * the anchor and the window are always in the same units, whichever way the engine counts.
  */
-export function measureFrame(host: HTMLElement = document.body): Frame {
+export function measureFrame(host: HTMLElement | null = typeof document !== 'undefined' ? document.body : null): Frame {
     const fallback = (): Size => (typeof window === 'undefined' ? { width: 0, height: 0 } : { width: Math.max(0, finite(window.innerWidth, 0)), height: Math.max(0, finite(window.innerHeight, 0)) });
     if (!host) return { scale: 1, viewport: fallback() };
     let probe: HTMLDivElement | undefined;
@@ -147,6 +147,6 @@ export function measureFrame(host: HTMLElement = document.body): Frame {
 }
 
 /** Visual pixels per CSS pixel where `host` lives (see `measureFrame`). */
-export function measureScale(host: HTMLElement = document.body): number {
+export function measureScale(host: HTMLElement | null = typeof document !== 'undefined' ? document.body : null): number {
     return measureFrame(host).scale;
 }

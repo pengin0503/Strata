@@ -1,7 +1,7 @@
 // Split from native_mmvq.cu: per-architecture interleaved MMVQ row/PF tables and public IL dispatch.
 #pragma once
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
@@ -16,8 +16,9 @@ void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in,
     validate_stream(stream);
     const int cp = native_q8_1_il_cp(ncols);
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
-    const int n_total = n_in * ncols;
-    native_quantize_q8_1_il_kernel<<<unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0,
+    const int64_t n_total64 = static_cast<int64_t>(n_in) * ncols;
+    const int n_total = static_cast<int>(n_total64);
+    native_quantize_q8_1_il_kernel<<<static_cast<unsigned>((n_total64 + QUANT_THREADS - 1) / QUANT_THREADS), QUANT_THREADS, 0,
                                      static_cast<cudaStream_t>(stream)>>>(
         x, static_cast<Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
         const_cast<float*>(parts.d), n_in, n_total, cp);
@@ -32,8 +33,9 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
     validate_stream(stream);
     const int nb = n_in / Q8K, cp = native_q8_1_il_cp(ncols);
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
-    const int n_total = nb * 8 * ncols;
-    native_q8_1_interleave_kernel<<<unsigned((n_total + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    const int64_t n_total64 = static_cast<int64_t>(nb) * 8 * ncols;
+    const int n_total = static_cast<int>(n_total64);
+    native_q8_1_interleave_kernel<<<static_cast<unsigned>((n_total64 + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const Q81Block*>(x_q8_1), const_cast<int*>(parts.bm), const_cast<int*>(parts.pm),
         const_cast<float*>(parts.d), nb, n_total, cp);
     launch_check();
@@ -234,15 +236,13 @@ bool il_env_on(const char* name) {
     const char* v = std::getenv(name);
     return v == nullptr || v[0] != '0';
 }
-bool il_t1_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_T1"); return on; }
-bool il_q3k_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_Q3K"); return on; }
-// #3453: sm_89's own tables (kIlRows_89 / kIl1Rows_89) are ON by default on compute capability 8.9 only (owner decision, 0.2.7; no sm_89 card
-// has run mmvq_il_parity or an end-to-end A/B for us, the reporter tests and reports back).  STRATA_MMVQ_IL_89=0 gives an Ada card what it
-// answered before (the shared table, no one-column row) and so does STRATA_DEFAULTS=026; STRATA_MMVQ_IL_89=1 wins over that master switch
-// (sm120_series.hpp mmvq_il_89_resolve).  Cached once; the lookup runs on the host once a launch.
+bool il_t1_on() { return il_env_on("STRATA_MMVQ_IL_T1"); }
+bool il_q3k_on() { return il_env_on("STRATA_MMVQ_IL_Q3K"); }
+// #3453: sm_89's own tables (kIlRows_89 / kIl1Rows_89) are ON by default on compute capability 8.9 only.
+// STRATA_MMVQ_IL_89=0 gives an Ada card the shared table (no one-column row), and so does STRATA_DEFAULTS=026;
+// STRATA_MMVQ_IL_89=1 wins over that master switch (sm120_series.hpp mmvq_il_89_resolve). Read dynamically.
 bool il_89_opt_in() {
-    static const bool on = strata::mmvq_il_89_resolve(std::getenv("STRATA_MMVQ_IL_89"), false, 89, strata::qwen_defaults_026());
-    return on;
+    return strata::mmvq_il_89_resolve(std::getenv("STRATA_MMVQ_IL_89"), false, 89, strata::qwen_defaults_026());
 }
 struct IlArch { int cc; const IlRows* t; size_t n; };
 constexpr IlArch kIlArch[] = {
@@ -258,35 +258,29 @@ constexpr IlArch kIlArch[] = {
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
 };
 // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
-// type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
+// type 23/12/13/14, ncols 1-4, r* = rows a warp 0/1/2/4 for the five n_out classes). Read dynamically (fast-path when unset).
 struct IlEnvRow { int type, ncols; uint8_t r[5]; };
-const std::vector<IlEnvRow>& il_env_rows() {
-    static const std::vector<IlEnvRow> v = [] {
-        std::vector<IlEnvRow> out;
-        const char* e = std::getenv("STRATA_MMVQ_IL_ROWS");
-        if (!e) return out;
-        std::string str(e);
-        size_t pos = 0;
-        while (pos < str.size()) {
-            size_t end = str.find(';', pos);
-            if (end == std::string::npos) end = str.size();
-            int t = 0, n = 0, r[5] = {0, 0, 0, 0, 0}, used = 0;
-            if (std::sscanf(str.substr(pos, end - pos).c_str(), "%d:%d:%d,%d,%d,%d,%d%n", &t, &n, &r[0], &r[1], &r[2], &r[3],
-                            &r[4], &used) >= 7 && n >= 1 && n <= 4) {
-                IlEnvRow x{t, n, {}};
-                bool ok = true;
-                for (int i = 0; i < 5; ++i) { ok = ok && (r[i] == 0 || r[i] == 1 || r[i] == 2 || r[i] == 4); x.r[i] = (uint8_t) r[i]; }
-                if (ok) out.push_back(x);
-                else std::fprintf(stderr, "strata: STRATA_MMVQ_IL_ROWS: rows must be 0/1/2/4 - entry ignored\n");
-            } else {
-                std::fprintf(stderr, "strata: STRATA_MMVQ_IL_ROWS: cannot read '%s' (type:ncols:r0,r1,r2,r3,r4) - ignored\n",
-                             str.substr(pos, end - pos).c_str());
+bool il_env_row_lookup(int type, int ncols, int cls, int& rows_out) {
+    const char* e = std::getenv("STRATA_MMVQ_IL_ROWS");
+    if (!e || !e[0]) return false;
+    std::string str(e);
+    size_t pos = 0;
+    while (pos < str.size()) {
+        size_t end = str.find(';', pos);
+        if (end == std::string::npos) end = str.size();
+        int t = 0, n = 0, r[5] = {0, 0, 0, 0, 0}, used = 0;
+        if (std::sscanf(str.substr(pos, end - pos).c_str(), "%d:%d:%d,%d,%d,%d,%d%n", &t, &n, &r[0], &r[1], &r[2], &r[3],
+                        &r[4], &used) >= 7 && n >= 1 && n <= 4) {
+            bool ok = true;
+            for (int i = 0; i < 5; ++i) ok = ok && (r[i] == 0 || r[i] == 1 || r[i] == 2 || r[i] == 4);
+            if (ok && t == type && n == ncols) {
+                rows_out = r[cls];
+                return true;
             }
-            pos = end + 1;
         }
-        return out;
-    }();
-    return v;
+        pos = end + 1;
+    }
+    return false;
 }
 }  // namespace
 // The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
@@ -295,7 +289,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8) return 0;
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     if (ncols > 4) {   // 147-verify: 5..8 columns, only where a card measured its table
-        static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
+        const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
         for (const Il58Arch& a : kIl58Arch)
@@ -304,8 +298,8 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
                     if (a.t[i].type == type) return a.t[i].r[ncols - 5][cls];
         return 0;
     }
-    for (const IlEnvRow& e : il_env_rows())
-        if (e.type == type && e.ncols == ncols) return e.r[cls];
+    int env_rows = 0;
+    if (il_env_row_lookup(type, ncols, cls, env_rows)) return env_rows;
     if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); STRATA_MMVQ_IL_T1=0 turns it off
         if (!il_t1_on()) return 0;
         for (const Il1Arch& a : kIl1Arch)
@@ -317,7 +311,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (type == 11 && !il_q3k_on()) return 0;   // STRATA_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
     const IlRows* t = kIlRowsShared;
     size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
-    static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");   // 147-verify: =0 gives a big 12.0 card the shared table again
+    const bool own120 = il_env_on("STRATA_MMVQ_IL_120");   // 147-verify: =0 gives a big 12.0 card the shared table again
     for (const IlArch& a : kIlArch)
         if (a.cc == cc && a.t != nullptr && (cc != 1201 || own120) && (cc != 89 || il_89_opt_in())) { t = a.t; n = a.n; }
     for (size_t i = 0; i < n; ++i)
@@ -325,25 +319,49 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     return 0;
 }
 namespace {
-int il_cc() {
-    static int cc[16] = {};   // by device ordinal, 0 unknown
+// Thread-safe immutable hardware attribute cache (major, minor, sms); dynamic STRATA_* env vars are evaluated live.
+struct IlHwInfo {
+    int major = 0;
+    int minor = 0;
+    int sms = 0;
+    bool valid = false;
+};
+IlHwInfo il_hw_info() {
+    static std::atomic<int> state[16]{};  // 0 = uninit, 1 = initializing, 2 = ready
+    static IlHwInfo info[16]{};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
-    if (cc[dev] == 0) {
-        int maj = 0, mnr = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { cudaGetLastError(); return 0; }
-        cc[dev] = maj * 10 + mnr;
-        // 147-verify: a 12.0 card with 80+ SMs (RTX PRO 5000 / 6000, RTX 5080 / 5090) answers 1201, its own table's key;
-        // a smaller one (RTX 5070: 48 SMs) keeps 120 and the shared table it was measured into
-        int sms = 0;
-        if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
-            cc[dev] = 1201;
-        // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
-        if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
-        cudaGetLastError();
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return {};
+    for (;;) {
+        int s = state[dev].load(std::memory_order_acquire);
+        if (s == 2) return info[dev];
+        if (s == 0 && state[dev].compare_exchange_strong(s, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            int maj = 0, mnr = 0, sms = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                state[dev].store(0, std::memory_order_release);
+                return {};
+            }
+            if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                sms = 0;
+            }
+            info[dev] = IlHwInfo{maj, mnr, sms, true};
+            state[dev].store(2, std::memory_order_release);
+            return info[dev];
+        }
     }
-    return cc[dev];
+}
+int il_cc() {
+    const IlHwInfo hw = il_hw_info();
+    if (!hw.valid) return 0;
+    int cc = hw.major * 10 + hw.minor;
+    // 147-verify: a 12.0 card with 80+ SMs (RTX PRO 5000 / 6000, RTX 5080 / 5090) answers 1201, its own table's key;
+    // a smaller one (RTX 5070: 48 SMs) keeps 120 and the shared table it was measured into
+    if (cc == 120 && hw.sms >= 80) cc = 1201;
+    // STRATA_MMVQ_IL_SM80=0: an sm_80 card takes the shared table as before kIlRows_80 (A/B)
+    if (cc == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc = 81;
+    return cc;
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
@@ -382,18 +400,13 @@ bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return 
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
 bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 bool il_arch_ok() {
-    static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (ok[dev] == 0) {
-        int major = 0;
-        int minor = 0;
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                   (major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) || (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
-                    (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
-    }
-    return ok[dev] > 0;
+    const IlHwInfo hw = il_hw_info();
+    if (!hw.valid) return false;
+    const int major = hw.major, minor = hw.minor;
+    return major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) ||
+           (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
+           (major == 6 && minor == 0 && sm60_table_on()) ||
+           (major == 6 && minor == 1 && sm61_table_on());
 }
 }  // namespace
 

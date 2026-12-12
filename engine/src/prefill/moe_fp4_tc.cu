@@ -15,8 +15,10 @@
 //     using only a single __syncthreads() per K=64 step (~21.2 KB smem, 0 spills).
 #include "strata/prefill/moe_fp4_tc.hpp"
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -86,6 +88,7 @@ void ck(cudaError_t e, const char* what) {
 #define STRATA_FP4_TC_DEV 1
 #endif
 
+#if defined(STRATA_FP4_TC_DEV)
 __device__ __forceinline__ uint32_t ld32_unaligned(const uint8_t* p) {
     if (((uintptr_t) p & 1u) == 0u) {
         const uint16_t lo = __ldg((const uint16_t*) p);
@@ -99,8 +102,6 @@ __device__ __forceinline__ uint32_t ld32_unaligned(const uint8_t* p) {
 __device__ __forceinline__ uint32_t ld32_fast(const uint8_t* p, bool aligned4) {
     return aligned4 ? __ldg((const uint32_t*) p) : ld32_unaligned(p);
 }
-
-#if defined(STRATA_FP4_TC_DEV)
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
     return (uint32_t) __cvta_generic_to_shared(p);
 }
@@ -146,20 +147,12 @@ __device__ __forceinline__ uint8_t pack_e2m1x2(float v_lo, float v_hi) {
     const __nv_fp4x2_e2m1 q2(make_float2(v_lo, v_hi));
     return q2.__x;
 }
-#endif
 
 template <int O>
 __device__ __forceinline__ float warp_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    const int x = __float_as_int(v);
-    if constexpr (O == 16)
-        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else
-        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xF, 0xF, false));
-#else
     return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
 }
+#endif
 
 __global__ void __launch_bounds__(256) quant_act_fp4_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
 #if defined(STRATA_FP4_TC_DEV)
@@ -563,31 +556,26 @@ const DevState& dev_state() {
 }  // namespace
 
 namespace {
-bool g_model_has_input_scale = true;
+std::atomic<bool> g_model_has_input_scale{true};
 }
 
 bool built() { return true; }
 
 bool available() { return dev_state().ok; }
 
-void set_model_has_input_scale(bool has_scale) { g_model_has_input_scale = has_scale; }
+void set_model_has_input_scale(bool has_scale) { g_model_has_input_scale.store(has_scale, std::memory_order_release); }
 
-bool model_has_input_scale() { return g_model_has_input_scale; }
+bool model_has_input_scale() { return g_model_has_input_scale.load(std::memory_order_acquire); }
 
 bool wanted() {
     if (!available()) return false;
     bool degraded = false;
-    struct EnvCache { bool set; std::string val; };
-    static const EnvCache env_nvfp4 = [] {
-        const char* v = std::getenv("STRATA_PREFILL_NVFP4");
-        return EnvCache{v != nullptr, v ? std::string(v) : std::string()};
-    }();
+    const bool has_scale = g_model_has_input_scale.load(std::memory_order_acquire);
     const Nvfp4PrefillPath p = resolve_nvfp4_prefill_path(
-        env_nvfp4.set ? env_nvfp4.val.c_str() : nullptr, true, false, &degraded, g_model_has_input_scale);
-    if (degraded && !g_model_has_input_scale) {
-        static bool warned = false;
-        if (!warned) {
-            warned = true;
+        std::getenv("STRATA_PREFILL_NVFP4"), true, false, &degraded, has_scale);
+    if (degraded && !has_scale) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr,
                          "strata: STRATA_PREFILL_NVFP4=w4a4 requested, but model lacks <stem>.input_scale; "
                          "degrading to lossless W4A8 prefill.\n");
@@ -603,6 +591,10 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
         std::exit(1);
     }
     if (rows <= 0 || cols == 0) return;
+    if (x == nullptr || xa == nullptr) {
+        std::fprintf(stderr, "fp4_tc::quantize_act: null input/output pointer\n");
+        std::exit(1);
+    }
     const int64_t blocks_per_row = cols / K_STEP;
     static constexpr int64_t kMaxGridX = 0x7fffffffLL;
     if (rows > (kMaxGridX * 8) / blocks_per_row) {
@@ -620,6 +612,10 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
              const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
+    if (n_expert <= 0 || scratch == nullptr) {
+        std::fprintf(stderr, "fp4_tc::experts: invalid n_expert=%d or null scratch\n", n_expert);
+        std::exit(1);
+    }
     const DevState& d = dev_state();
     if (!d.ok || g.gu_type != T_NVFP4 || g.d_type != T_NVFP4) {
         std::fprintf(stderr, "fp4_tc::experts: unavailable on this device or non-NVFP4 types (%d / %d)\n",
@@ -632,8 +628,9 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     const unsigned grid_gu = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (GU_ROWS_N / WR), (int64_t) d.sms * d.occ_gu));
     const unsigned grid_d = (unsigned) std::max<int64_t>(1, std::min<int64_t>(tiles * (D_ROWS_N / WR), (int64_t) d.sms * d.occ_d));
     fp4_tc_kernel<true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr);
+    ck(cudaGetLastError(), "fp4_tc::experts (gu)");
     fp4_tc_kernel<false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm);
-    ck(cudaGetLastError(), "fp4_tc::experts");
+    ck(cudaGetLastError(), "fp4_tc::experts (down)");
 }
 
 }  // namespace strata::prefill::fp4_tc

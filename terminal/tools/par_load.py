@@ -133,6 +133,8 @@ def chat_once(url, key, model, text, max_tokens, think):
             return json.loads(raw)
         except ValueError:
             return {}
+    except (OSError, http.client.HTTPException):
+        return {}
     finally:
         c.close()
 
@@ -304,7 +306,7 @@ def closed_loop(ctx, level, n_requests, make_job, label=None):
     for t in th:
         t.join()
     t1 = max((r["t_end"] for r in recs if r is not None), default=t0)
-    fr = [finish_record(r, t0) for r in recs]
+    fr = [finish_record(r, t0) for r in recs if r is not None]
     return fr, t1 - t0
 
 
@@ -424,6 +426,8 @@ def run_open(ctx, wl, rates):
     a = ctx.a
     blocks, allreq = [], []
     for rate in rates:
+        if not math.isfinite(rate) or rate <= 0:
+            raise SystemExit(f"--open-rates must be positive finite numbers, got {rate!r}")
         rng = random.Random(f"{a.seed}/open/{rate}")
         sched, t = [], 0.0
         while True:

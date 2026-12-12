@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import type { ChatMessage } from '../lib/types';
 import { atBottom, lastReasoningLine, thoughtDuration } from '../lib/reasoning';
@@ -7,6 +7,11 @@ import { Icon } from './ui';
 import { Rx7800XtThinkingPanel } from './rx7800xt/Rx7800XtThinkingPanel';
 import { extendActiveSessionThinkingBudget, useStore } from '../lib/store';
 import { loadDesktopMixUiPrefs } from '../lib/mixServeDesktopBridge.mjs';
+
+const PARA_SPLIT_RE = /\r?\n\s*\r?\n/;
+const READ_MSG_RE = /^(?:read|reading) your message$/i;
+const EMPTY_PARAGRAPHS: string[] = [];
+const EMPTY_STEPS: WorkLogStep[] = [];
 
 /**
  * Unified quiet reasoning & progress trace above the assistant's answer (Antigravity style):
@@ -37,7 +42,7 @@ export function ReasoningBlock({
     const syncPrefs = () => setPrefsThinkBudget(loadDesktopMixUiPrefs().thinkBudget);
     const onMixConfig = (ev: Event) => {
       const detail = (ev as CustomEvent<{ thinkBudget?: number } | undefined>).detail;
-      if (typeof detail?.thinkBudget === 'number') {
+      if (typeof detail?.thinkBudget === 'number' && Number.isFinite(detail.thinkBudget)) {
         setPrefsThinkBudget(detail.thinkBudget);
       } else {
         syncPrefs();
@@ -60,20 +65,33 @@ export function ReasoningBlock({
     return () => clearInterval(timer);
   }, [thinking, startMs]);
   useEffect(() => { if (open && stick && body.current) body.current.scrollTop = body.current.scrollHeight; }, [text, open, stick]);
-  useEffect(() => { if (open) { setStick(true); requestAnimationFrame(() => { if (body.current) body.current.scrollTop = body.current.scrollHeight; }); } }, [open]);
+  useEffect(() => {
+    if (!open) return undefined;
+    setStick(true);
+    const rafId = requestAnimationFrame(() => {
+      if (body.current) body.current.scrollTop = body.current.scrollHeight;
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [open]);
 
   const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration(Math.max(0, now - startMs)) : null;
-  const fallbackMs = message.reasoningMs ?? (totalDurationMs && totalDurationMs >= 1000 ? totalDurationMs : undefined);
+  const fallbackMs = message.reasoningMs ?? (typeof totalDurationMs === 'number' && Number.isFinite(totalDurationMs) && totalDurationMs >= 1000 ? totalDurationMs : undefined);
   const elapsedMs = thinking && Number.isFinite(startMs) ? Math.max(0, now - startMs) : (fallbackMs ?? 0);
   const estThinkTokens = text ? Math.max(1, Math.ceil(text.length / 4)) : 0;
   const currentThinkBudget = sessionThinkBudget ?? prefsThinkBudget ?? 0;
   const thinkTruncated = !thinking && currentThinkBudget > 0 && estThinkTokens >= currentThinkBudget;
   const took = thoughtDuration(fallbackMs);
   const label = thinking ? lastReasoningLine(text) || tr('Thinking…') : took ? tr('Thought for {0}', [took]) : tr('Reasoning');
-  const paragraphs = open ? text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean) : [];
-  const actionSteps = hasMeaningfulWorkSteps(workSteps)
-    ? (workSteps ?? []).filter(s => s.kind !== 'start' && s.kind !== 'done' && s.kind !== 'think' && !/^(?:read|reading) your message$/i.test(s.title.trim()))
-    : [];
+  const paragraphs = useMemo(
+    () => (open && !panelOpen && text ? text.split(PARA_SPLIT_RE).map(p => p.trim()).filter(Boolean) : EMPTY_PARAGRAPHS),
+    [open, panelOpen, text],
+  );
+  const actionSteps = useMemo(
+    () => (hasMeaningfulWorkSteps(workSteps)
+      ? (workSteps ?? []).filter(s => s.kind !== 'start' && s.kind !== 'done' && s.kind !== 'think' && !READ_MSG_RE.test(s.title.trim()))
+      : EMPTY_STEPS),
+    [workSteps],
+  );
 
   return <details className="rz" open={open} data-live={thinking || undefined} data-streaming={message.streaming || undefined} onToggle={e => {
     const nextOpen = e.currentTarget.open;
@@ -92,14 +110,14 @@ export function ReasoningBlock({
     <div className="rz__panel">
       {open && actionSteps.length > 0 ? (
         <ol className="rz__steplist">
-          {tr(actionSteps.map(step => (
+          {actionSteps.map(step => (
             <li key={step.key} className="rz__stepitem">
               <Icon name={step.icon} size={12}/>
               <span>{tr(step.title)}</span>
               {step.badge ? <code className="rz__stepbadge">{tr(step.badge)}</code> : null}
               {step.durationMs ? <span className="rz__stepdur">{formatStepDuration(step.durationMs)}</span> : null}
             </li>
-          )))}
+          ))}
         </ol>
       ) : null}
       {open ? (

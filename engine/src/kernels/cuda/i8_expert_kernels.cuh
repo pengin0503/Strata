@@ -1,36 +1,47 @@
 // src/kernels/cuda/i8_expert_kernels.cuh - tile kernels split from i8_expert.cuh (included once by i8_expert.cuh inside iq_kernels.cu's anonymous namespace).
-// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) EXCLUSIVE:
-//   - WGP-safe lgkmcnt(0)-only LDS barrier (i8_lds_barrier) preserves in-flight global vmcnt across stage handoffs.
-//   - Direct __builtin_amdgcn_sudot4 (v_dot4_i32_iu8 neg_lo:[1,1,0]) in all inner dot loops and Q8_1 min-type sums.
-//   - Pure Wave32 DPP (mov_dpp row_shr + permlanex16) prefix scan in i8_tiles_kernel (2 LDS barriers instead of 16).
+// Dual-backend tile kernels: RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) + CUDA (sm_86+):
+//   - WGP-safe lgkmcnt(0)-only LDS barrier on RDNA3/4; __syncthreads() on CUDA.
+//   - Direct __builtin_amdgcn_sudot4 on RDNA3/4; ggml_cuda_dp4a (__dp4a) on CUDA / other arches.
+//   - Wave32 DPP prefix scan on HIP; __shfl_up_sync prefix scan on CUDA.
 //   - Tuned __launch_bounds__: (256, 4) on i8_tiles_kernel, (I8_NT, 2) on i8_kernel and i8b_kernel.
 
-// WGP-safe LDS-only barrier for gfx1101 / ROCm 10.2: waits on lgkmcnt(0) only so software-pipelined global
-// weight/activation loads remain in flight across s_barrier without stalls.
+// WGP-safe LDS-only barrier on RDNA3/4 (waits on lgkmcnt(0) without draining vmcnt); __syncthreads() on CUDA.
 __device__ __forceinline__ void i8_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
-// Direct RDNA3 signed 4xINT8 accumulate dot product: lowers to single-cycle v_dot4_i32_iu8 ... neg_lo:[1,1,0].
+// Signed 4xINT8 accumulate dot product: single-cycle v_dot4_i32_iu8 on RDNA3/4, ggml_cuda_dp4a on CUDA.
 __device__ __forceinline__ int i8_dot(int a, int b, int c) {
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+    return ggml_cuda_dp4a(a, b, c);
+#endif
 }
 
 __global__ void __launch_bounds__(256, 4) i8_tiles_kernel(const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups, int bm,
                                                           int32_t* __restrict__ tile_off) {
     __shared__ int s_wave[8];
     const int ng = *n_groups, tid = threadIdx.x;
+    if (ng < 0 || bm <= 0) return;
     const int lane = tid & 31, wave = tid >> 5;
     const int per = (ng + 255) / 256;
     const int g0 = min(ng, tid * per), g1 = min(ng, g0 + per);
     int sum = 0;
     for (int g = g0; g < g1; ++g) sum += (grp_start[g + 1] - grp_start[g] + bm - 1) / bm;
 
-    // Pure Wave32 DPP inclusive prefix sum: row_shr:1/2/4/8 within each 16-lane half + permlanex16 lane-15 broadcast.
+    // Wave32 inclusive prefix sum: DPP on RDNA3/4 HIP, __shfl_up_sync on CUDA (sm_86+).
     int v = sum;
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     int t;
     t = __builtin_amdgcn_mov_dpp(v, 0x111, 0xf, 0xf, true); if ((lane & 15) >= 1) v += t;
     t = __builtin_amdgcn_mov_dpp(v, 0x112, 0xf, 0xf, true); if ((lane & 15) >= 2) v += t;
@@ -38,6 +49,13 @@ __global__ void __launch_bounds__(256, 4) i8_tiles_kernel(const int32_t* __restr
     t = __builtin_amdgcn_mov_dpp(v, 0x118, 0xf, 0xf, true); if ((lane & 15) >= 8) v += t;
     const int hi_add = __builtin_amdgcn_permlanex16(v, v, 0xffffffffu, 0xffffffffu, false, false);
     if (lane >= 16) v += hi_add;
+#else
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int t = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += t;
+    }
+#endif
 
     if (lane == 31) s_wave[wave] = v;
     i8_lds_barrier();
@@ -107,7 +125,7 @@ i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restr
 
     const int ng = *n_groups;
     const int ti = blockIdx.x;
-    if (ti >= tile_off[ng]) return;
+    if (ng <= 0 || ti >= tile_off[ng]) return;
     int lo = 0, hi = ng - 1;
     while (lo < hi) {   // the largest group whose first tile is <= ti
         const int mid = (lo + hi + 1) >> 1;
@@ -456,7 +474,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 
     const int ng = *n_groups;
     const int ti = blockIdx.x;
-    if (ti >= tile_off[ng]) return;
+    if (ng <= 0 || ti >= tile_off[ng]) return;
     int lo = 0, hi = ng - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;

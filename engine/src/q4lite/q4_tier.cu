@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,31 +35,23 @@ uint64_t parse_u64_env(const char* name) {
     return (endp != s && *endp == '\0' && v > 0) ? static_cast<uint64_t>(v) : 0ull;
 }
 
-// Cached env-var accessors (evaluated once; zero hot-path std::getenv).
+// Dynamic env-var accessors (evaluated at load time; never static-const cached).
 uint64_t tier_hip_safe_cap_mib() {
-    static const uint64_t cap = []() -> uint64_t {
-        const uint64_t a = parse_u64_env("STRATA_HIP_SAFE_CAP_MIB");
-        return a ? a : parse_u64_env("STRATA_SAFE_HIP_CAP_MIB");
-    }();
-    return cap;
+    const uint64_t a = parse_u64_env("STRATA_HIP_SAFE_CAP_MIB");
+    return a ? a : parse_u64_env("STRATA_SAFE_HIP_CAP_MIB");
 }
 
 uint64_t tier_ram_budget_mib() {
-    static const uint64_t mib = parse_u64_env("STRATA_Q4_RAM_BUDGET_MIB");
-    return mib;
+    return parse_u64_env("STRATA_Q4_RAM_BUDGET_MIB");
 }
 
 bool tier_ro_ssd_enabled() {
-    static const bool on = env_is_one("STRATA_Q4_RO_SSD_TIER") && !env_is_one("STRATA_STRICT_ZERO_SSD");
-    return on;
+    return env_is_one("STRATA_Q4_RO_SSD_TIER") && !env_is_one("STRATA_STRICT_ZERO_SSD");
 }
 
 int tier_ro_ssd_ring_slots() {
-    static const int slots = []() -> int {
-        const int v = env_int("STRATA_Q4_RO_SSD_RING_SLOTS", kDefaultRoSsdRingSlots);
-        return std::clamp(v, 32, 4096);
-    }();
-    return slots;
+    const int v = env_int("STRATA_Q4_RO_SSD_RING_SLOTS", kDefaultRoSsdRingSlots);
+    return std::clamp(v, 32, 4096);
 }
 
 // Auto pinned-RAM ceiling when STRATA_Q4_RO_SSD_TIER=1 and STRATA_Q4_RAM_BUDGET_MIB is unset:
@@ -81,7 +74,10 @@ bool tier_device_integrated(int device) {
         if (cached >= 0) return cached != 0;
     }
     int integ = 0;
-    cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, device);
+    if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
     const int val = integ != 0 ? 1 : 0;
     if (device >= 0 && device < 16) cache[device].store(val, std::memory_order_relaxed);
     return val != 0;
@@ -134,8 +130,18 @@ public:
                 return false;
             }
         }
+        if (max_ssd_bytes == 0 || max_ssd_bytes > std::numeric_limits<uint32_t>::max() - align_) {
+            err = "RO SSD tier: invalid max_ssd_bytes";
+            release();
+            return false;
+        }
         stride_ = static_cast<size_t>(((max_ssd_bytes + align_ - 1) / align_) * align_);
         slots_ = std::max(req_slots, 32);
+        if (stride_ == 0 || static_cast<size_t>(slots_) > (std::numeric_limits<size_t>::max() - static_cast<size_t>(align_)) / stride_) {
+            err = "RO SSD tier: ring buffer size overflow";
+            release();
+            return false;
+        }
         const size_t raw_bytes = static_cast<size_t>(slots_) * stride_ + static_cast<size_t>(align_);
         void* raw = nullptr;
         cudaError_t e = cudaHostAlloc(&raw, raw_bytes, cudaHostAllocPortable | cudaHostAllocMapped);
@@ -166,14 +172,15 @@ public:
         body_bytes_.resize(n);
         is_ssd_.assign(n, 0);
         for (size_t k = 0; k < n; ++k) {
-            body_bytes_[k] = static_cast<uint32_t>(experts[k].body_bytes);
+            body_bytes_[k] = experts[k].body_bytes > 0 ? static_cast<uint32_t>(experts[k].body_bytes) : 0u;
             is_ssd_[k] = (tier[k] == 2) ? 1 : 0;
         }
         h_tab_ = initial_slabs;
         slot_owner_.assign(static_cast<size_t>(slots_), -1);
         slot_stamp_.assign(static_cast<size_t>(slots_), 0);
         slot_of_.assign(n, -1);
-        seen_.assign(static_cast<size_t>(std::max(n_exp, 1)), 0);
+        seen_gen_.assign(static_cast<size_t>(std::max(n_exp, 1)), 0u);
+        seen_epoch_ = 0u;
         miss_.reserve(static_cast<size_t>(std::max(n_exp, 1)));
         changed_.reserve(static_cast<size_t>(std::max(n_exp, 1)) * 2);
         hand_ = 0;
@@ -183,6 +190,11 @@ public:
 
     bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override {
         if (n_pairs <= 0 || slots_ <= 0) return true;
+        if (d_ridx == nullptr) { err = "RO SSD tier: null routing pointer"; return false; }
+        if (il < 0 || n_exp_ <= 0 || static_cast<size_t>(il) >= is_ssd_.size() / static_cast<size_t>(n_exp_)) {
+            err = "RO SSD tier: layer index out of range";
+            return false;
+        }
         if (static_cast<size_t>(n_pairs) > ridx_cap_) {
             if (ridx_host_) { cudaFreeHost(ridx_host_); ridx_host_ = nullptr; }
             const size_t next_cap = static_cast<size_t>(std::max(n_pairs, 4096));
@@ -200,13 +212,17 @@ public:
         if (e != cudaSuccess) { err = cuda_err(e, "RO SSD tier: routing read-back"); return false; }
 
         ++tick_;
-        std::fill(seen_.begin(), seen_.end(), 0);
+        if (++seen_epoch_ == 0u) {
+            std::fill(seen_gen_.begin(), seen_gen_.end(), 0u);
+            seen_epoch_ = 1u;
+        }
         miss_.clear();
+        const uint32_t layer_base = static_cast<uint32_t>(il) * static_cast<uint32_t>(n_exp_);
         for (int i = 0; i < n_pairs; ++i) {
             const int ex = ridx_host_[i];
-            if (ex < 0 || ex >= n_exp_ || seen_[static_cast<size_t>(ex)]) continue;
-            seen_[static_cast<size_t>(ex)] = 1;
-            const uint32_t k = static_cast<uint32_t>(il) * static_cast<uint32_t>(n_exp_) + static_cast<uint32_t>(ex);
+            if (ex < 0 || ex >= n_exp_ || seen_gen_[static_cast<size_t>(ex)] == seen_epoch_) continue;
+            seen_gen_[static_cast<size_t>(ex)] = seen_epoch_;
+            const uint32_t k = layer_base + static_cast<uint32_t>(ex);
             if (!is_ssd_[k]) continue;
             const int sl = slot_of_[k];
             if (sl >= 0) slot_stamp_[static_cast<size_t>(sl)] = tick_;
@@ -239,8 +255,12 @@ public:
             changed_.push_back(k);
             const uint64_t read_len = ((static_cast<uint64_t>(body_bytes_[k]) + align_ - 1) / align_) * align_;
             std::string serr;
-            if (!df_.submit(file_base_ + file_off_[k], dst_host, static_cast<uint32_t>(read_len), static_cast<uint64_t>(slot), serr)) {
-                err = "RO SSD tier: " + serr;
+            if (read_len > stride_ || read_len > std::numeric_limits<uint32_t>::max() ||
+                !df_.submit(file_base_ + file_off_[k], dst_host, static_cast<uint32_t>(read_len), static_cast<uint64_t>(slot), serr)) {
+                slot_owner_[static_cast<size_t>(slot)] = -1;
+                slot_of_[k] = -1;
+                h_tab_[k] = nullptr;
+                err = serr.empty() ? "RO SSD tier: read length exceeds ring slot stride" : ("RO SSD tier: " + serr);
                 return false;
             }
         }
@@ -301,7 +321,8 @@ private:
     std::vector<int32_t> slot_owner_;
     std::vector<uint64_t> slot_stamp_;
     std::vector<int> slot_of_;
-    std::vector<uint8_t> seen_;
+    std::vector<uint32_t> seen_gen_;
+    uint32_t seen_epoch_ = 0u;
     std::vector<uint32_t> miss_;
     std::vector<uint32_t> changed_;
     int hand_ = 0;
@@ -343,9 +364,18 @@ void install_ro_ssd_stager(GpuModel* m, std::unique_ptr<ReadOnlySsdStager> st) {
 }  // namespace
 
 uint64_t q4_free_device_bytes(int device, uint64_t* total_bytes, bool* integrated) {
-    cudaSetDevice(device);
+    if (cudaSetDevice(device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (total_bytes) *total_bytes = 0;
+        if (integrated) *integrated = false;
+        return 0;
+    }
     size_t fr = 0, tot = 0;
-    cudaMemGetInfo(&fr, &tot);
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+        (void) cudaGetLastError();
+        fr = 0;
+        tot = 0;
+    }
     const bool integ = tier_device_integrated(device);
     if (total_bytes) *total_bytes = tot;
     if (integrated) *integrated = integ;
@@ -372,7 +402,8 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     const auto t0 = std::chrono::steady_clock::now();
     std::string d_err;
     if (!f.validate_directory(d_err)) { err = "expert directory: " + d_err; return false; }
-    const size_t n = static_cast<size_t>(cfg.n_layers) * cfg.n_exp;
+    if (cfg.n_layers <= 0 || cfg.n_exp <= 0) { err = "invalid model layer/expert dimensions"; return false; }
+    const size_t n = static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.n_exp);
     experts.assign(n, ExpertDesc{});
     std::vector<uint64_t> file_off(n);   // offset inside Section 4
     uint64_t total = 0;
@@ -385,6 +416,11 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             d.off = en.body_offset;
             d.gu_code = en.gu_code_id;
             d.dn_code = en.dn_code_id;
+            if (en.dn_offset > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                en.body_bytes > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                err = "expert slab size exceeds 32-bit descriptor range";
+                return false;
+            }
             d.dn_off = static_cast<int>(en.dn_offset);
             d.body_bytes = static_cast<int>(en.body_bytes);
             const size_t k = static_cast<size_t>(il) * cfg.n_exp + eid;
@@ -414,8 +450,11 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     if (!order_valid) { order.resize(n); std::iota(order.begin(), order.end(), 0u); }
 
     // ---- Tier 1 (VRAM): hottest p_hit_per_byte slabs that fit the budget (with safe HIP VRAM cap & tail-packing)
-    uint64_t budget = plan.vram_frac >= 0.0 ? static_cast<uint64_t>(plan.vram_frac * static_cast<double>(total)) : plan.vram_budget;
-    if (plan.vram_frac < 0.0) {
+    const bool use_frac = std::isfinite(plan.vram_frac) && plan.vram_frac >= 0.0;
+    uint64_t budget = use_frac
+        ? static_cast<uint64_t>(std::clamp(plan.vram_frac, 0.0, 1.0) * static_cast<double>(total))
+        : plan.vram_budget;
+    if (!use_frac) {
         const uint64_t cap_mib = tier_hip_safe_cap_mib();
         if (cap_mib > 0) {
             size_t fr = 0, tot = 0;
@@ -520,8 +559,15 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         uint8_t* stages[2] = { static_cast<uint8_t*>(st), static_cast<uint8_t*>(st) + kHalfStage };
         cudaEvent_t ev[2] = { nullptr, nullptr };
         bool ev_armed[2] = { false, false };
-        cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+        cudaError_t ee0 = cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
+        cudaError_t ee1 = (ee0 == cudaSuccess) ? cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) : ee0;
+        if (ee1 != cudaSuccess) {
+            if (ev[0]) cudaEventDestroy(ev[0]);
+            if (ev[1]) cudaEventDestroy(ev[1]);
+            cudaFreeHost(st);
+            err = cuda_err(ee1, "cudaEventCreateWithFlags (stage)");
+            return false;
+        }
         int buf = 0;
         size_t i = 0;
         bool ok = true;
@@ -536,8 +582,9 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             }
             if (j == i) { err = "slab larger than the staging window"; ok = false; break; }
             if (ev_armed[buf]) {
-                cudaEventSynchronize(ev[buf]);
+                e = cudaEventSynchronize(ev[buf]);
                 ev_armed[buf] = false;
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaEventSynchronize (stage)"); ok = false; break; }
             }
             uint8_t* stage = stages[buf];
             if (!f.reader().read_at(base + w0, stage, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
@@ -560,7 +607,8 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
                 a = b;
             }
             if (any_h2d && ok) {
-                cudaEventRecord(ev[buf], 0);
+                e = cudaEventRecord(ev[buf], 0);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaEventRecord (stage)"); ok = false; break; }
                 ev_armed[buf] = true;
                 buf ^= 1;
             }
@@ -605,7 +653,8 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     expert_host_bytes = host_bytes;
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
     experts_host = static_cast<int>(n) - experts_vram;
-    cudaDeviceSynchronize();
+    e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) { err = cuda_err(e, "cudaDeviceSynchronize (load_experts)"); return false; }
     load_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }

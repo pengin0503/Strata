@@ -9,13 +9,18 @@ import { readdirSync, readFileSync } from 'node:fs';
 /** The spawn option that makes a child lead its own process group on Linux and macOS (Windows needs none: taskkill /T). */
 export const ownGroup = () => process.platform !== 'win32';
 
-const validPid = pid => Number.isInteger(pid) && pid > 0;
+const validPid = pid => Number.isInteger(pid) && pid > 1;
+const isDeadLinuxState = state => state === 'Z' || state === 'X' || state === 'x';
 
 function linuxStat(pid) {
   try {
     const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const tail = raw.slice(raw.lastIndexOf(')') + 2).split(' ');
-    return { state: tail[0] ?? '', pgrp: Number(tail[2]) };
+    const close = raw.lastIndexOf(')');
+    if (close < 0) return null;
+    const tail = raw.slice(close + 2).split(' ');
+    const pgrp = Number(tail[2]);
+    if (!Number.isInteger(pgrp)) return null;
+    return { state: tail[0] ?? '', pgrp };
   } catch {
     return null;
   }
@@ -26,7 +31,7 @@ function processAlive(pid) {
   try { process.kill(pid, 0); } catch (error) { return error?.code === 'EPERM'; }
   if (process.platform === 'linux') {
     const info = linuxStat(pid);
-    return !!info && info.state !== 'Z' && info.state !== 'X';
+    return !!info && !isDeadLinuxState(info.state);
   }
   return true;
 }
@@ -41,7 +46,7 @@ export function groupAlive(child) {
     for (const name of entries) {
       if (!/^\d+$/.test(name)) continue;
       const info = linuxStat(name);
-      if (info && info.pgrp === child.pid && info.state !== 'Z' && info.state !== 'X') return true;
+      if (info && info.pgrp === child.pid && !isDeadLinuxState(info.state)) return true;
     }
     return false;
   }
@@ -53,18 +58,20 @@ export function groupAlive(child) {
  * every caller did before.
  */
 export function endTree(child, signal = 'SIGTERM') {
-  if (!child) return;
+  if (!child || !validPid(child.pid)) return;
   try {
     if (process.platform === 'win32') {
-      if (validPid(child.pid)) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10000 });
+      const res = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 10000 });
+      if (res?.error && typeof child.kill === 'function') {
+        try { child.kill(); } catch { /* already gone */ }
+      }
       return;
     }
-    if (validPid(child.pid)) {
-      try { process.kill(-child.pid, signal); return; } catch { /* no such group: it did not lead one, or it is gone */ }
-    }
+    try { process.kill(-child.pid, signal); return; } catch { /* no such group: it did not lead one, or it is gone */ }
     // A child that never started has no pid. On macOS, kill() on it right after a failed spawn signals the caller's own process group (pid 0), so
     // it is left alone: there is nothing to end.
-    if (validPid(child.pid)) child.kill(signal);
+    if (typeof child.kill === 'function') child.kill(signal);
+    else process.kill(child.pid, signal);
   } catch { /* already gone */ }
 }
 
@@ -72,10 +79,25 @@ export function endTree(child, signal = 'SIGTERM') {
 export function endTreeThenKill(child, graceMs = 2000) {
   endTree(child, 'SIGTERM');
   if (process.platform === 'win32' || !validPid(child?.pid)) return null;
+  const safeGraceMs = Number.isFinite(graceMs) && graceMs >= 0 ? Math.min(graceMs, 60_000) : 2000;
+  let onExit = null;
   const timer = setTimeout(() => {
-    const stillUp = groupAlive(child) || (child.exitCode === null && child.signalCode === null && processAlive(child.pid));
-    if (stillUp) endTree(child, 'SIGKILL');
-  }, graceMs);
+    if (onExit && typeof child.off === 'function') child.off('exit', onExit);
+    const groupStillUp = groupAlive(child);
+    if (groupStillUp) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+      return;
+    }
+    if (child.exitCode === null && child.signalCode === null && processAlive(child.pid)) {
+      endTree(child, 'SIGKILL');
+    }
+  }, safeGraceMs);
+  if (typeof child.once === 'function') {
+    onExit = () => {
+      if (!groupAlive(child)) clearTimeout(timer);
+    };
+    child.once('exit', onExit);
+  }
   timer.unref?.();
   return timer;
 }

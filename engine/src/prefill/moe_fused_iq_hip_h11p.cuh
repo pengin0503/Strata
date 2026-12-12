@@ -25,7 +25,16 @@ typedef float nh_f8 __attribute__((ext_vector_type(8)));
 constexpr int HLD = 72;   // 64 halves + 8 pad for bank-conflict-free 32B loads
 
 __device__ __forceinline__ nh_f8 nh_wmma(nh_h16 a, nh_h16 b, nh_f8 c) {
+#if STRATA_F16_DEVICE
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+__device__ __forceinline__ float nh_clamp_f16(float v) {
+    return isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f);
 }
 __device__ __forceinline__ uint32_t nh_pack(float a, float b) {
     const nh_h2 v = {(_Float16) a, (_Float16) b};
@@ -138,6 +147,7 @@ template <int WT, bool GU, bool D16 = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(nh_wpe(WT, GU))))
 native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _Float16* __restrict__ act,
                    const int32_t* __restrict__ src, _Float16* __restrict__ out, float* __restrict__ dm) {
+#if STRATA_F16_DEVICE
     constexpr int KD = GU ? GU_ROWS_K : D_ROWS_K;
     constexpr int NS = KD / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / NW_ROWS;
@@ -193,6 +203,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
         }
     }
     const int ne = b.e1 - b.e0;
+    if (ne <= 0 || ne > kMaxBatch) return;
     if (tid < ne) spp[tid + 1] = (tb.ts[b.e0 + tid + 1] - tb.ts[b.e0 + tid] + 1) >> 1;
     nw_barrier();
     if (tid == 0) {
@@ -361,8 +372,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                             uint32_t hw[4];
 #pragma unroll
                             for (int j = 0; j < 4; ++j)
-                                hw[j] = nh_pack(fminf(fmaxf(hv[2 * j], -65504.0f), 65504.0f),
-                                                fminf(fmaxf(hv[2 * j + 1], -65504.0f), 65504.0f));
+                                hw[j] = nh_pack(nh_clamp_f16(hv[2 * j]), nh_clamp_f16(hv[2 * j + 1]));
                             *reinterpret_cast<uint4*>(out + (size_t) (row0 + r) * kMoeFF + fb * 64 + 16 * wm + 8 * mt) =
                                 make_uint4(hw[0], hw[1], hw[2], hw[3]);
                         }
@@ -382,7 +392,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
                                 for (int i = 0; i < 8; ++i) {
                                     float v = acc[mt][nt][i];
                                     if constexpr (WT == T_NVFP4) v *= t_down;
-                                    d16p[2 * i] = (_Float16) fminf(fmaxf(v, -65504.0f), 65504.0f);
+                                    d16p[2 * i] = (_Float16) nh_clamp_f16(v);
                                 }
                             } else {
                                 float* d = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
@@ -398,20 +408,33 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
             }
         }
     }
+#else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
+    __builtin_trap();
+#endif
 }
 
 // Resident blocks per WGP on RX 7800 XT (gfx1101: 30 WGPs, 128 KiB LDS/WGP, 1536 VGPRs/SIMD, 24-VGPR granularity).
 template <int T, bool GU, bool D16 = false>
 int nh_blocks_wgp() {
-    static const int v = [] {
-        hipFuncAttributes fa{};
-        if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16>)) != hipSuccess || fa.numRegs <= 0) {
-            (void) hipGetLastError();
-            return 2;
-        }
-        const int lds = std::max<int>(1, (int) fa.sharedSizeBytes);
-        const int waves = std::min(16, 1536 / ((fa.numRegs + 23) / 24 * 24));
-        return std::max(1, std::min({3, 131072 / lds, waves / 2}));
-    }();
+    static std::atomic<int> cache[32]{};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 32) {
+        (void) hipGetLastError();
+        dev = 0;
+    }
+    const int cached = cache[dev].load(std::memory_order_acquire);
+    if (cached > 0) return cached;
+    hipFuncAttributes fa{};
+    if (hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_h11p_kernel<T, GU, D16>)) != hipSuccess || fa.numRegs <= 0) {
+        (void) hipGetLastError();
+        cache[dev].store(2, std::memory_order_release);
+        return 2;
+    }
+    const int lds = std::max<int>(1, (int) fa.sharedSizeBytes);
+    const int reg_gran = std::max(24, ((fa.numRegs + 23) / 24) * 24);
+    const int waves = std::min(16, 1536 / reg_gran);
+    const int v = std::max(1, std::min({3, 131072 / lds, waves / 2}));
+    cache[dev].store(v, std::memory_order_release);
     return v;
 }

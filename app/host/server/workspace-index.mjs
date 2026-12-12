@@ -128,10 +128,11 @@ export function extractSymbolsAndScopes(relPath, lines) {
 }
 
 export function chunkSourceFile(relPath, content) {
-  const lines = String(content ?? '').split(/\r?\n/);
+  const src = String(content ?? '');
+  const lines = src.split(/\r?\n/);
   const symbols = extractSymbolsAndScopes(relPath, lines);
   const chunks = [];
-  if (!lines.length || !content.trim()) return { symbols, chunks };
+  if (!lines.length || !src.trim()) return { symbols, chunks };
 
   for (let start = 0; start < lines.length;) {
     let end = Math.min(lines.length, start + CHUNK_LINES);
@@ -181,6 +182,12 @@ function escapeLike(value) {
   return String(value ?? '').replace(/[\\%_]/g, '\\$&');
 }
 
+function isSafeRelPath(rel) {
+  if (typeof rel !== 'string' || rel.length === 0 || rel.includes('\0')) return false;
+  if (isAbsolute(rel) || rel.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(rel)) return false;
+  return !rel.split(/[\\/]/).some(seg => seg === '..');
+}
+
 export function createWorkspaceIndexManager(opts) {
   const { dataDir, maxOpenDbs = 4 } = opts && typeof opts === 'object' ? opts : {};
   if (typeof dataDir !== 'string' || !dataDir.trim() || dataDir.includes('\0')) {
@@ -219,43 +226,48 @@ export function createWorkspaceIndexManager(opts) {
     }
     const dbPath = dbPathForKey(wsKey);
     const db = new DatabaseSync(dbPath);
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      CREATE TABLE IF NOT EXISTS files (
-        rel_path TEXT PRIMARY KEY,
-        mtime_ms INTEGER NOT NULL,
-        size INTEGER NOT NULL,
-        sha256 TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS symbols (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        rel_path TEXT NOT NULL,
-        name TEXT NOT NULL,
-        name_lower TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        line INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_symbols_lower ON symbols(name_lower);
-      CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(rel_path);
-      CREATE TABLE IF NOT EXISTS chunks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        rel_path TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        start_line INTEGER NOT NULL,
-        end_line INTEGER NOT NULL,
-        header TEXT NOT NULL,
-        body TEXT NOT NULL,
-        embedding BLOB NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(rel_path);
-      CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-        chunk_id UNINDEXED,
-        rel_path,
-        scope,
-        body
-      );
-    `);
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS files (
+          rel_path TEXT PRIMARY KEY,
+          mtime_ms INTEGER NOT NULL,
+          size INTEGER NOT NULL,
+          sha256 TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS symbols (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          rel_path TEXT NOT NULL,
+          name TEXT NOT NULL,
+          name_lower TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          line INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_symbols_lower ON symbols(name_lower);
+        CREATE INDEX IF NOT EXISTS idx_symbols_path ON symbols(rel_path);
+        CREATE TABLE IF NOT EXISTS chunks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          rel_path TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          start_line INTEGER NOT NULL,
+          end_line INTEGER NOT NULL,
+          header TEXT NOT NULL,
+          body TEXT NOT NULL,
+          embedding BLOB NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(rel_path);
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+          chunk_id UNINDEXED,
+          rel_path,
+          scope,
+          body
+        );
+      `);
+    } catch (err) {
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
+    }
     const handle = { db, dbPath, lastSyncMs: 0 };
     openDbs.set(wsKey, handle);
     return handle;
@@ -286,7 +298,7 @@ export function createWorkspaceIndexManager(opts) {
             const st = statSync(full);
             if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
             const rel = relative(rootPath, full).replace(/\\/g, '/');
-            if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.includes('\0')) continue;
+            if (!isSafeRelPath(rel)) continue;
             found.push({ full, rel, mtimeMs: Math.round(st.mtimeMs), size: st.size });
           } catch { /* skip unreadable */ }
         }
@@ -302,7 +314,11 @@ export function createWorkspaceIndexManager(opts) {
       return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
     }
     const rootPath = resolve(workspacePath);
-    if (!existsSync(rootPath)) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
+    try {
+      if (!statSync(rootPath).isDirectory()) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
+    } catch {
+      return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
+    }
     const handle = openWorkspaceDb(rootPath);
     const now = Date.now();
     if (!force && now - handle.lastSyncMs < SYNC_TTL_MS) {
@@ -395,6 +411,11 @@ export function createWorkspaceIndexManager(opts) {
     if (isBlockedPath(rootPath, blockedFolders)) {
       throw new Error('This folder is blocked in Settings → Tools.');
     }
+    try {
+      if (!statSync(rootPath).isDirectory()) return { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] };
+    } catch {
+      return { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] };
+    }
     const stats = syncWorkspace(rootPath, { blockedFolders });
     const { db } = openWorkspaceDb(rootPath);
     const rawMax = Number(limit);
@@ -405,10 +426,17 @@ export function createWorkspaceIndexManager(opts) {
     const allChunks = filterNorm
       ? db.prepare("SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ? ESCAPE '\\'").all(`%${escapeLike(filterNorm)}%`)
       : db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks').all();
-    const validChunks = allChunks.filter(c => !isBlockedPath(join(rootPath, c.rel_path), blockedFolders));
+    const validChunks = allChunks.filter(c => isSafeRelPath(c.rel_path) && !isBlockedPath(join(rootPath, c.rel_path), blockedFolders));
     if (!validChunks.length) return { stats, results: [] };
 
-    const chunkById = new Map(validChunks.map(c => [c.id, c]));
+    const chunkById = new Map();
+    const chunksByFile = new Map();
+    for (const c of validChunks) {
+      chunkById.set(c.id, c);
+      let list = chunksByFile.get(c.rel_path);
+      if (!list) { list = []; chunksByFile.set(c.rel_path, list); }
+      list.push(c);
+    }
     const rrf = new Map();
     const addRank = (id, rank, weight = 1.0) => {
       if (!chunkById.has(id)) return;
@@ -418,13 +446,15 @@ export function createWorkspaceIndexManager(opts) {
     // 1. Symbol-Graph Exact & Prefix Match Boost
     const queryTokens = (trimmed.toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).slice(0, 8);
     if (queryTokens.length) {
+      const stmtSym = db.prepare("SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? ESCAPE '\\' LIMIT 25");
       for (const tok of queryTokens) {
-        const symHits = db.prepare("SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? ESCAPE '\\' LIMIT 25")
-          .all(tok, `${escapeLike(tok)}%`);
+        const symHits = stmtSym.all(tok, `${escapeLike(tok)}%`);
         symHits.forEach((sym, sIdx) => {
+          const fileChunks = chunksByFile.get(sym.rel_path);
+          if (!fileChunks) return;
           const exact = sym.name.toLowerCase() === tok;
-          for (const ch of validChunks) {
-            if (ch.rel_path === sym.rel_path && sym.line >= ch.start_line && sym.line <= ch.end_line) {
+          for (const ch of fileChunks) {
+            if (sym.line >= ch.start_line && sym.line <= ch.end_line) {
               addRank(ch.id, sIdx + 1, exact ? 1.8 : 1.1);
             }
           }
@@ -463,11 +493,13 @@ export function createWorkspaceIndexManager(opts) {
 
     // 4. Filename match boost
     const qLower = trimmed.toLowerCase();
-    validChunks.forEach(ch => {
-      if (ch.rel_path.toLowerCase().includes(qLower) || queryTokens.some(t => t.length >= 4 && ch.rel_path.toLowerCase().includes(t))) {
+    const longTokens = queryTokens.filter(t => t.length >= 4);
+    for (const ch of validChunks) {
+      const relLower = ch.rel_path.toLowerCase();
+      if (relLower.includes(qLower) || longTokens.some(t => relLower.includes(t))) {
         addRank(ch.id, 3, 0.75);
       }
-    });
+    }
 
     // Deduplicate excessive chunks from the same file (at most 2 per file unless filtered)
     const perFile = new Map();

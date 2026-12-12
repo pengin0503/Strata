@@ -23,15 +23,17 @@ const sanitizePort = (value: string) => value.replace(/[\uFF10-\uFF19]/g, c => S
 export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => Promise<string | null>] {
     const [shell, setShell] = useState<ShellState | null>(null);
     const mounted = useRef(true);
+    const seq = useRef(0);
     useEffect(() => {
         mounted.current = true;
-        api.get<ShellState>('/api/shell').then(s => { if (mounted.current) setShell(s); }).catch(() => undefined);
+        api.get<ShellState>('/api/shell').then(s => { if (mounted.current && seq.current === 0) setShell(s); }).catch(() => undefined);
         return () => { mounted.current = false; };
     }, []);
     const save = async (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => {
+        const id = ++seq.current;
         try {
             const next = await api.post<ShellState>('/api/shell/prefs', patch);
-            if (mounted.current) setShell(next);
+            if (mounted.current && seq.current === id) setShell(next);
             return null;
         }
         catch (error) { return error instanceof Error ? error.message : 'The choice was not saved.'; }
@@ -138,8 +140,8 @@ export function PortSetting({ shell, save }: { shell: ShellState; save: (patch: 
                 onChange={e => setText(composing.current ? e.target.value : sanitizePort(e.target.value))}
                 onCompositionStart={() => { composing.current = true; ime.events.onCompositionStart(); }}
                 onCompositionEnd={e => { composing.current = false; ime.events.onCompositionEnd(e); setText(sanitizePort(e.currentTarget.value)); }}
-                onBlur={() => { composing.current = false; void commit(); }}
-                onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') void commit(); }}/>
+                onBlur={e => { composing.current = false; void commit(e.currentTarget.value); }}
+                onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') void commit(e.currentTarget.value); }}/>
         </span>
         <span className="xs muted">{tr("Using port {0} now.", [shell.port])}</span>
         {problem ? <span className="xs" role="alert">{problem}</span> : null}

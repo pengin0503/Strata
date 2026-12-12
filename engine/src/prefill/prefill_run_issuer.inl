@@ -4,6 +4,7 @@
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
         if (stream_all) {
+            if (LE > LB && m.g->n_expert > 0) seq.reserve((size_t) (LE - LB) * (size_t) m.g->n_expert);
             seq_start.assign((size_t) g.n_layers + 1, 0);
             std::vector<Stager::Job> js;
             if (ps_on) {
@@ -64,6 +65,7 @@
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
         auto issue_until = [&](size_t limit) {
+            if (m.ring <= 0) return;
             limit = std::min(limit, seq.size());
             while (issued < limit) {
                 const StreamEntry& en = seq[issued];
@@ -90,15 +92,15 @@
         // behind a host copy of an unpinned blob (that wait left the GPU idle: the 'wait copy' / 'dequant' time of the
         // i-quant prompts).  The same copies in the same order into the same slots, and a slot is refilled only once
         // the compute stream has recorded that it is done with it: the same results.  STRATA_PREFILL_ISSUER=0: inline.
-        static const bool issuer_on = [] {
+        const bool issuer_on = [] {
             const char* v = std::getenv("STRATA_PREFILL_ISSUER");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        static const int copy_event_every = [] {
+        const int copy_event_every = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
             return strata::prefill::copy_event_every_from(v ? std::atoi(v) : 1);
         }();
-        static const bool copy_wait_dedupe = [] {
+        const bool copy_wait_dedupe = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_WAIT_DEDUPE");
             return v != nullptr && std::atoi(v) != 0;
         }();
@@ -110,22 +112,22 @@
         // STRATA_PREFILL_COPY_WAIT_DEDUPE=1, whose copy records the routed walk does not write (routed_stream::eligible);
         // unset, nothing here runs and the loop below is the walk.  Declared
         // before the issuer thread, so they outlive it on every return (IssuerJoin joins it first).
-        static const bool rs_env = routed_stream::enabled_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM"));
-        static const int rs_depth = routed_stream::depth_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM_DEPTH"));
-        const bool rs_on = rs_env && routed_stream::eligible(
+        const bool rs_env = routed_stream::enabled_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM"));
+        const int rs_depth = routed_stream::depth_from(std::getenv("STRATA_PREFILL_ROUTED_STREAM_DEPTH"));
+        const bool rs_on = rs_env && m.ring > 0 && routed_stream::eligible(
             stream_all, issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe);
         routed_stream::RouteGate rs_gate;
         size_t rs_dropped = 0;
         if (rs_on) {
             rs_gate.reset(g.n_layers, (int32_t) m.g->n_expert);
-            if (static bool said = false; !said) {
-                said = true;
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: STRATA_PREFILL_ROUTED_STREAM=1: a streamed prompt chunk drops the experts no token "
                                      "routes to before they are copied (at most %d copies queued ahead of the link)\n", rs_depth);
             }
         } else if (rs_env && stream_all) {
-            if (static bool said_off = false; !said_off) {
-                said_off = true;
+            static std::atomic<bool> said_off{false};
+            if (!said_off.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: STRATA_PREFILL_ROUTED_STREAM=1 is not used: %s\n",
                              routed_stream::held_off(issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe));
             }
@@ -138,9 +140,9 @@
         struct IssuerJoin {
             std::atomic<bool>* stop;
             std::thread* t;
-            ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
+            ~IssuerJoin() { if (t->joinable()) { stop->store(true, std::memory_order_release); t->join(); } }
         } issuer_join{&a_stop, &issuer};
-        const bool threaded_issue = stream_all && issuer_on;
+        const bool threaded_issue = stream_all && issuer_on && m.ring > 0;
         // Opt-in, the threaded issuer only: under WDDM every cudaEventRecord and cross-stream wait is a
         // submission of its own (~80 / ~45 us each on a 6900 XT under Windows 11, ~3 / ~0 us on Linux), and the
         // streamed walk paid one record and one wait per expert although a group gathers after ONE wait on its last
@@ -151,9 +153,8 @@
         // The same copies into the same slots: the same bytes.
         const bool sparse_copied = threaded_issue && copy_event_every > 1;
         if (threaded_issue && (sparse_copied || copy_wait_dedupe)) {
-            static bool said = false;
-            if (!said) {
-                said = true;
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "strata: prompt copies: a copied event every %d streamed experts "
                                      "(STRATA_PREFILL_COPY_EVENT_EVERY), %s (STRATA_PREFILL_COPY_WAIT_DEDUPE)\n",
                              copy_event_every, copy_wait_dedupe ? "one wait per release event" : "a wait per slot");
@@ -256,7 +257,8 @@
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
-            while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            while (a_issued.load(std::memory_order_acquire) <= k && !a_stop.load(std::memory_order_acquire))
+                std::this_thread::yield();
         };
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
@@ -266,8 +268,10 @@
                 cudaStreamWaitEvent(m.cs, m.copied[slot], 0);
                 return;
             }
-            while (a_rec.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            while (a_rec.load(std::memory_order_acquire) <= k && !a_stop.load(std::memory_order_acquire))
+                std::this_thread::yield();
             const size_t hi = a_rec.load(std::memory_order_acquire);
+            if (hi <= k || m.ring <= 0) return;
             // (hi - 1 is always recorded, so the last entry is only the fallback that covers k all the same)
             const size_t r = strata::prefill::copy_event_entry(k, hi, [&](size_t e) {
                 return rec_of[e % (size_t) m.ring].load(std::memory_order_acquire) == (int64_t) e;
@@ -280,12 +284,13 @@
             if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
             else issue_until(upto + (size_t) m.ring);
         };
-        if (ps_on) {
+        if (ps_on && m.pp != nullptr && m.pp->RP > 0) {
             int pd = 0;
-            cudaGetDevice(&pd);
-            cudaSetDevice(m.pp->dev);
-            p_issue_until((size_t) m.pp->RP);
-            cudaSetDevice(pd);
+            const bool have_pd = (cudaGetDevice(&pd) == cudaSuccess);
+            if (cudaSetDevice(m.pp->dev) == cudaSuccess) {
+                p_issue_until((size_t) m.pp->RP);
+                if (have_pd) cudaSetDevice(pd);
+            }
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)

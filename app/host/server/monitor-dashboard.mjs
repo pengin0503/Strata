@@ -115,9 +115,12 @@ export function originalDashboard(raw, hardware, fallback) {
   }));
 
   const vramUsedGb = toGb(hw.gpu_mem_used) ?? fallback.hardware?.vramUsedGb ?? null;
-  const rxDevice = devices.length > 1 ? devices.find(isRx7800Xt) : null;
+  const rxDevice = devices.find(isRx7800Xt) ?? null;
   const rxReading = rxDevice ? (readings.find(r => r.id === rxDevice.id) ?? own.get(rxDevice.id)) : null;
-  const safeHipCap = rx7800XtHeadroom(devices, rxReading?.memoryUsedGb ?? vramUsedGb);
+  const rxVramUsedGb = devices.length > 1
+    ? (rxReading?.memoryUsedGb ?? null)
+    : (rxReading?.memoryUsedGb ?? vramUsedGb);
+  const safeHipCap = rx7800XtHeadroom(devices, rxVramUsedGb);
 
   return {
     ...fallback,

@@ -56,20 +56,42 @@ function readJsonBody(req) {
     const chunks = [];
     let totalBytes = 0;
     let settled = false;
-    req.on('data', (chunk) => {
+    const cleanup = () => {
+      if (typeof req.off === 'function') {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('aborted', onAborted);
+        req.off('close', onClose);
+      } else if (typeof req.removeListener === 'function') {
+        req.removeListener('data', onData);
+        req.removeListener('end', onEnd);
+        req.removeListener('error', onError);
+        req.removeListener('aborted', onAborted);
+        req.removeListener('close', onClose);
+      }
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onData = (chunk) => {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       totalBytes += buf.length;
       if (totalBytes > MAX_JSON_BODY_BYTES) {
-        settled = true;
-        reject(Object.assign(new Error('Payload too large'), { statusCode: 413, code: 'payload_too_large' }));
+        req.pause?.();
+        fail(Object.assign(new Error('Payload too large'), { statusCode: 413, code: 'payload_too_large' }));
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = () => {
       if (settled) return;
       settled = true;
+      cleanup();
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
         resolve({});
@@ -85,13 +107,28 @@ function readJsonBody(req) {
       } catch (err) {
         reject(Object.assign(err instanceof Error ? err : new Error('Invalid JSON'), { statusCode: 400, code: 'invalid_json' }));
       }
-    });
-    req.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    });
+    };
+    const onError = (err) => fail(err);
+    const onAborted = () => fail(Object.assign(new Error('Request aborted'), { statusCode: 400, code: 'request_aborted' }));
+    const onClose = () => {
+      if (!settled && !req.complete) onAborted();
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
+}
+
+async function readJsonOrSendError(req, res) {
+  try {
+    return await readJsonBody(req);
+  } catch (err) {
+    const status = err?.statusCode === 413 ? 413 : 400;
+    sendJson(res, status, { ok: false, reason: status === 413 ? 'payload_too_large' : 'invalid_json' });
+    return null;
+  }
 }
 
 function normalizeUiSettingsPatch(patch) {
@@ -331,14 +368,8 @@ export function mountLocalRlhfMiddleware({
       }
 
       if (method === 'POST' && urlPath === '/api/local-rlhf/bon/plan') {
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch (err) {
-          const status = err?.statusCode === 413 ? 413 : 400;
-          sendJson(res, status, { ok: false, reason: status === 413 ? 'payload_too_large' : 'invalid_json' });
-          return true;
-        }
+        const body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
         const status = store.getStatus();
         const plan = buildAbTurnPlan(status, {
           turnIndex: body?.turnIndex,
@@ -370,14 +401,8 @@ export function mountLocalRlhfMiddleware({
           sendJson(res, 409, { ok: false, reason: 'disabled', deltaKld: 0.0 });
           return true;
         }
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch (err) {
-          const status = err?.statusCode === 413 ? 413 : 400;
-          sendJson(res, status, { ok: false, reason: status === 413 ? 'payload_too_large' : 'invalid_json' });
-          return true;
-        }
+        const body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
         const draftSegments = Array.isArray(body?.draftSegments) ? body.draftSegments.slice(0, MAX_RSD_SEGMENTS) : [];
         const scores = Array.isArray(body?.scores) ? body.scores : [];
         const rsdResult = await orchestrateRsdDraftStep({
@@ -406,19 +431,19 @@ export function mountLocalRlhfMiddleware({
           sendJson(res, 409, { ok: false, reason: 'disabled', deltaKld: 0.0 });
           return true;
         }
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch (err) {
-          const status = err?.statusCode === 413 ? 413 : 400;
-          sendJson(res, status, { ok: false, reason: status === 413 ? 'payload_too_large' : 'invalid_json' });
-          return true;
-        }
+        const body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
         const candidateKld = typeof body?.candidateKld === 'number' ? body.candidateKld : NaN;
         const fixedBaselineKld = typeof body?.fixedBaselineKld === 'number' ? body.fixedBaselineKld : NaN;
+        const rawAdapterId = typeof body?.adapterId === 'string' ? body.adapterId.trim() : '';
         const adapterId =
-          typeof body?.adapterId === 'string' && body.adapterId.trim().length > 0 && body.adapterId.trim().length <= 200 && !body.adapterId.includes('\0')
-            ? body.adapterId.trim()
+          rawAdapterId.length > 0 &&
+          rawAdapterId.length <= 200 &&
+          !rawAdapterId.includes('\0') &&
+          !rawAdapterId.includes('/') &&
+          !rawAdapterId.includes('\\') &&
+          !rawAdapterId.includes('..')
+            ? rawAdapterId
             : '';
         if (!Number.isFinite(candidateKld) || !Number.isFinite(fixedBaselineKld) || !adapterId) {
           sendJson(res, 400, {
@@ -445,15 +470,9 @@ export function mountLocalRlhfMiddleware({
       }
 
       if (method === 'POST' && urlPath === '/api/local-rlhf/vote') {
-        let body = {};
-        try {
-          body = await readJsonBody(req);
-        } catch (err) {
-          const status = err?.statusCode === 413 ? 413 : 400;
-          sendJson(res, status, { ok: false, reason: status === 413 ? 'payload_too_large' : 'invalid_json' });
-          return true;
-        }
-        if (body && typeof body === 'object' && body.vote === undefined && typeof body.choice === 'string') {
+        let body = await readJsonOrSendError(req, res);
+        if (body === null) return true;
+        if (body.vote === undefined && typeof body.choice === 'string') {
           body = { ...body, vote: body.choice };
         }
         req.body = body;

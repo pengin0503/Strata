@@ -112,7 +112,7 @@ def _packer():
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_bytes(data)
         os.replace(tmp, path)
@@ -192,7 +192,7 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
             except OSError:
                 pass
         return out
-    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         if not src.is_file():
             return None
@@ -222,6 +222,12 @@ def convert_selector(data_dir: str | Path, *, progress: Progress | None = None, 
         except OSError:
             pass
         return None
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 FEED_TIMEOUT = 8.0
@@ -454,7 +460,7 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
             have[name] = src / name
         done_before += size
     report("Packing the DFlash2 drafter for the engine…", total, total)
-    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         _packer().pack(str(have["model.safetensors"]), str(have["config.json"]), str(tmp), say=lambda *_: None, q4=True)
         if files is None:                                # the real pinned files: the pack must be the exact bytes we measured (tests pack a small synthetic file)
@@ -464,10 +470,23 @@ def ensure(data_dir: str | Path, *, progress: Progress | None = None, cancel: th
                                     "Try again; if it keeps happening, update Strata.")
         os.replace(tmp, out)
     except DraftingError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
     except Exception as exc:                         # noqa: BLE001 - a plain sentence for any packing failure; the cause stays in the chain
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise DraftingError("The DFlash2 drafter could not be prepared on this computer. The model keeps using the MTP.") from exc
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     for name, _size, _sha in spec:                   # the source files are 1.2 GB of nothing the engine reads (a copy kept by the Hugging Face tools is theirs: left alone)
         if have[name].parent == src:
             have[name].unlink(missing_ok=True)

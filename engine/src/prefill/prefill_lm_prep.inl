@@ -19,42 +19,43 @@
 // the super-chunk's end, layer_major_mid() is true (the session state is the super-chunk's end: no checkpoint).
 namespace {
 const char* lm_env_text() {   // STRATA_PREFILL_LAYER_MAJOR as set (nullptr: unset); the rule for unset is strata::prefill_layer_major_default
-    static const char* const e = std::getenv("STRATA_PREFILL_LAYER_MAJOR");
-    return e;
+    return std::getenv("STRATA_PREFILL_LAYER_MAJOR");
 }
 bool lm_env_explicit() { const char* e = lm_env_text(); return e != nullptr && e[0] != '\0'; }
 
 bool lm_force_env() {   // STRATA_PREFILL_LM_FORCE=1 (research): the layer-major walk even for a prompt under two chunks (the identity reference of a multi-prompt read)
-    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_FORCE"); return e != nullptr && e[0] == '1'; }();
-    return v;
+    const char* e = std::getenv("STRATA_PREFILL_LM_FORCE");
+    return e != nullptr && e[0] == '1';
 }
 
 bool lm_even_env() {   // even super-chunks (STRATA_PREFILL_LM_EVEN=0: the largest that fits, then the rest)
-    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_EVEN"); return !(e && e[0] == '0'); }();
-    return v;
+    const char* e = std::getenv("STRATA_PREFILL_LM_EVEN");
+    return !(e && e[0] == '0');
 }
 
 int64_t lm_tokens_env() {   // the super-chunk's target size (0: the default)
-    static const int64_t v = [] { const char* e = std::getenv("STRATA_PREFILL_LM_TOKENS"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
-    return v;
+    const char* e = std::getenv("STRATA_PREFILL_LM_TOKENS");
+    return e ? (int64_t) std::atoll(e) : (int64_t) 0;
 }
 int lm_r_env() {            // 0 auto, 1 vram, 2 host
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_LM_R");
-        if (!e) return 0;
-        const std::string s(e);
-        return s == "vram" ? 1 : s == "host" ? 2 : 0;
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_PREFILL_LM_R");
+    if (!e) return 0;
+    const std::string s(e);
+    return s == "vram" ? 1 : s == "host" ? 2 : 0;
 }
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 512 MiB when
 // it is on by default (a user who set nothing gets the wider margin)
 int64_t lm_margin_bytes(bool by_default) {
-    static const int64_t explicit_v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
-        return e ? (int64_t) std::atoll(e) << 20 : (int64_t) -1;
-    }();
-    return explicit_v >= 0 ? explicit_v : (int64_t) (by_default ? 512 : 96) << 20;
+    const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
+    if (e != nullptr && e[0] != '\0') {
+        const int64_t mib = (int64_t) std::atoll(e);
+        if (mib >= 0) {
+            constexpr int64_t kMaxMib = (INT64_MAX >> 20);
+            const int64_t clamped = mib > kMaxMib ? kMaxMib : mib;
+            return clamped << 20;
+        }
+    }
+    return (int64_t) (by_default ? 512 : 96) << 20;
 }
 constexpr int64_t kLmDefaultTokens = 8192;
 // the super-chunk target when the walk is on by default and STRATA_PREFILL_LM_TOKENS is not set: the size measured (2x RTX A4000, 32K prompts)
@@ -109,7 +110,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // only NVIDIA CUDA has run this path by default; on an AMD build the prompt stays on the chunk-major path unless
     // STRATA_LM_HIP=1 (opt-in, PAR-A 2026-10-30: gfx1201 is being qualified)
     {
-        static const bool lm_hip = [] { const char* v = std::getenv("STRATA_LM_HIP"); return v != nullptr && v[0] == '1'; }();
+        const char* v = std::getenv("STRATA_LM_HIP");
+        const bool lm_hip = (v != nullptr && v[0] == '1');
         if (!lm_hip) {
             why = "layer-major prefill has only been run on NVIDIA CUDA";
             return 0;
@@ -142,7 +144,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         if (core::nibble::layer(l).on) { why = "STRATA_EXPERT_NIBBLE (the experts are 4-bit slots)"; return 0; }
 #endif
     // run_impl's debug hooks on the routing and the rows have no layer-major form
-    if (static const bool has_dbg_dump = env_cfg::dbg_feat_path() || env_cfg::dbg_route_override_path() || env_cfg::prefill_dump_r_all_path(); has_dbg_dump) {
+    if (env_cfg::dbg_feat_path() || env_cfg::dbg_route_override_path() || env_cfg::prefill_dump_r_all_path()) {
         why = "a routing or row debug dump";
         return 0;
     }
@@ -163,7 +165,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
-            if (!lay.native) continue;
+            if (!lay.native || l >= (int64_t) lay.fmt.size()) continue;
             const auto& f = lay.fmt[(size_t) l];
             if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
@@ -171,6 +173,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     if (m.fused_bufs) { why = "the fused expert layout"; return 0; }
     if (!m.GU || !m.Dm || (n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
+    if (m.T <= 0) { why = "invalid prefill chunk size"; return 0; }
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }
@@ -195,6 +198,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
+        if (room <= 0) return (int64_t) 0;
         int64_t s = S;
         while (s >= min_s && (int64_t) dev_bytes(s, r_dev) > room) s -= m.T;
         return s >= min_s ? s : (int64_t) 0;
@@ -215,10 +219,16 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         // the row placements this mode allows, plus the margin kept free
         const int64_t s_min = S - (S - min_s) / m.T * m.T;
         const int64_t margin = lm_margin_bytes(lm_by_default_);
-        const int64_t need_mib = ((int64_t) dev_bytes(s_min, mode == 1) + margin + (1 << 20) - 1) >> 20;
+        const uint64_t need_b = dev_bytes(s_min, mode == 1) + (uint64_t) margin;
+        const uint64_t need_mib = (need_b >> 20) + ((need_b & ((1ULL << 20) - 1)) != 0 ? 1ULL : 0ULL);
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
-        why = "no VRAM for a super-chunk on CUDA" + std::to_string(dev) + " (" + std::to_string(free_b >> 20) +
+#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP)
+        const char* dev_prefix = "HIP";
+#else
+        const char* dev_prefix = "CUDA";
+#endif
+        why = std::string("no VRAM for a super-chunk on ") + dev_prefix + std::to_string(dev) + " (" + std::to_string(free_b >> 20) +
               " MiB free; the smallest, " + std::to_string(s_min) + " tokens, needs " + std::to_string(need_mib) +
               " MiB with the " + std::to_string(margin >> 20) + " MiB margin)";
         return 0;
@@ -232,6 +242,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!r_dev && !grow_host_pinned(lb.R_host, lb.R_host_n, (size_t) s_use * D)) {
         why = "no pinned RAM for the residual rows"; return 0;
     }
+    if (lb.dev != nullptr) lm_release();
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
     if (cudaMalloc(&d, bytes) != cudaSuccess) {
@@ -342,7 +353,11 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
     int64_t total = 0;
-    for (const Seg& sg : segs) total += sg.n;
+    for (const Seg& sg : segs) {
+        if (sg.n < 0 || (sg.n > 0 && sg.tokens == nullptr)) { err = "prefill: invalid prompt segment"; return false; }
+        total += sg.n;
+    }
+    if (total <= 0) { err = "prefill: empty prompt"; return false; }
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }

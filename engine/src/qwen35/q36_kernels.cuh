@@ -24,7 +24,11 @@ struct QB {   // a q8_1 activation block (what native_quantize_q8_1 writes)
 static_assert(sizeof(QB) == 36, "q8_1 block");
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+constexpr unsigned long long kQ36WarpFullMask = 0xffffffffffffffffull;
+#else
 constexpr unsigned long long kQ36WarpFullMask = 0xffffffffull;
+#endif
 #else
 constexpr unsigned int kQ36WarpFullMask = 0xffffffffu;
 #endif
@@ -105,9 +109,9 @@ __device__ __forceinline__ void q8_store(QB* __restrict__ y, int i, float v, int
     const float sum = wsum(v);
     const float d = strata::kernels::q8_1_finite(fdiv_fm(amax, 127.0f));
     int8_t q = 0;   // strata::kernels::q8_1_quant with the division of the fast-math TU
-    if (amax != 0.0f) {
+    if (d > 0.0f) {
         const float qf = roundf(fdiv_fm(v, d));
-        q = (int8_t) (qf > 127.0f ? 127.0f : qf < -127.0f ? -127.0f : qf);
+        q = isnan(qf) ? 0 : (int8_t) (qf > 127.0f ? 127.0f : qf < -127.0f ? -127.0f : qf);
     }
     y[i >> 5].qs[lane] = q;
     if (lane == 0) y[i >> 5].ds = strata::kernels::q8_1_ds(d, sum);
@@ -193,6 +197,7 @@ __global__ void __launch_bounds__(256) k_q8_rows(const uint8_t* __restrict__ w, 
 template <int NC, int NJ, bool PK>
 inline void launch_q8_rows_t(const void* w, const half* dpl, const void* x, float* y, int nb, int n_out, int warps, int max_warps,
                            cudaStream_t s) {
+    if (n_out <= 0 || warps <= 0 || max_warps <= 0) return;
     const int rows = n_out < max_warps ? n_out : max_warps;
     k_q8_rows<NC, NJ, PK><<<(unsigned) ((rows + warps - 1) / warps), warps * 32, 0, s>>>(static_cast<const uint8_t*>(w), dpl,
                                                                                     static_cast<const QB*>(x), y, nb, n_out);
@@ -216,8 +221,13 @@ __global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 32 + warp;
     float rg[NC], ru[NC];
-    q8_row_dot<NC, NJ, PK>(wg, dg, x, row, nb, lane, rg);
-    q8_row_dot<NC, NJ, PK>(wu, du, x, row, nb, lane, ru);
+    if (row < n_out) {
+        q8_row_dot<NC, NJ, PK>(wg, dg, x, row, nb, lane, rg);
+        q8_row_dot<NC, NJ, PK>(wu, du, x, row, nb, lane, ru);
+    } else {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) { rg[c] = 0.0f; ru[c] = 0.0f; }
+    }
     if (lane == 0)
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -225,7 +235,7 @@ __global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, 
             u[c][warp] = ru[c];
         }
     __syncthreads();
-    if (warp == 0) {
+    if (warp == 0 && (int) (blockIdx.x * 32) + 32 <= n_out) {
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const float gi = g[c][lane];
@@ -238,6 +248,7 @@ __global__ void __launch_bounds__(1024) k_sh_gu(const uint8_t* __restrict__ wg, 
 /// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.
 __global__ void __launch_bounds__(256) k_add_rms_q(float* x, const float* y, const float* w, float* h, QB* hq, int n, float eps) {
     __shared__ float sh[256];
+    if (n <= 0) return;
     float* xr = x + (size_t) blockIdx.x * n;
     const float* yr = y + (size_t) blockIdx.x * n;
     float* hr = h + (size_t) blockIdx.x * n;
@@ -272,6 +283,7 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
     __shared__ float vv[2048];
     __shared__ float sh[256];
     __shared__ const float* pk[16];
+    if (K_ <= 0 || K_ > 16 || n <= 0 || n > 2048) return;
     const int t = blockIdx.x;
     float* xr = x + (size_t) t * n;
     if (threadIdx.x < K_) pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
@@ -314,6 +326,7 @@ __global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_en
                               unsigned long long blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups,
                               int32_t* ent_dst, int32_t* ent_tok) {
     __shared__ int sid[64];
+    if (n_ent < 0 || n_ent > 64 || K_ <= 0) return;
     const int e = threadIdx.x;
     const int id = e < n_ent ? ids[e] : 0;
     const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
@@ -329,8 +342,6 @@ __global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_en
         sid[rank] = id;
     }
     __syncthreads();
-    int nv = 0;
-    for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[ids[e2]] >= 0) ? 1 : 0;
     if (valid && (rank == 0 || sid[rank - 1] != sid[rank])) {
         int g = 0;
         for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
@@ -339,6 +350,8 @@ __global__ void __launch_bounds__(64) k_group_small(const int32_t* ids, int n_en
         grp_start[g] = rank;
     }
     if (e == 0) {
+        int nv = 0;
+        for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[ids[e2]] >= 0) ? 1 : 0;
         int G = nv > 0 ? 1 : 0;
         for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
         grp_start[G] = nv;
@@ -356,6 +369,7 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
                                                      int32_t* ent_dst, int32_t* ent_tok) {
     constexpr int NE = 256, K = 8, V = NE / 32;
     __shared__ int sids[64], sid[64];
+    if (n_tok < 0 || n_tok > 8) return;
     const int tk = threadIdx.y;
     const int lane = threadIdx.x;
     if (tk < n_tok) {
@@ -417,8 +431,6 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
         sid[rank] = id;
     }
     __syncthreads();
-    int nv = 0;
-    for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[sids[e2]] >= 0) ? 1 : 0;
     if (valid && (rank == 0 || sid[rank - 1] != sid[rank])) {
         int g = 0;
         for (int q = 1; q < rank; ++q) g += sid[q - 1] != sid[q] ? 1 : 0;
@@ -427,6 +439,8 @@ __global__ void __launch_bounds__(256) k_route_group(const float* __restrict__ l
         grp_start[g] = rank;
     }
     if (e == 0) {
+        int nv = 0;
+        for (int e2 = 0; e2 < n_ent; ++e2) nv += (!HY || slot_of[sids[e2]] >= 0) ? 1 : 0;
         int G = nv > 0 ? 1 : 0;
         for (int q = 1; q < nv; ++q) G += sid[q - 1] != sid[q] ? 1 : 0;
         grp_start[G] = nv;

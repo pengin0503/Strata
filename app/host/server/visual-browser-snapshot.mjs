@@ -38,11 +38,11 @@ export const SNAPSHOT_EXPRESSION = `(() => {
 
   const landmarkSelector = 'h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
 
-  const isVisible = (el) => {
+  const visibleRect = (el) => {
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.03) return false;
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.03) return null;
     const r = el.getBoundingClientRect();
-    return r.width >= 4 && r.height >= 4 && r.bottom > -vh * 2 && r.top < vh * 6;
+    return r.width >= 4 && r.height >= 4 && r.bottom > -vh * 2 && r.top < vh * 6 ? r : null;
   };
 
   const roleOf = (el) => {
@@ -63,8 +63,8 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     if (aria) return clean(aria);
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
-      const refText = labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ');
-      if (clean(refText)) return clean(refText);
+      const refText = clean(labelledBy.split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' '));
+      if (refText) return refText;
     }
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
       if (el.labels?.length) {
@@ -85,9 +85,10 @@ export const SNAPSHOT_EXPRESSION = `(() => {
   let seq = 0;
 
   const pushCandidate = (el, interactive) => {
-    if (seen.has(el) || elements.length >= 75 || !isVisible(el)) return;
+    if (seen.has(el) || elements.length >= 75) return;
+    const r = visibleRect(el);
+    if (!r) return;
     seen.add(el);
-    const r = el.getBoundingClientRect();
     const ref = 'e' + (++seq);
     el.setAttribute('data-strata-ref', ref);
     const item = {
@@ -234,8 +235,9 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
   }
 
   let contrastChecked = 0;
+  let lowContrastCount = 0;
   for (const el of document.querySelectorAll('h1, h2, h3, h4, p, a, button, label, span, li, td, th')) {
-    if (contrastChecked >= 120 || issues.filter(i => i.kind === 'low-contrast').length >= 5) break;
+    if (contrastChecked >= 120 || lowContrastCount >= 5) break;
     const directText = Array.from(el.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
     if (!directText) continue;
     const r = el.getBoundingClientRect();
@@ -253,6 +255,7 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
     const minCr = (fs >= 24 || (fs >= 18.5 && bold)) ? 3.0 : 4.5;
     contrastChecked++;
     if (Number.isFinite(cr) && cr < minCr) {
+      lowContrastCount++;
       issues.push({
         kind: 'low-contrast',
         severity: cr < 2.5 ? 'high' : 'medium',
@@ -263,10 +266,12 @@ export const DESIGN_AUDIT_EXPRESSION = `(() => {
     }
   }
 
+  let tinyTargetCount = 0;
   for (const el of document.querySelectorAll('button, a[href], input, select, [role="button"]')) {
-    if (issues.filter(i => i.kind === 'tiny-target').length >= 3) break;
+    if (tinyTargetCount >= 3) break;
     const r = el.getBoundingClientRect();
     if (r.width >= 4 && r.height >= 4 && (r.width < 24 || r.height < 22) && r.bottom > 0 && r.top < vh * 2) {
+      tinyTargetCount++;
       issues.push({
         kind: 'tiny-target',
         severity: 'low',
@@ -398,10 +403,12 @@ function escHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
-function safeHttpUrl(raw) {
+function parseSafeHttpUrl(raw) {
   try {
     const u = new URL(String(raw ?? ''));
-    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return { href: u.href, host: u.hostname.replace(/^www\./, '') };
+    }
   } catch { /* invalid url */ }
   return null;
 }
@@ -411,16 +418,11 @@ export function renderSearchResultsHtml(query, sources = []) {
   const list = Array.isArray(sources) ? sources.filter(s => s && typeof s === 'object') : [];
   const cards = list.length
     ? list.map((s, idx) => {
-        const safeHref = safeHttpUrl(s.url);
-        let host = '';
-        if (safeHref) {
-          try { host = new URL(safeHref).hostname.replace(/^www\./, ''); } catch { host = ''; }
-        } else {
-          host = String(s.url ?? '');
-        }
+        const parsedUrl = parseSafeHttpUrl(s.url);
+        const host = parsedUrl ? parsedUrl.host : String(s.url ?? '');
         const label = escHtml(s.title || s.url || 'Result');
-        const heading = safeHref
-          ? `<a href="${escHtml(safeHref)}">${label}</a>`
+        const heading = parsedUrl
+          ? `<a href="${escHtml(parsedUrl.href)}">${label}</a>`
           : `<span>${label}</span>`;
         return `<article class="result">
           <div class="meta"><span class="rank">${idx + 1}</span><span class="host">${escHtml(host)}</span></div>

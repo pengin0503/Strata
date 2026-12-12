@@ -640,7 +640,7 @@ class RunMetrics:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RunMetrics":
-        raw_flags = data.get("active_flags", ())
+        raw_flags = data.get("active_flags") or ()
         if isinstance(raw_flags, str):
             active_flags = (raw_flags,)
         else:
@@ -868,7 +868,7 @@ def check_os_step_compatibility(
 
 def check_mutual_exclusion(
     active_flags: Iterable[str],
-    env_vars: Mapping[str, str] = (),  # type: ignore[assignment]
+    env_vars: Optional[Mapping[str, str]] = None,
 ) -> List[GateViolation]:
     """Detect mutually exclusive prototypes simultaneously active."""
     env_map: Mapping[str, str] = env_vars if isinstance(env_vars, Mapping) else {}
@@ -987,6 +987,8 @@ def compute_economics(
         raise ValueError("avg_power_w must be finite and > 0 for baseline and candidate.")
     if not math.isfinite(electricity_rate_jpy_per_kwh) or electricity_rate_jpy_per_kwh < 0:
         raise ValueError("electricity_rate_jpy_per_kwh must be finite and >= 0.")
+    if turns_per_task < 0 or tokens_per_turn < 0:
+        raise ValueError("turns_per_task and tokens_per_turn must be >= 0.")
 
     tok_delta = candidate.effective_answer_tok_s - baseline.effective_answer_tok_s
     tok_delta_pct = (tok_delta / baseline.effective_answer_tok_s) * 100.0
@@ -994,7 +996,7 @@ def compute_economics(
     tsw_base = baseline.effective_answer_tok_s / baseline.avg_power_w
     tsw_cand = candidate.effective_answer_tok_s / candidate.avg_power_w
     tsw_delta = tsw_cand - tsw_base
-    tsw_delta_pct = (tsw_delta / tsw_base) * 100.0
+    tsw_delta_pct = (tsw_delta / tsw_base) * 100.0 if tsw_base > 0.0 else 0.0
 
     total_tokens = turns_per_task * tokens_per_turn
     base_hours = (total_tokens / baseline.effective_answer_tok_s) / 3600.0
@@ -1081,12 +1083,16 @@ def build_os_commands(
     )
     rocm_root = os.environ.get("ROCM_PATH", "").strip()
     if not rocm_root:
+        rocm_root = "/opt/rocm"
         opt_dir = Path("/opt")
         if opt_dir.is_dir():
-            cands = sorted(opt_dir.glob("rocm-10.2*"), reverse=True)
-            rocm_root = str(cands[0]) if cands and cands[0].is_dir() else "/opt/rocm"
-        else:
-            rocm_root = "/opt/rocm"
+            try:
+                cands = sorted(opt_dir.glob("rocm-10.2*"), reverse=True)
+            except OSError:
+                cands = []
+            found = next((c for c in cands if c.is_dir()), None)
+            if found is not None:
+                rocm_root = str(found)
     cleanup_prefix = (
         f"cd {profile.repo_root} && "
         "unset STRATA_DRIVE_TEMP GPU_MAX_HW_QUEUES HSA_OVERRIDE_GFX_VERSION && "
@@ -1575,7 +1581,7 @@ def build_hardware_free_simulation(
 
 
 def _load_metrics_json(path: Path) -> RunMetrics:
-    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}")
     return RunMetrics.from_dict(data)
@@ -1663,6 +1669,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"{s.flag_id} ({s.env_var}) dKLD={s.expected_delta_kld}"
                 )
         return 0
+
+    if (args.baseline_json is None) != (args.candidate_json is None):
+        parser.error("Both --baseline-json and --candidate-json must be provided together.")
 
     if args.baseline_json is not None and args.candidate_json is not None:
         baseline = _load_metrics_json(args.baseline_json)

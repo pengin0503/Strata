@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { currentLanguage, tr } from '../lib/i18n';
+import { currentLanguage, localeTag, tr } from '../lib/i18n';
 import { deliveryFolder, dirOf, fileAction, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
 import { useChatFolder } from '../lib/chat-folder';
 import type { PreviewArtifact } from '../lib/artifacts';
@@ -15,6 +15,10 @@ import { groupSentence } from '../lib/group-line';
 
 const problem = (title: string, e: unknown) => pushToast('error', tr(title), plainFailureText(e instanceof Error ? e.message : String(e)).message);
 const safeCount = (n: number) => (Number.isFinite(n) ? n : 0);
+const safeLocaleCount = (n: number) => {
+  const v = safeCount(n);
+  try { return v.toLocaleString(localeTag()); } catch { return String(v); }
+};
 
 /** A line's numbers ("+225 −0") shown as a pair of small figures; the sentence itself stays plain grey. */
 export function Plusminus({ added, removed }: { added: number; removed: number }) {
@@ -94,7 +98,7 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
       <button type="button" className="fsum__open" aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{tr("Open")}</button>
     </li>)}</ul> : null}
     <button type="button" className="fsum__toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(v => !v)}>
-      <Icon name="chevron" size={14} className="fsum__chev"/><span>{tr('{0} files', [safeFiles.length.toLocaleString()])}</span>{added || removed ? <Plusminus added={added} removed={removed}/> : null}
+      <Icon name="chevron" size={14} className="fsum__chev"/><span>{tr('{0} files', [safeLocaleCount(safeFiles.length)])}</span>{added || removed ? <Plusminus added={added} removed={removed}/> : null}
     </button>
     {open ? <ul className="fsum__list" id={id}>{safeFiles.map(f => { const dir = dirOf(f.path); return <li key={f.path}>
       <button type="button" className="fsum__file" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}>
@@ -143,7 +147,7 @@ export function polishEnglishActivity(text: string, uniqueFileCount = 0): string
 /** Compact live strip of files created or updated while a multi-step turn is still running, so the person can preview immediately. */
 export function WorkingFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   if (!Array.isArray(files) || !files.length) return null;
-  const recent = [...files].sort((a, b) => (b.order ?? 0) - (a.order ?? 0)).slice(0, 3);
+  const recent = [...files].sort((a, b) => safeCount(b.order ?? 0) - safeCount(a.order ?? 0)).slice(0, 3);
   return (
     <div className="working-files" role="region" aria-label={tr("Files")}>
       {recent.map(f => (
@@ -175,6 +179,11 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
   const browserView = useBrowserView(isBrowserGroup && sessionId ? sessionId : undefined);
   const liveBrowserFrame = isBrowserGroup && browserView?.frame ? (browserView.frame.startsWith('data:') ? browserView.frame : `data:image/jpeg;base64,${browserView.frame}`) : null;
   const pinnedFrameRef = useRef<string | null>(null);
+  const pinnedSessionRef = useRef(sessionId);
+  if (pinnedSessionRef.current !== sessionId) {
+    pinnedSessionRef.current = sessionId;
+    pinnedFrameRef.current = null;
+  }
   if (liveBrowserFrame && (!group.closed || !pinnedFrameRef.current)) {
     pinnedFrameRef.current = liveBrowserFrame;
   }
@@ -184,6 +193,8 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
   // While the run is open this is the live step: the host's own words for it when it sends them, else the line it already had.
   const live = !group.closed;
   const singleFile = groupFiles.length === 1 ? groupFiles[0] : null;
+  const liveBytes = typeof group.live?.bytes === 'number' && Number.isFinite(group.live.bytes) && group.live.bytes > 0 ? group.live.bytes : 0;
+  const liveLines = typeof group.live?.lines === 'number' && Number.isFinite(group.live.lines) && group.live.lines > 1 ? group.live.lines : 0;
   return <><div className="act" data-open={(open && !singleFile) || undefined} data-live={live || undefined}>
     <button
       type="button"
@@ -202,7 +213,7 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
           <span className="act__fname">{singleFile.name}</span>
         </span>
       ) : null}
-      {live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}
+      {live && liveBytes ? <span className="act__meta">{draftSize(liveBytes)}{liveLines ? <> {"\u00B7"} {tr("{0} lines", [liveLines])}</> : null}</span> : null}
       {group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
       {groupFiles.length > 1 ? <Icon name="chevron" size={14} className="act__chev"/> : null}
       {!group.closed ? <span className="act__live" aria-hidden="true"/> : null}
@@ -220,6 +231,8 @@ export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityG
 function useThrottled<T>(value: T, ms: number, cleared: (v: T) => boolean): T {
   const [shown, setShown] = useState(value), last = useRef(0), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mounted = useRef(true);
+  const clearedRef = useRef(cleared);
+  clearedRef.current = cleared;
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -229,7 +242,7 @@ function useThrottled<T>(value: T, ms: number, cleared: (v: T) => boolean): T {
   }, []);
   useEffect(() => {
     clearTimeout(timer.current);
-    if (cleared(value)) { setShown(value); return; }
+    if (clearedRef.current(value)) { last.current = 0; setShown(value); return; }
     const safeMs = Number.isFinite(ms) && ms >= 0 ? ms : 0;
     const wait = Math.max(0, last.current + safeMs - Date.now());
     timer.current = setTimeout(() => { last.current = Date.now(); if (mounted.current) setShown(value); }, wait);

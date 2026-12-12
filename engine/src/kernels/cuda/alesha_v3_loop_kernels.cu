@@ -34,10 +34,21 @@ constexpr unsigned int kWarpFullMask = 0xffffffffu;
 __device__ __forceinline__ float alesha_warp_sum_f32(float v) {
 #if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+#if defined(__GFX11__) || defined(__GFX12__) ||     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) ||     defined(__gfx1200__) || defined(__gfx1201__)
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
+#else
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (8 << 10) | 0x1F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (4 << 10) | 0x1F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (2 << 10) | 0x1F));
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), (1 << 10) | 0x1F));
+#endif
+    return v;
+#elif defined(__HIP_PLATFORM_AMD__)
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
     return v;
 #else
 #pragma unroll
@@ -222,7 +233,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_b(const float*
                                 float* __restrict__ delta) {
     __shared__ alignas(16) float s_mid[kRank];
     const int tid = threadIdx.x;
-    if (tid < kRank) s_mid[tid] = h_mid[tid];
+    for (int r = tid; r < kRank; r += kBlockThreads) s_mid[r] = h_mid[r];
     __syncthreads();
 
     const int i = blockIdx.x * kBlockThreads + tid;
@@ -254,7 +265,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_proj_b(const float*
 }
 
 // 4a. Fused per-stream HCWorkspaceEntry combine: grid=(4), block=(256)
-__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const float* __restrict__ a,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const float* a,
                                        const float* __restrict__ n_s,
                                        const float* __restrict__ delta,
                                        const float* __restrict__ g_state_base,
@@ -263,7 +274,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const
                                        const float* __restrict__ g_mix_base,
                                        const float* __restrict__ g_mix_pass_row,
                                        const float* __restrict__ g_mix_rem_row,
-                                       float* __restrict__ out,
+                                       float* out,
                                        int s_hat_rms_match,
                                        int delta_rms_match,
                                        float eps) {
@@ -306,10 +317,12 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const
             const int i = base + d;
             const float va = a[i];
             const float vs = n_s[i];
-            const float vd = delta[i];
             sa  = __fmaf_rn(va, va, sa);
             sns = __fmaf_rn(vs, vs, sns);
-            sd  = __fmaf_rn(vd, vd, sd);
+            if (delta_rms_match) {
+                const float vd = delta[i];
+                sd = __fmaf_rn(vd, vd, sd);
+            }
         }
     }
     const float inv_d = 1.0f / static_cast<float>(kHiddenDim);
@@ -375,7 +388,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_entry_combine(const
 }
 
 // 4b. Fused per-stream HCCrossPassMixer combine: grid=(4), block=(256)
-__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const float* __restrict__ x,
+__global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const float* x,
                                        const float* __restrict__ delta,
                                        const float* __restrict__ dk_base,
                                        const float* __restrict__ dk_pass_row,
@@ -383,7 +396,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const
                                        const float* __restrict__ gm_base,
                                        const float* __restrict__ gm_pass_row,
                                        const float* __restrict__ gm_rem_row,
-                                       float* __restrict__ out,
+                                       float* out,
                                        int delta_rms_match,
                                        float eps) {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -486,15 +499,31 @@ __global__ void __launch_bounds__(kBlockThreads, 4) k_alesha_mixer_combine(const
 struct ArenaCursor {
     uint8_t* ptr = nullptr;
     size_t used  = 0;
+    size_t cap   = 0;
+    bool overflow = false;
 
     float* take_f32(size_t count) {
+        if (overflow || count > (SIZE_MAX - 255u) / sizeof(float)) {
+            overflow = true;
+            return nullptr;
+        }
+        const size_t bytes = alesha_v3_align256(count * sizeof(float));
+        if (bytes > cap - used) {
+            overflow = true;
+            return nullptr;
+        }
         float* out = reinterpret_cast<float*>(ptr + used);
-        used += alesha_v3_align256(count * sizeof(float));
+        used += bytes;
         return out;
     }
 };
 
 bool copy_vec(const std::vector<float>& src, float* dst, cudaStream_t cs, std::string& err) {
+    if (dst == nullptr) {
+        err = "alesha_v3_gpu_upload: device arena overflow";
+        return false;
+    }
+    if (src.empty()) return true;
     const cudaError_t e = cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(float), cudaMemcpyHostToDevice, cs);
     if (e != cudaSuccess) {
         err = std::string("alesha_v3_gpu_upload: cudaMemcpyAsync failed: ") + cudaGetErrorString(e);
@@ -525,7 +554,11 @@ bool alesha_v3_gpu_upload(const AleshaV3Adapter& adapter,
     arena.base = device_base;
     arena.total_bytes = need;
 
-    ArenaCursor c{static_cast<uint8_t*>(device_base), 0};
+    auto fail_upload = [&]() -> bool {
+        arena = AleshaV3DeviceArena{};
+        return false;
+    };
+    ArenaCursor c{static_cast<uint8_t*>(device_base), 0, device_bytes, false};
     const auto& ew = adapter.entry();
 
     arena.entry_a       = c.take_f32(ew.entry_a.size());
@@ -539,16 +572,16 @@ bool alesha_v3_gpu_upload(const AleshaV3Adapter& adapter,
     arena.norm_a_weight = c.take_f32(ew.norm_a_weight.size());
     arena.norm_s_weight = c.take_f32(ew.norm_s_weight.size());
 
-    if (!copy_vec(ew.entry_a,       arena.entry_a,       cs, err)) return false;
-    if (!copy_vec(ew.entry_b,       arena.entry_b,       cs, err)) return false;
-    if (!copy_vec(ew.g_mix_base,    arena.g_mix_base,    cs, err)) return false;
-    if (!copy_vec(ew.g_mix_pass,    arena.g_mix_pass,    cs, err)) return false;
-    if (!copy_vec(ew.g_mix_rem,     arena.g_mix_rem,     cs, err)) return false;
-    if (!copy_vec(ew.g_state_base,  arena.g_state_base,  cs, err)) return false;
-    if (!copy_vec(ew.g_state_pass,  arena.g_state_pass,  cs, err)) return false;
-    if (!copy_vec(ew.g_state_rem,   arena.g_state_rem,   cs, err)) return false;
-    if (!copy_vec(ew.norm_a_weight, arena.norm_a_weight, cs, err)) return false;
-    if (!copy_vec(ew.norm_s_weight, arena.norm_s_weight, cs, err)) return false;
+    if (!copy_vec(ew.entry_a,       arena.entry_a,       cs, err)) return fail_upload();
+    if (!copy_vec(ew.entry_b,       arena.entry_b,       cs, err)) return fail_upload();
+    if (!copy_vec(ew.g_mix_base,    arena.g_mix_base,    cs, err)) return fail_upload();
+    if (!copy_vec(ew.g_mix_pass,    arena.g_mix_pass,    cs, err)) return fail_upload();
+    if (!copy_vec(ew.g_mix_rem,     arena.g_mix_rem,     cs, err)) return fail_upload();
+    if (!copy_vec(ew.g_state_base,  arena.g_state_base,  cs, err)) return fail_upload();
+    if (!copy_vec(ew.g_state_pass,  arena.g_state_pass,  cs, err)) return fail_upload();
+    if (!copy_vec(ew.g_state_rem,   arena.g_state_rem,   cs, err)) return fail_upload();
+    if (!copy_vec(ew.norm_a_weight, arena.norm_a_weight, cs, err)) return fail_upload();
+    if (!copy_vec(ew.norm_s_weight, arena.norm_s_weight, cs, err)) return fail_upload();
 
     for (int m = 0; m < kNumMixers; ++m) {
         const auto& mw = adapter.mixer(m);
@@ -563,15 +596,15 @@ bool alesha_v3_gpu_upload(const AleshaV3Adapter& adapter,
         dm.mix_b       = c.take_f32(mw.mix_b.size());
         dm.norm_weight = c.take_f32(mw.norm_weight.size());
 
-        if (!copy_vec(mw.delta_kappa, dm.delta_kappa, cs, err)) return false;
-        if (!copy_vec(mw.dkappa_pass, dm.dkappa_pass, cs, err)) return false;
-        if (!copy_vec(mw.dkappa_rem,  dm.dkappa_rem,  cs, err)) return false;
-        if (!copy_vec(mw.gamma,       dm.gamma,       cs, err)) return false;
-        if (!copy_vec(mw.gamma_pass,  dm.gamma_pass,  cs, err)) return false;
-        if (!copy_vec(mw.gamma_rem,   dm.gamma_rem,   cs, err)) return false;
-        if (!copy_vec(mw.mix_a,       dm.mix_a,       cs, err)) return false;
-        if (!copy_vec(mw.mix_b,       dm.mix_b,       cs, err)) return false;
-        if (!copy_vec(mw.norm_weight, dm.norm_weight, cs, err)) return false;
+        if (!copy_vec(mw.delta_kappa, dm.delta_kappa, cs, err)) return fail_upload();
+        if (!copy_vec(mw.dkappa_pass, dm.dkappa_pass, cs, err)) return fail_upload();
+        if (!copy_vec(mw.dkappa_rem,  dm.dkappa_rem,  cs, err)) return fail_upload();
+        if (!copy_vec(mw.gamma,       dm.gamma,       cs, err)) return fail_upload();
+        if (!copy_vec(mw.gamma_pass,  dm.gamma_pass,  cs, err)) return fail_upload();
+        if (!copy_vec(mw.gamma_rem,   dm.gamma_rem,   cs, err)) return fail_upload();
+        if (!copy_vec(mw.mix_a,       dm.mix_a,       cs, err)) return fail_upload();
+        if (!copy_vec(mw.mix_b,       dm.mix_b,       cs, err)) return fail_upload();
+        if (!copy_vec(mw.norm_weight, dm.norm_weight, cs, err)) return fail_upload();
     }
 
     arena.a_prelude = c.take_f32(kStateDim);
@@ -579,6 +612,10 @@ bool alesha_v3_gpu_upload(const AleshaV3Adapter& adapter,
     arena.ns_na     = c.take_f32(kEntryInDim);
     arena.h_mid     = c.take_f32(kRank);
     arena.delta     = c.take_f32(kStateDim);
+    if (c.overflow) {
+        err = "alesha_v3_gpu_upload: device arena scratch overflow";
+        return fail_upload();
+    }
     return true;
 }
 
@@ -597,6 +634,10 @@ bool alesha_v3_gpu_workspace_entry(const AleshaV3DeviceArena& arena,
     }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const PassSlot sl = compute_pass_slot(pass_idx, total_passes, cfg.max_trained_slot());
+    if (sl.p_eff < 0 || sl.p_eff >= kMaxExtraPasses || sl.r_eff < 0 || sl.r_eff >= kMaxExtraPasses) {
+        err = "alesha_v3_gpu_workspace_entry: pass slot out of range";
+        return false;
+    }
 
     float* d_ns = arena.ns_na;
     float* d_na = arena.ns_na + kStateDim;
@@ -604,7 +645,7 @@ bool alesha_v3_gpu_workspace_entry(const AleshaV3DeviceArena& arena,
     k_alesha_gnorm<<<kNumStreams, kBlockThreads, 0, cs>>>(d_s_prev,    arena.norm_s_weight, d_ns, kRmsEps);
     k_alesha_gnorm<<<kNumStreams, kBlockThreads, 0, cs>>>(d_a_prelude, arena.norm_a_weight, d_na, kRmsEps);
     k_alesha_proj_a<<<kRank, kBlockThreads, 0, cs>>>(arena.ns_na, arena.entry_a, arena.h_mid, kEntryInDim);
-    k_alesha_proj_b<<<kStateDim / kBlockThreads, kBlockThreads, 0, cs>>>(arena.h_mid, arena.entry_b, arena.delta);
+    k_alesha_proj_b<<<(kStateDim + kBlockThreads - 1) / kBlockThreads, kBlockThreads, 0, cs>>>(arena.h_mid, arena.entry_b, arena.delta);
     k_alesha_entry_combine<<<kNumStreams, kBlockThreads, 0, cs>>>(
         d_a_prelude, d_ns, arena.delta,
         arena.g_state_base,
@@ -644,11 +685,15 @@ bool alesha_v3_gpu_cross_pass_mixer(const AleshaV3DeviceArena& arena,
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const auto& dm = arena.mixers[mixer_idx];
     const PassSlot sl = compute_pass_slot(pass_idx, total_passes, cfg.max_trained_slot());
+    if (sl.p_eff < 0 || sl.p_eff >= kMaxExtraPasses || sl.r_eff < 0 || sl.r_eff >= kMaxExtraPasses) {
+        err = "alesha_v3_gpu_cross_pass_mixer: pass slot out of range";
+        return false;
+    }
 
     float* d_u = arena.ns_na;
     k_alesha_gnorm<<<kNumStreams, kBlockThreads, 0, cs>>>(d_m_prev, dm.norm_weight, d_u, kRmsEps);
     k_alesha_proj_a<<<kRank, kBlockThreads, 0, cs>>>(d_u, dm.mix_a, arena.h_mid, kStateDim);
-    k_alesha_proj_b<<<kStateDim / kBlockThreads, kBlockThreads, 0, cs>>>(arena.h_mid, dm.mix_b, arena.delta);
+    k_alesha_proj_b<<<(kStateDim + kBlockThreads - 1) / kBlockThreads, kBlockThreads, 0, cs>>>(arena.h_mid, dm.mix_b, arena.delta);
     k_alesha_mixer_combine<<<kNumStreams, kBlockThreads, 0, cs>>>(
         d_x_R, arena.delta,
         dm.delta_kappa,

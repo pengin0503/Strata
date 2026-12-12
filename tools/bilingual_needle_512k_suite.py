@@ -13,8 +13,10 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import os
 import random
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -124,13 +126,12 @@ class VerificationResult:
 
 def estimate_bilingual_tokens(text: str) -> int:
     """Fast deterministic BPE-like token estimator for bilingual JP/EN text."""
-    ascii_chars = 0
-    non_ascii_chars = 0
-    for ch in text:
-        if ord(ch) < 128:
-            ascii_chars += 1
-        else:
-            non_ascii_chars += 1
+    if text.isascii():
+        ascii_chars = len(text)
+        non_ascii_chars = 0
+    else:
+        ascii_chars = len(text.encode("ascii", "ignore"))
+        non_ascii_chars = len(text) - ascii_chars
     # ~4 ASCII chars per token; ~1.5 CJK chars per token (Qwen BPE approximation)
     return max(1, (ascii_chars + 3) // 4 + (non_ascii_chars * 2 + 2) // 3)
 
@@ -347,10 +348,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(bundle.prompt, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{args.output.name}.", suffix=".tmp", dir=str(args.output.parent)
+            )
+            tmp_path = Path(tmp_name)
+            fd_owned = True
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+                fd_owned = False
+                with fh:
+                    fh.write(bundle.prompt)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, args.output)
+            except BaseException:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
         if args.verify_file is not None:
-            response_text = args.verify_file.read_text(encoding="utf-8")
+            response_text = args.verify_file.read_text(encoding="utf-8", errors="replace")
         else:
             response_text = build_oracle_response(bundle.needles)
     except OSError as exc:

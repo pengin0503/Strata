@@ -100,28 +100,28 @@ __global__ void __launch_bounds__(256) mla_prep_kernel(float* __restrict__ q, co
         __shared__ float rv[512], rsc[16];
         const int n = emul_lat == 8 ? 128 : 512, bs = emul_lat == 10 ? 128 : 32;
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] = cr[i] * r * ln[i];
-        __syncthreads();
+        l32_lds_barrier();
         for (int pass = 0; pass < 2; ++pass) {
             for (int h = 1; h < n; h <<= 1) {   // fast Walsh-Hadamard transform, in place, 256 butterflies per stage
                 const int p = threadIdx.x, b = p / (n / 2), q = p % (n / 2), i = b * n + (q / h) * 2 * h + (q % h), j = i + h;
                 if (p < kv_lora / 2) { const float u = rv[i], v = rv[j]; rv[i] = u + v; rv[j] = u - v; }
-                __syncthreads();
+                l32_lds_barrier();
             }
             const float nrm = rsqrtf(static_cast<float>(n));
             for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) rv[i] *= nrm;
-            __syncthreads();
+            l32_lds_barrier();
             if (pass == 0) {   // quantise in the rotated domain: blocks of bs, fp16 scale amax / 127
                 if (threadIdx.x < kv_lora / bs) {
                     float am = 0.0f;
                     for (int k = 0; k < bs; ++k) am = fmaxf(am, fabsf(rv[threadIdx.x * bs + k]));
                     rsc[threadIdx.x] = __half2float(__float2half_rn(am / 127.0f));
                 }
-                __syncthreads();
+                l32_lds_barrier();
                 for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) {
                     const float d = rsc[i / bs];
                     rv[i] = d > 0.0f ? fminf(fmaxf(rintf(rv[i] / d), -127.0f), 127.0f) * d : 0.0f;
                 }
-                __syncthreads();
+                l32_lds_barrier();
             }
         }
         for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) static_cast<float*>(cache)[cl + i] = rv[i];
@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(128) mla_qabs_kernel(const float* __restrict__
     } else {
         for (int d = threadIdx.x; d < nope; d += blockDim.x) qs[d] = q[static_cast<size_t>(th) * (nope + rope) + d];
     }
-    __syncthreads();
+    l32_lds_barrier();
     const int k = blockIdx.y * blockDim.x + threadIdx.x;   // one output column per thread, the columns of a head split over blockIdx.y
     if (k < kv_lora) {
         float acc = 0.0f;
@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(kAttBlk) mla_attn_kernel(const float* __restri
         for (int k = threadIdx.x; k < kv_lora; k += blockDim.x) qa[k] = qabs[static_cast<size_t>(th) * kv_lora + k];
         for (int i = threadIdx.x; i < rope; i += blockDim.x) qp[i] = q[static_cast<size_t>(th) * (nope + rope) + nope + i];
     }
-    __syncthreads();
+    l32_lds_barrier();
     constexpr int kMaxAcc = 2;  // kv_lora <= 512
     float acc[kMaxAcc] = {0.0f, 0.0f};
     float m = -FLT_MAX, l = 0.0f;
@@ -280,12 +280,12 @@ __global__ void __launch_bounds__(kAttBlk) mla_attn_kernel(const float* __restri
                 acc[r] += a;
             }
         }
-        if (j0 + kAttBlk < L) __syncthreads();
+        if (j0 + kAttBlk < L) l32_lds_barrier();
     }
 #pragma unroll
     for (int r = 0; r < kMaxAcc; ++r) {
         const int k = threadIdx.x + r * kAttBlk;
-        if (k < kv_lora) ctx[static_cast<size_t>(th) * kv_lora + k] = acc[r] / l;
+        if (k < kv_lora) ctx[static_cast<size_t>(th) * kv_lora + k] = l > 0.0f ? (acc[r] / l) : 0.0f;
     }
 }
 
@@ -303,7 +303,7 @@ __global__ void __launch_bounds__(128) mla_out_kernel(const float* __restrict__ 
     } else {
         for (int k = threadIdx.x; k < kv_lora; k += blockDim.x) cs[k] = ctx[static_cast<size_t>(th) * kv_lora + k];
     }
-    __syncthreads();
+    l32_lds_barrier();
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const float g = sigmoidf(gate[th]);
     for (int v = v0 + w; v < v1; v += nw) {
@@ -340,6 +340,7 @@ __global__ void __launch_bounds__(128) mla_out_kernel(const float* __restrict__ 
 // the group scores in parallel (a warp per group), the selected groups' experts compacted, and the top-n by RANK (an expert's rank = how many candidates beat it) instead of n argmax rounds.
 __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict__ logits, const float* __restrict__ add_bias, const float* __restrict__ sel_bias, int E, int n_group, int topk_group,
                                                         int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
+    if (E <= 0 || n_group <= 0 || n_group > 16 || E < n_group || (E % n_group) != 0 || topk_group <= 0 || topk_group > n_group || top_n <= 0 || top_n > 64) return;
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nwarp = blockDim.x >> 5;
     extern __shared__ float sh[];
     float* sig = sh;                    // [E]
@@ -366,25 +367,27 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
         warp_top2(m1, m2);
         if (lane == 0) gscore[g] = m1 + m2;
     }
-    __syncthreads();
+    l32_lds_barrier();
     if (tid == 0) {
         for (int g = 0; g < n_group; ++g) gkeep[g] = 0;
         for (int k = 0; k < topk_group; ++k) {
             int best = -1;
             for (int g = 0; g < n_group; ++g)
                 if (!gkeep[g] && (best < 0 || gscore[g] > gscore[best])) best = g;
+            if (best < 0) best = 0;
             gkeep[best] = 1;
             glist[k] = best;
         }
     }
-    __syncthreads();
+    if (tid < top_n) chosen[tid] = 0;
+    l32_lds_barrier();
     const int ncand = topk_group * per;
     for (int c = tid; c < ncand; c += blockDim.x) {
         const int e = glist[c / per] * per + c % per;
         eid[c] = e;
         scc[c] = sc[e];
     }
-    __syncthreads();
+    l32_lds_barrier();
     for (int c = tid; c < ncand; c += blockDim.x) {
         const float v = scc[c];
         const int e = eid[c];
@@ -392,7 +395,7 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
         for (int f = 0; f < ncand; ++f) r += (scc[f] > v || (scc[f] == v && eid[f] < e)) ? 1 : 0;
         if (r < top_n) chosen[r] = e;
     }
-    __syncthreads();
+    l32_lds_barrier();
     if (tid < top_n) out_idx[static_cast<size_t>(t) * top_n + tid] = chosen[tid];
     if (do_w && tid < top_n) {
         float tot = 0.0f;
@@ -406,7 +409,11 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
 //   * every block redoes the (tiny) rmsnorm with the identical code (256 threads, same reduction order) into shared memory; block 0 writes `cur` for the experts;
 //   * 8 rows of the gate matrix per block, one warp per row, all 20 weight float4 of a lane loaded up front (memory-level parallelism) and summed in the same order as gemv_f32_kernel;
 //   * the last block to finish (atomic counter, self-resetting) routes: group scores, top groups, top-8 by warp argmax rounds, weights.
+#if defined(__CUDA_ARCH__)
+#define L32_LDCG(p) __ldcg(p)                                       // CUDA (sm_86+): L2-coherent ld.global.cg after __threadfence()
+#else
 #define L32_LDCG(p) (*reinterpret_cast<const volatile float*>(p))   // RX 7800 XT (HIP): L2-coherent read after __threadfence()
+#endif
 constexpr int RF_D = 2560, RF_E = 512, RF_KV = RF_D / 128;
 __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const float* __restrict__ gamma, float eps, float* cur, const float* __restrict__ gate_w,
                                                            const float* __restrict__ sel_bias, float* rlog, unsigned int* counter, int topk_group, float scale, int* out_idx,
@@ -479,7 +486,7 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
     __threadfence();
     // ---- the last block routes (alflb_kernel's arithmetic)
     for (int e = tid; e < RF_E; e += 256) {
-        const float z = L32_LDCG(rlog + e) + 0.0f;
+        const float z = L32_LDCG(rlog + e);
         sig[e] = sigmoidf(z);
         sc[e] = sig[e] + sel_bias[e];
     }
@@ -496,10 +503,11 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
     __syncthreads();
     if (tid == 0) {
         int mask = 0;
-        for (int k = 0; k < topk_group; ++k) {
+        for (int k = 0; k < topk_group && k < 8; ++k) {
             int best = -1;
             for (int g = 0; g < 8; ++g)
                 if (!((mask >> g) & 1) && (best < 0 || gscore[g] > gscore[best])) best = g;
+            if (best < 0) break;
             mask |= 1 << best;
         }
         keep_mask = mask;
@@ -533,6 +541,8 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
             const int ij = warp_bcast_i32(id, j);
             rank += (vj > v || (vj == v && ij < id)) ? 1 : 0;
         }
+        if (lane < 8) chosen[lane] = 0;
+        __syncwarp();
         if (rank < 8) chosen[rank] = id;
         __syncwarp();
         float tot = 0.0f;
@@ -548,6 +558,7 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
 
 __global__ void __launch_bounds__(32) alflb_kernel(const float* __restrict__ logits, const float* __restrict__ add_bias, const float* __restrict__ sel_bias, int E, int n_group, int topk_group,
                              int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
+    if (E <= 0 || n_group <= 0 || n_group > 16 || E < n_group || (E % n_group) != 0 || topk_group <= 0 || topk_group > n_group || top_n <= 0 || top_n > 64) return;
     const int t = blockIdx.x, lane = threadIdx.x;
     extern __shared__ float sh[];
     float* sig = sh;
@@ -580,6 +591,7 @@ __global__ void __launch_bounds__(32) alflb_kernel(const float* __restrict__ log
             int best = -1;
             for (int g = 0; g < n_group; ++g)
                 if (!gkeep[g] && (best < 0 || gscore[g] > gscore[best])) best = g;
+            if (best < 0) break;
             gkeep[best] = 1;
         }
     }

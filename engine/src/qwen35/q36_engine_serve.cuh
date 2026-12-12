@@ -46,11 +46,9 @@ struct Serve {
     int read_windows = 1;
 
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
-        static const int env_rw = [] {
-            const char* v = std::getenv("STRATA_Q36_READ_WINDOWS");
-            return v ? std::max(0, std::min(64, std::atoi(v))) : -1;
-        }();
-        if (env_rw >= 0) read_windows = env_rw;
+        if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) {
+            read_windows = std::max(0, std::min(64, std::atoi(v)));
+        }
         if (E.m) lg.reserve((size_t) E.m->g.n_vocab);
     }
 
@@ -82,7 +80,8 @@ struct Serve {
         // Zero per-step heap allocations: E.n_sess <= Engine::kVerify (8)
         int act[Engine::kVerify];
         int S = 0;
-        for (int b = 0; b < E.n_sess; ++b)
+        const int n_slots = std::min(E.n_sess, (int) slots.size());
+        for (int b = 0; b < n_slots && S < Engine::kVerify; ++b)
             if (slots[(size_t) b].active) act[S++] = b;
         if (S == 0) return;
         // who verifies a proposal this window: the greedy slots in turn, as many as fit beside one row per slot
@@ -257,7 +256,8 @@ struct Serve {
     void window_plain() {
         Engine::Row rows[Engine::kVerify];
         int n_rows = 0;
-        for (int b = 0; b < E.n_sess; ++b)
+        const int n_slots = std::min(E.n_sess, (int) slots.size());
+        for (int b = 0; b < n_slots && n_rows < Engine::kVerify; ++b)
             if (slots[(size_t) b].active) rows[n_rows++] = {b, slots[(size_t) b].x};
         if (n_rows == 0) return;
         E.step_rows(rows, n_rows);
@@ -362,7 +362,7 @@ struct Serve {
     void request(const std::string& line) {
         const bool adm = line[0] == 'B';
         const bool geni = line.rfind(adm ? "BGENI " : "GENI ", 0) == 0;
-        if (!adm && !geni && line.rfind("GEN ", 0) != 0) {
+        if ((adm && !geni && line.rfind("BGEN ", 0) != 0) || (!adm && !geni && line.rfind("GEN ", 0) != 0)) {
             std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
             std::fflush(stdout);
             return;
@@ -370,11 +370,12 @@ struct Serve {
         char* p = const_cast<char*>(line.c_str()) + (adm ? (geni ? 6 : 5) : (geni ? 5 : 4));
         int slot = -1;
         if (adm) {
+            const char* slot_start = p;
             char* e1 = nullptr;
             const long b = std::strtol(p, &e1, 10);
             p = e1;
             slot = (int) b;
-            if (e1 == line.c_str() || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
+            if (e1 == slot_start || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
                 std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
                 std::fflush(stdout);
                 return;
@@ -439,7 +440,7 @@ struct Serve {
             std::fflush(stdout);
             return;
         }
-        if ((int64_t) ids.size() + max_new > E.ctx) {
+        if (E.ctx <= 0 || ids.size() > (size_t) E.ctx || max_new > (long long) E.ctx - (long long) ids.size()) {
             std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, E.ctx);
             std::fflush(stdout);
             return;
@@ -455,6 +456,11 @@ struct Serve {
         stop.store(false);
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
+        if (s < 0 || s >= (int) E.sess.size()) {
+            std::printf("ERR no free session\n");
+            std::fflush(stdout);
+            return;
+        }
         Engine::Sess& ss = E.sess[(size_t) s];
         size_t reuse = resume_len(ss, ids, ir.imgs);
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
@@ -533,7 +539,7 @@ struct Serve {
         std::mt19937_64 rng(smp.seed);
         // #4590: the penalties count the reply's tokens (and the fed-back last prompt token), not the prompt; STRATA_PENALTY_PROMPT=1
         // restores the old window.  `ids` is the request's full prompt whether or not the session was resumed.
-        static const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+        const bool pen_prompt = strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
         std::vector<int32_t> hist = strata::qwen35::penalty_history_start(ids, pen_prompt);
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
@@ -630,7 +636,8 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const int a_raw = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const int a = std::max(0, std::min(a_raw, std::min((int) drafts.size(), 15)));
                 offered += E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of

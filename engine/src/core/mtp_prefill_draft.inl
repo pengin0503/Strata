@@ -424,6 +424,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
     const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (strata::core::sota_mtp_hook_active()) {
+        strata::core::SotaMtpDraftStepInput sota_in{};
+        sota_in.window_tokens = T; sota_in.accepted_row = a; sota_in.max_draft_steps = max_steps;
+        sota_in.root_token_id = (tokens != nullptr && a >= 0 && a < T) ? tokens[a] : -1;
+        sota_in.ple_hidden_dim = (do_ple && g_ != nullptr && g_->n_embd > 0) ? static_cast<std::uint64_t>(g_->n_embd) : 0u;
+        sota_in.ple_ready = do_ple;
+        sota_in.active_tokens = (tokens != nullptr && T > 0) ? tokens : nullptr;
+        sota_in.active_token_count = (tokens != nullptr && T > 0) ? static_cast<std::size_t>(T) : 0u;
+        const auto sota_plan = strata::core::sota_mtp_plan_draft_step(sota_in);
+        strata::core::sota_mtp_emit_telemetry_once(sota_plan, "mtp_draft");
+    }
+#endif
     int32_t ple_prev[2] = {do_ple ? pss->ple_prev[0] : 0, do_ple ? pss->ple_prev[1] : 0};
     const bool dth = g_dt.on;
     auto hms = [](Clock::time_point a0) { return std::chrono::duration<double, std::milli>(Clock::now() - a0).count(); };

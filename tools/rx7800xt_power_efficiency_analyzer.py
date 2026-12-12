@@ -130,9 +130,9 @@ class TelemetrySample:
     @property
     def gpu_effective_w(self) -> float:
         """Primary GPU power draw for energy/cost integration (prefers TBP, else PPT)."""
-        if self.tbp_w is not None and self.tbp_w > 0:
+        if self.tbp_w is not None and math.isfinite(self.tbp_w) and self.tbp_w > 0:
             return self.tbp_w
-        if self.ppt_w is not None and self.ppt_w > 0:
+        if self.ppt_w is not None and math.isfinite(self.ppt_w) and self.ppt_w > 0:
             return self.ppt_w
         return 0.0
 
@@ -186,24 +186,40 @@ def resolve_rocm_path(env: Optional[Dict[str, str]] = None) -> Path:
         return Path(raw)
     opt_dir = Path("/opt")
     if opt_dir.is_dir():
-        rocm102 = sorted(opt_dir.glob("rocm-10.2*"), reverse=True)
+        try:
+            rocm102 = sorted(opt_dir.glob("rocm-10.2*"), reverse=True)
+        except OSError:
+            rocm102 = []
         for cand in rocm102:
             if cand.is_dir():
                 return cand
     return Path("/opt/rocm")
 
 
+_FLOAT_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
+_HWINFO_UNIT_SUFFIX_RE = re.compile(r"\s*\[[^\]]*\]\s*$")
+_HWINFO_UNIT_RE = re.compile(r"\[([^\]]*)\]")
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, path)
-    except Exception:
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -222,7 +238,7 @@ def _parse_float(raw: Any) -> Optional[float]:
     s = str(raw).strip()
     if not s or s.upper() in ("N/A", "NA", "NONE", "NULL", "-", "NAN", "INF", "-INF", "+INF"):
         return None
-    m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
+    m = _FLOAT_RE.search(s)
     if not m:
         return None
     f = float(m.group(0))
@@ -340,13 +356,14 @@ def parse_hwinfo_csv(
 
     reader = csv.DictReader(text.splitlines())
     cols = reader.fieldnames or []
+    parsed_cols = [
+        (col, _HWINFO_UNIT_SUFFIX_RE.sub("", col).strip(), um.group(1) if (um := _HWINFO_UNIT_RE.search(col)) else "")
+        for col in cols
+    ]
     col_map: Dict[str, Tuple[str, str]] = {}
     for key, pats in HWINFO_METRIC_PATTERNS.items():
         for pat in pats:
-            for col in cols:
-                lbl = re.sub(r"\s*\[[^\]]*\]\s*$", "", col).strip()
-                um = re.search(r"\[([^\]]*)\]", col)
-                unit = um.group(1) if um else ""
+            for col, lbl, unit in parsed_cols:
                 if pat.search(lbl):
                     col_map[key] = (col, unit)
                     break
@@ -499,7 +516,9 @@ def parse_rocm_telemetry_jsonl(
                 tbp_w=tbp_w,
                 voltage_mv=_normalize_voltage_mv(voltage_raw, voltage_hint),
                 temp_edge_c=_parse_float(rec.get("temp_edge_c")),
-                temp_hotspot_c=_parse_float(rec.get("temp_junction_c") or rec.get("temp_hotspot_c")),
+                temp_hotspot_c=_parse_float(
+                    rec["temp_junction_c"] if rec.get("temp_junction_c") is not None else rec.get("temp_hotspot_c")
+                ),
                 temp_mem_c=_parse_float(rec.get("temp_mem_c")),
                 sclk_mhz=_parse_float(rec.get("sclk_mhz")),
                 mclk_mhz=_parse_float(rec.get("mclk_mhz")),
@@ -508,7 +527,9 @@ def parse_rocm_telemetry_jsonl(
                 cpu_pkg_w=_parse_float(rec.get("cpu_pkg_w")),
                 swap_used_mib=_parse_float(rec.get("swap_used_mib")),
                 zero_ssd_ok=_parse_bool(rec.get("zero_ssd_ok")),
-                thermal_throttling=_parse_bool(rec.get("thermal_throttling") or rec.get("throttled")),
+                thermal_throttling=_parse_bool(
+                    rec["thermal_throttling"] if rec.get("thermal_throttling") is not None else rec.get("throttled")
+                ),
             )
         )
     return samples
@@ -550,7 +571,8 @@ def _select_rocm_smi_dgpu(snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _parse_rocm_smi_snapshot(snapshot: Dict[str, Any], default_ts: float) -> Optional[TelemetrySample]:
-    ts = _parse_iso_timestamp(snapshot.get("timestamp") or snapshot.get("t_s"))
+    raw_ts = snapshot["timestamp"] if snapshot.get("timestamp") is not None else snapshot.get("t_s")
+    ts = _parse_iso_timestamp(raw_ts)
     if ts is None:
         ts = default_ts
 
@@ -622,6 +644,8 @@ def parse_rocm_smi_json(
     end_epoch: Optional[float] = None,
 ) -> List[TelemetrySample]:
     """Parse Linux rocm-smi --json (single snapshot, JSON array, or JSONL stream)."""
+    if not (math.isfinite(sample_interval_s) and sample_interval_s > 0.0):
+        raise ValueError(f"sample_interval_s must be finite and > 0, got {sample_interval_s}")
     text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
     if not text:
         return []
@@ -771,9 +795,9 @@ def evaluate_thermal_alerts(
                 )
             )
 
-    hotspots = [s.temp_hotspot_c for s in samples if s.temp_hotspot_c is not None]
-    edges = [s.temp_edge_c for s in samples if s.temp_edge_c is not None]
-    mems = [s.temp_mem_c for s in samples if s.temp_mem_c is not None]
+    hotspots = [s.temp_hotspot_c for s in samples if s.temp_hotspot_c is not None and math.isfinite(s.temp_hotspot_c)]
+    edges = [s.temp_edge_c for s in samples if s.temp_edge_c is not None and math.isfinite(s.temp_edge_c)]
+    mems = [s.temp_mem_c for s in samples if s.temp_mem_c is not None and math.isfinite(s.temp_mem_c)]
 
     _check_temp("temp_hotspot_c", hotspots, cfg.temp_hotspot_warn_c, cfg.temp_hotspot_throttle_c, "HOTSPOT")
     _check_temp("temp_edge_c", edges, cfg.temp_edge_warn_c, cfg.temp_edge_throttle_c, "EDGE")
@@ -802,10 +826,12 @@ def analyze_samples(
     tokens: Optional[int] = None,
     tok_per_s: Optional[float] = None,
     duration_s: Optional[float] = None,
-    cfg: AnalyzerConfig = AnalyzerConfig(),
+    cfg: Optional[AnalyzerConfig] = None,
     source_label: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute tok/W, JPY per 1M tokens, PPT <= 212W, voltage <= 1050 mV, and thermal alerts."""
+    if cfg is None:
+        cfg = AnalyzerConfig()
     if not samples:
         raise ValueError("Cannot analyze empty telemetry sample list.")
     if not math.isfinite(cfg.psu_efficiency) or cfg.psu_efficiency <= 0.0:
@@ -847,7 +873,7 @@ def analyze_samples(
         eff_tok_per_s = None
 
     def sys_ac_w(s: TelemetrySample) -> float:
-        cpu_w = s.cpu_pkg_w if (s.cpu_pkg_w is not None and s.cpu_pkg_w > 0) else cfg.default_cpu_pkg_w
+        cpu_w = s.cpu_pkg_w if (s.cpu_pkg_w is not None and math.isfinite(s.cpu_pkg_w) and s.cpu_pkg_w > 0) else cfg.default_cpu_pkg_w
         return (s.gpu_effective_w + cpu_w + cfg.sys_base_w) / cfg.psu_efficiency
 
     gpu_power_vals = [s.gpu_effective_w for s in ordered if s.gpu_effective_w > 0]
@@ -889,7 +915,7 @@ def analyze_samples(
             sys_ac_jpy_per_1m_tok = sys_ac_kwh_per_1m_tok * cfg.jpy_per_kwh
 
     # PPT <= 212W compliance
-    ppt_vals = [s.ppt_or_power_w for s in ordered if s.ppt_or_power_w is not None]
+    ppt_vals = [s.ppt_or_power_w for s in ordered if s.ppt_or_power_w is not None and math.isfinite(s.ppt_or_power_w)]
     if ppt_vals:
         ppt_max = max(ppt_vals)
         ppt_avg = statistics.mean(ppt_vals)
@@ -919,7 +945,7 @@ def analyze_samples(
         }
 
     # Voltage <= 1050 mV cap check
-    volt_vals = [s.voltage_mv for s in ordered if s.voltage_mv is not None]
+    volt_vals = [s.voltage_mv for s in ordered if s.voltage_mv is not None and math.isfinite(s.voltage_mv)]
     if volt_vals:
         v_max = max(volt_vals)
         v_avg = statistics.mean(volt_vals)

@@ -11,6 +11,7 @@
 
 #include <immintrin.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -96,10 +97,8 @@ inline void row_bp_acc(const uint8_t* row, const ActQ* const* a, int npairs, __m
     const __m256i didx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
     for (int p = 0; p < npairs; ++p) {
         const uint8_t* blk = row + (size_t) p * 36;
-        if (p + 8 < npairs) {
-            _mm_prefetch((const char*) (blk + 288), _MM_HINT_T0);
-            _mm_prefetch((const char*) (blk + 576), _MM_HINT_T1);
-        }
+        if (p + 8 < npairs) _mm_prefetch((const char*) (blk + 288), _MM_HINT_T0);
+        if (p + 16 < npairs) _mm_prefetch((const char*) (blk + 576), _MM_HINT_T1);
         uint16_t d0, d1;
         std::memcpy(&d0, blk, 2);
         std::memcpy(&d1, blk + 18, 2);
@@ -119,8 +118,8 @@ inline void row_bp_acc(const uint8_t* row, const ActQ* const* a, int npairs, __m
             s = _mm256_add_epi16(s, _mm256_maddubs_epi16(c2, _mm256_load_si256((const __m256i*) (q + 64))));
             s = _mm256_add_epi16(s, _mm256_maddubs_epi16(c3, _mm256_load_si256((const __m256i*) (q + 96))));
             const __m256i i32 = _mm256_sub_epi32(_mm256_madd_epi16(s, ones),
-                                                 _mm256_load_si256((const __m256i*) (a[t]->psum + p * 8)));
-            const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(i32), _mm256_load_ps(a[t]->pscale + p * 8));
+                                                 _mm256_load_si256((const __m256i*) (a[t]->psum + (size_t) p * 8)));
+            const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(i32), _mm256_load_ps(a[t]->pscale + (size_t) p * 8));
             acc[t] = _mm256_fmadd_ps(dp, v, acc[t]);
         }
     }
@@ -135,10 +134,8 @@ inline void row_bp_acc_zen5(const uint8_t* row, const ActQ* const* a, int npairs
     const __m256i didx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
     for (int p = 0; p < npairs; ++p) {
         const uint8_t* blk = row + (size_t) p * 36;
-        if (p + 8 < npairs) {
-            _mm_prefetch((const char*) (blk + 288), _MM_HINT_T0);
-            _mm_prefetch((const char*) (blk + 576), _MM_HINT_T1);
-        }
+        if (p + 8 < npairs) _mm_prefetch((const char*) (blk + 288), _MM_HINT_T0);
+        if (p + 16 < npairs) _mm_prefetch((const char*) (blk + 576), _MM_HINT_T1);
         uint16_t d0, d1;
         std::memcpy(&d0, blk, 2);
         std::memcpy(&d1, blk + 18, 2);
@@ -158,11 +155,81 @@ inline void row_bp_acc_zen5(const uint8_t* row, const ActQ* const* a, int npairs
             s0 = _mm256_dpbusd_epi32(s0, c2, _mm256_load_si256((const __m256i*) (q + 64)));
             s1 = _mm256_dpbusd_epi32(s1, c3, _mm256_load_si256((const __m256i*) (q + 96)));
             const __m256i i32 = _mm256_sub_epi32(_mm256_add_epi32(s0, s1),
-                                                 _mm256_load_si256((const __m256i*) (a[t]->psum + p * 8)));
-            const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(i32), _mm256_load_ps(a[t]->pscale + p * 8));
+                                                 _mm256_load_si256((const __m256i*) (a[t]->psum + (size_t) p * 8)));
+            const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(i32), _mm256_load_ps(a[t]->pscale + (size_t) p * 8));
             acc[t] = _mm256_fmadd_ps(dp, v, acc[t]);
         }
     }
+}
+
+// Zen 5 4-row fused bit-plane accumulator: loads each token's activations once per block-pair across 4 rows
+// (exploiting AVX-512's 32 YMM registers; bit-exact per-row accumulation order).
+template <int NT> STRATA_Q2_ZEN5_FN
+inline void row4_bp_acc_zen5(const uint8_t* w, size_t row_bytes, const ActQ* const* a, int npairs, __m256 acc[4][NT]) {
+    for (int k = 0; k < 4; ++k)
+        for (int t = 0; t < NT; ++t) acc[k][t] = _mm256_setzero_ps();
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i didx = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+    const uint8_t* r0 = w;
+    const uint8_t* r1 = w + row_bytes;
+    const uint8_t* r2 = w + 2 * row_bytes;
+    const uint8_t* r3 = w + 3 * row_bytes;
+    for (int p = 0; p < npairs; ++p) {
+        const size_t off = (size_t) p * 36;
+        const uint8_t* blks[4] = {r0 + off, r1 + off, r2 + off, r3 + off};
+        if (p + 8 < npairs) {
+            _mm_prefetch((const char*) (blks[0] + 288), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blks[1] + 288), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blks[2] + 288), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blks[3] + 288), _MM_HINT_T0);
+        }
+        __m256 dp[4];
+        __m256i c0[4], c1[4], c2[4], c3[4];
+        for (int k = 0; k < 4; ++k) {
+            uint16_t d0, d1;
+            std::memcpy(&d0, blks[k], 2);
+            std::memcpy(&d1, blks[k] + 18, 2);
+            const __m128 d01 = _mm_cvtph_ps(_mm_cvtsi32_si128((int) ((uint32_t) d0 | ((uint32_t) d1 << 16))));
+            dp[k] = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(d01), didx);
+            const __m256i c = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (blks[k] + 2))),
+                _mm_loadu_si128((const __m128i*) (blks[k] + 20)), 1);
+            c0[k] = _mm256_and_si256(c, m3);
+            c1[k] = _mm256_and_si256(_mm256_srli_epi16(c, 2), m3);
+            c2[k] = _mm256_and_si256(_mm256_srli_epi16(c, 4), m3);
+            c3[k] = _mm256_and_si256(_mm256_srli_epi16(c, 6), m3);
+        }
+        for (int t = 0; t < NT; ++t) {
+            const int8_t* q = a[t]->qp + (size_t) p * 128;
+            if (p + 2 < npairs) _mm_prefetch((const char*) (q + 256), _MM_HINT_T0);
+            const __m256i q0 = _mm256_load_si256((const __m256i*) q);
+            const __m256i q1 = _mm256_load_si256((const __m256i*) (q + 32));
+            const __m256i q2 = _mm256_load_si256((const __m256i*) (q + 64));
+            const __m256i q3 = _mm256_load_si256((const __m256i*) (q + 96));
+            const __m256i psum = _mm256_load_si256((const __m256i*) (a[t]->psum + (size_t) p * 8));
+            const __m256 pscale = _mm256_load_ps(a[t]->pscale + (size_t) p * 8);
+            for (int k = 0; k < 4; ++k) {
+                __m256i s0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), c0[k], q0);
+                __m256i s1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), c1[k], q1);
+                s0 = _mm256_dpbusd_epi32(s0, c2[k], q2);
+                s1 = _mm256_dpbusd_epi32(s1, c3[k], q3);
+                const __m256i i32 = _mm256_sub_epi32(_mm256_add_epi32(s0, s1), psum);
+                const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(i32), pscale);
+                acc[k][t] = _mm256_fmadd_ps(dp[k], v, acc[k][t]);
+            }
+        }
+    }
+}
+
+STRATA_Q2_ZEN5_FN inline float reduce1_zen5(__m256 v) {
+    __m256 h = _mm256_hadd_ps(v, v);
+    h = _mm256_hadd_ps(h, h);
+    return _mm_cvtss_f32(_mm_add_ss(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1)));
+}
+
+STRATA_Q2_ZEN5_FN inline __m128 reduce4_zen5(__m256 a0, __m256 a1, __m256 a2, __m256 a3) {
+    const __m256 h = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3));
+    return _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
 }
 #endif
 
@@ -199,28 +266,29 @@ void rows_bp_zen5(const uint8_t* w, size_t row_bytes, int npairs, const ActQ* co
     int r = r0;
     for (; r + 4 <= r1; r += 4) {
         alignas(64) __m256 acc[4][NT];
-        for (int k = 0; k < 4; ++k) row_bp_acc_zen5<NT>(w + (size_t) (r + k) * row_bytes, a, npairs, acc[k]);
-        for (int t = 0; t < NT; ++t) _mm_storeu_ps(out[t] + r, reduce4(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+        row4_bp_acc_zen5<NT>(w + (size_t) r * row_bytes, row_bytes, a, npairs, acc);
+        for (int t = 0; t < NT; ++t) _mm_storeu_ps(out[t] + r, reduce4_zen5(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
     }
     for (; r < r1; ++r) {
         alignas(64) __m256 acc[NT];
         row_bp_acc_zen5<NT>(w + (size_t) r * row_bytes, a, npairs, acc);
-        for (int t = 0; t < NT; ++t) out[t][r] = reduce1(acc[t]);
+        for (int t = 0; t < NT; ++t) out[t][r] = reduce1_zen5(acc[t]);
     }
 }
 #endif
 
-const bool kBitplane = [] {
+inline bool bitplane_env() {
     const char* e = std::getenv("STRATA_Q2_BITPLANE");
     return e != nullptr && e[0] == '1';
-}();
+}
 
 }  // namespace
 
-bool q2_bitplane_enabled() { return kBitplane; }
+bool q2_bitplane_enabled() { return bitplane_env(); }
 
 void q2_0_gguf_rows_multi_avx2_v(bool vnni_rows, const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
                                  int nt, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1 || nblocks <= 0) return;
 #if STRATA_AVXVNNI
     if (vnni_rows) {
         vnni::rows_nt(w, row_bytes, nblocks, a, nt, out, r0, r1);
@@ -238,7 +306,8 @@ void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t* w, size_t row_bytes, int nb
 
 void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                                float* const* out, int r0, int r1) {
-    bool bp = kBitplane && nblocks % 2 == 0;
+    if (nt <= 0 || r0 >= r1 || nblocks <= 0) return;
+    bool bp = bitplane_env() && nblocks % 2 == 0;
     for (int t = 0; t < nt && bp; ++t) bp = a[t]->bp_pairs == nblocks / 2;
     if (!bp) {
         q2_0_gguf_rows_multi_avx2_legacy(w, row_bytes, nblocks, a, nt, out, r0, r1);
@@ -247,30 +316,26 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t* w, size_t row_bytes, int nblocks, 
     const int np = nblocks / 2;
 #if defined(__GNUC__) || defined(__clang__)
     if (cpu_avx512_ok()) {
-        switch (nt) {
-            case 1: rows_bp_zen5<1>(w, row_bytes, np, a, out, r0, r1); return;
-            case 2: rows_bp_zen5<2>(w, row_bytes, np, a, out, r0, r1); return;
-            case 3: rows_bp_zen5<3>(w, row_bytes, np, a, out, r0, r1); return;
-            case 4: rows_bp_zen5<4>(w, row_bytes, np, a, out, r0, r1); return;
-            default:
-                for (int t0 = 0; t0 < nt; t0 += 4) {
-                    const int k = nt - t0 < 4 ? nt - t0 : 4;
-                    q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
-                }
-                return;
+        for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            switch (k) {
+                case 1: rows_bp_zen5<1>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+                case 2: rows_bp_zen5<2>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+                case 3: rows_bp_zen5<3>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+                default: rows_bp_zen5<4>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+            }
         }
+        return;
     }
 #endif
-    switch (nt) {
-        case 1: rows_bp<1>(w, row_bytes, np, a, out, r0, r1); break;
-        case 2: rows_bp<2>(w, row_bytes, np, a, out, r0, r1); break;
-        case 3: rows_bp<3>(w, row_bytes, np, a, out, r0, r1); break;
-        case 4: rows_bp<4>(w, row_bytes, np, a, out, r0, r1); break;
-        default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
-                q2_0_gguf_rows_multi_avx2(w, row_bytes, nblocks, a + t0, k, out + t0, r0, r1);
-            }
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int k = nt - t0 < 4 ? nt - t0 : 4;
+        switch (k) {
+            case 1: rows_bp<1>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+            case 2: rows_bp<2>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+            case 3: rows_bp<3>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+            default: rows_bp<4>(w, row_bytes, np, a + t0, out + t0, r0, r1); break;
+        }
     }
 }
 
@@ -278,7 +343,7 @@ namespace {
 // ActQ::qp / psum / pscale from q and scale (see expert.hpp).  One 64-value block: four 16-byte groups, each
 // shuffled to plane-major (4 bytes per plane), then a 4x4 dword transpose gives the four 16-byte planes.
 void bitplane_image(ActQ& a) {
-    if (a.nchunks % 4 != 0) { a.bp_pairs = 0; return; }
+    if (a.nchunks <= 0 || a.nchunks % 4 != 0) { a.bp_pairs = 0; return; }
     const int nblk = a.nchunks / 2;
     const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
     const __m128i bias = _mm_set1_epi8((char) 0x80);
@@ -344,11 +409,17 @@ STRATA_Q2_ZEN5_FN void act_quant_q8_1_zen5(const float* x, ActQ& a) {
 }  // namespace
 
 void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
-    a.nchunks = n / QKA;
+    if (n <= 0) {
+        a.nchunks = 0;
+        a.bp_pairs = 0;
+        return;
+    }
+    a.nchunks = std::min(n / QKA, MAXC);
+    const bool bp = bitplane_env();
 #if defined(__GNUC__) || defined(__clang__)
     if (cpu_avx512_ok()) {
         act_quant_q8_1_zen5(x, a);
-        if (kBitplane) bitplane_image(a);
+        if (bp) bitplane_image(a);
         else a.bp_pairs = 0;
         return;
     }
@@ -394,7 +465,7 @@ void act_quant_q8_1_avx2(const float* x, int n, ActQ& a) {
         a.sum[k] = total;
         a.hx[k] = s * (float) total;
     }
-    if (kBitplane) bitplane_image(a);   // the image costs a pass per token: only when its kernel will read it
+    if (bp) bitplane_image(a);   // the image costs a pass per token: only when its kernel will read it
     else a.bp_pairs = 0;
 }
 

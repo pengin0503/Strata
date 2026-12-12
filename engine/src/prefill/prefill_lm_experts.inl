@@ -1,10 +1,14 @@
 // engine/src/prefill/prefill_lm_experts.inl - Layer-major MoE expert grouping, staging, and execution lambda for Prefill::lm_run.
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
+        if (G <= 0) { err = "prefill (layer-major): invalid group row cap"; return false; }
         const int64_t rows = Sn * K;
         int32_t* idsw = lb.idsw_host;
-        cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
-        cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+        if (cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            err = std::string("prefill (layer-major): router D2H copy failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
         core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
         if (cudaStreamSynchronize(cs) != cudaSuccess) {
             err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
@@ -58,12 +62,11 @@
             if (cnt[(size_t) e] == 0 && pf_job[(size_t) e] >= 0) m.stager->skip(pf_job[(size_t) e]);
         if (!pf_on && m.src != nullptr) {   // STRATA_LM_PREFETCH=0: the routed experts only, started now
             std::vector<Stager::Job> js;
-            const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
             for (size_t u = 0; u < uniq.size(); ++u) {
                 const int32_t e = uniq[u];
                 if (resident(e) || m.src->pinned(l, e)) continue;
                 job_of[u] = (int) js.size();
-                if (pdirect || m.src->transient(l, e)) {
+                if (m.src->transient(l, e)) {
                     js.push_back({nullptr, (size_t) lay.blob_bytes(l), m.src, (int32_t) l, e});
                     continue;
                 }
@@ -161,7 +164,10 @@
             uo_used += nu + 1;
         }
         // (u_rows / u_w are indexed by the group's own row range [r0, r0 + nr) of the layer)
-        cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs);
+        if (cudaMemcpyAsync(lb.tab, th, (size_t) at * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            err = std::string("prefill (layer-major): table H2D upload failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
         const int32_t* d_row_tok = lb.tab;
         const int32_t* d_bounds = lb.tab + rows;
         const int32_t* d_u_tok = lb.tab + rows + 2 * lm_entries_max(rows, G);
@@ -179,11 +185,11 @@
         }
         // P4-SMALL / MMQ group gather: a fused layer or grouped-MMQ layer holds its open group's staged slots until
         // the group's launch (`STAGE_GRP` slots).
-        static const bool lm_group_env = env_cfg::prefill_group_gather();
+        const bool lm_group_env = env_cfg::prefill_group_gather();
         const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || group_lm;
         const int stage_n = need_grp ? STAGE_GRP : STAGE;
-        const size_t ahead = fz_l ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (size_t) STAGE - 1;
+        const size_t ahead = fz_l ? (size_t) std::max(0, STAGE_GRP - MMQ_GROUP - 1) : (size_t) std::max(0, STAGE - 1);
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
@@ -195,17 +201,30 @@
             const bool pinned = m.src->pinned(l, e);
             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
-            if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            if (m.stage_live[sl] && cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0) != cudaSuccess) {
+                err = std::string("prefill (layer-major): staging slot wait failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
             if (pinned) {
-                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                if (cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                    err = std::string("prefill (layer-major): pinned expert H2D failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
                 ++stats_.experts_dma;
             } else {
+                if (job_of[u] < 0) { err = "prefill (layer-major): missing stager job for unpinned expert"; return false; }
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
-                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                if (cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                    err = std::string("prefill (layer-major): staged expert H2D failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
                 m.stager->issued_one(job_of[u], m.copy);
             }
-            cudaEventRecord(m.copied[sl], m.copy);
+            if (cudaEventRecord(m.copied[sl], m.copy) != cudaSuccess) {
+                err = std::string("prefill (layer-major): expert copy event record failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
             m.stage_live[sl] = true;
             stage_of[u] = sl;
             stats_.ms_experts_host += ms_since(tq);
@@ -216,8 +235,8 @@
         };
         const size_t mmq_gub = fp16_l ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N), mmq_db = fp16_l ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
-        const size_t lookahead = group_lm ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) STAGE - 1);
-        const size_t max_pending = group_lm ? (size_t) (STAGE_GRP - 4) : (size_t) STAGE;
+        const size_t lookahead = group_lm ? (size_t) std::max(0, STAGE_GRP - MMQ_GROUP - 1) : (fz_l ? ahead : (size_t) std::max(0, STAGE - 1));
+        const size_t max_pending = group_lm ? (size_t) std::max(1, STAGE_GRP - 4) : (size_t) std::max(1, STAGE);
         size_t staged = 0, pending = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
@@ -284,7 +303,7 @@
                     if (stage_of[u] >= 0) {   // the blob is read by the dequant: its ring slot is free
                         cudaEventRecord(m.used[stage_of[u]], cs);
                         m.used_of[stage_of[u]] = stage_of[u];
-                        --pending;
+                        if (pending > 0) --pending;
                     }
                 }
                 // this entry's rows (group-relative offset o): FP16 inputs, gate/up, SwiGLU, down
@@ -321,11 +340,13 @@
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 fused::p1a_input(nullptr, 0);
-                for (int i = 0; i < fz_nrel; ++i) {   // the group's staged blobs are read: their slots are free
-                    cudaEventRecord(m.used[fz_rel[i]], cs);
-                    m.used_of[fz_rel[i]] = fz_rel[i];
+                if (fz_nrel > 0) {   // the group's staged blobs are read: one shared event frees all of their slots
+                    const int rel = fz_rel[fz_nrel - 1];
+                    cudaEventRecord(m.used[rel], cs);
+                    for (int i = 0; i < fz_nrel; ++i) m.used_of[fz_rel[i]] = rel;
+                    pending = pending >= (size_t) fz_nrel ? pending - (size_t) fz_nrel : 0;
+                    fz_nrel = 0;
                 }
-                fz_nrel = 0;
                 pt.mark(kPfCombine, cs);
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
                 ++lm_groups;
@@ -363,7 +384,7 @@
                     const int rel = gg_slots[gg_nslots - 1];
                     cudaEventRecord(m.used[rel], cs);
                     for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
-                    pending -= (size_t) gg_nslots;
+                    pending = pending >= (size_t) gg_nslots ? pending - (size_t) gg_nslots : 0;
                 }
                 gg = mmq::GatherGroup{};
                 gg_nslots = 0;
@@ -380,7 +401,7 @@
                 if (j == last_ent[u] && stage_of[u] >= 0) {   // the blob is read: its ring slot is free
                     cudaEventRecord(m.used[stage_of[u]], cs);
                     m.used_of[stage_of[u]] = stage_of[u];
-                    --pending;
+                    if (pending > 0) --pending;
                 }
                 if (j + 1 < gp.j1) continue;
                 cudaMemsetAsync(m.grp_gu + (size_t) (gp.j1 - gp.j0) * mmq_gub, 0, MMQ_TAIL, cs);

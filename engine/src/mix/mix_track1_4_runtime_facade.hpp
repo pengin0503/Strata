@@ -190,10 +190,6 @@ inline std::string_view trim_view(std::string_view sv) noexcept {
   return sv.substr(start, end - start);
 }
 
-inline std::string trim_copy(std::string_view sv) {
-  return std::string(trim_view(sv));
-}
-
 inline char ascii_lower(char ch) noexcept {
   return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
 }
@@ -203,7 +199,7 @@ inline bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
     return false;
   }
   for (std::size_t i = 0; i < a.size(); ++i) {
-    if (ascii_lower(a[i]) != b[i]) {
+    if (ascii_lower(a[i]) != ascii_lower(b[i])) {
       return false;
     }
   }
@@ -219,7 +215,7 @@ inline bool contains_ascii_ci(std::string_view haystack,
   for (std::size_t i = 0; i <= limit; ++i) {
     bool match = true;
     for (std::size_t j = 0; j < needle.size(); ++j) {
-      if (ascii_lower(haystack[i + j]) != needle[j]) {
+      if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j])) {
         match = false;
         break;
       }
@@ -229,15 +225,6 @@ inline bool contains_ascii_ci(std::string_view haystack,
     }
   }
   return false;
-}
-
-inline std::string to_lower_ascii(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char ch : sv) {
-    out.push_back(ascii_lower(ch));
-  }
-  return out;
 }
 
 inline bool parse_bool_strict(std::string_view raw, bool& out_val) noexcept {
@@ -341,17 +328,22 @@ inline int32_t argmax_prob_index(const std::vector<float>& probs) {
   if (probs.empty()) {
     throw std::invalid_argument("target_probs entry must not be empty");
   }
-  const float* __restrict__ p = probs.data();
+  const float* p = probs.data();
   const std::size_t n = probs.size();
-  int32_t best_id = 0;
-  bool found = false;
-  float best_val = -std::numeric_limits<float>::infinity();
-  for (std::size_t i = 0; i < n; ++i) {
+  std::size_t first = 0;
+  while (first < n && (p[first] != p[first])) {
+    ++first;
+  }
+  if (first == n) {
+    return 0;
+  }
+  int32_t best_id = static_cast<int32_t>(first);
+  float best_val = p[first];
+  for (std::size_t i = first + 1; i < n; ++i) {
     const float v = p[i];
-    if (v > best_val || (!found && !(v != v))) {
+    if (v > best_val) {
       best_val = v;
       best_id = static_cast<int32_t>(i);
-      found = true;
     }
   }
   return best_id;

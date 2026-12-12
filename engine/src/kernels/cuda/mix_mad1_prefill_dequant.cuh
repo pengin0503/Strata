@@ -882,7 +882,7 @@ void mix_hc_down_act_f16(
     hipStream_t s = static_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         mix_hc_down_act_f16_kernel,
-        dim3(static_cast<unsigned>((total4 + 255) / 256)),
+        dim3(static_cast<unsigned>((static_cast<uint64_t>(total4) + 255u) / 256u)),
         dim3(256),
         0, s,
         d_t, d_t_f16, total4, 1.0f / static_cast<float>(hc));

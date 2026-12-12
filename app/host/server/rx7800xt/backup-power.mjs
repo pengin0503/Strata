@@ -42,9 +42,14 @@ const LARGE_MODEL_OR_CACHE_PATTERNS = Object.freeze([
 ]);
 
 const PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const DRIVE_PREFIX_RE = /^[a-zA-Z]:/;
 
 function normalizePath(rawPath) {
-  return String(rawPath).replace(/\\/g, '/').replace(/^\/+/, '');
+  return String(rawPath)
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^(?:\.\/)+/, '');
 }
 
 function getCategoryRank(category) {
@@ -79,7 +84,10 @@ export function planPortableBackup(entries, options = {}) {
     if (
       !entry ||
       rawPath === '' ||
+      normalized === '' ||
+      normalized === '.' ||
       rawPath.includes('\0') ||
+      DRIVE_PREFIX_RE.test(normalized) ||
       PATH_TRAVERSAL_RE.test(normalized) ||
       typeof entry.sizeBytes !== 'number' ||
       !Number.isFinite(entry.sizeBytes) ||
@@ -137,7 +145,7 @@ export function planPortableBackup(entries, options = {}) {
 
 export function verifyBackupManifest(manifest, actualHashes) {
   if (!manifest || !Array.isArray(manifest.included)) throw new TypeError('manifest must be an object with an included array');
-  if (!actualHashes || (typeof actualHashes !== 'object' && !(actualHashes instanceof Map))) throw new TypeError('actualHashes must be a plain object or Map');
+  if (!actualHashes || typeof actualHashes !== 'object') throw new TypeError('actualHashes must be a plain object or Map');
 
   const isMap = actualHashes instanceof Map;
   const missing = [];
@@ -155,8 +163,8 @@ export function verifyBackupManifest(manifest, actualHashes) {
       missing.push(filePath);
       continue;
     }
-    if (typeof item.sha256 === 'string' && item.sha256.length > 0) {
-      const expectedHex = item.sha256.trim().toLowerCase();
+    const expectedHex = typeof item.sha256 === 'string' ? item.sha256.trim().toLowerCase() : '';
+    if (expectedHex.length > 0) {
       const actualHex = String(actual).trim().toLowerCase();
       if (expectedHex !== actualHex) mismatched.push({ path: filePath, expected: expectedHex, actual: actualHex });
     }

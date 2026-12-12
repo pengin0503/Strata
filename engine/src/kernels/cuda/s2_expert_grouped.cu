@@ -68,6 +68,8 @@ constexpr int kGroupPasses = (kVerifyMaxT + GMAX - 1) / GMAX;
 static_assert(kGroupPasses * GMAX >= kVerifyMaxT, "a verify window's group can exceed the passes' entries");
 constexpr int GU_ROWS = 32;                      // gate/up rows per block: 4 per warp
 constexpr int D_ROWS = 64;                       // down rows per block: 8 per warp
+static_assert((2 * FF) % GU_ROWS == 0 && H % D_ROWS == 0 && H % 32 == 0 && FF % 32 == 0,
+              "s2_expert_grouped requires geometry divisible by tile/block sizes");
 
 inline bool is_aligned16(const void* p) {
     return ((uintptr_t) p & 15u) == 0;
@@ -201,6 +203,10 @@ void hit_grouped_s2_impl(const uint8_t* blob_base, const int32_t* slot_index, co
                          const float* x_scales, int tok_div, void* scratch, float* out, void* stream,
                          const char* gu_tag, const char* swiglu_tag, const char* down_tag) {
     if (cap <= 0) return;
+    if (!blob_base || !slot_index || !dst_index || !x_q8_0 || !scratch || !out || cap > INT32_MAX) {
+        std::fprintf(stderr, "%s: invalid null buffer or cap=%lld\n", gu_tag, (long long) cap);
+        std::exit(1);
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     const bool fast = new_hit(blob_base, blob_bytes, x_q8_0, scratch, cap);
     const GroupedScratchView sv = carve_grouped_scratch(scratch, cap);
@@ -218,6 +224,12 @@ void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* grp_start
                      const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
                      int max_group) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !ent_tok || !x_q8_0 || !scratch || !out ||
+        cap_groups > 65535 || cap_entries > INT32_MAX) {
+        std::fprintf(stderr, "moe_grouped_s2: invalid null buffer or dims (groups=%lld entries=%lld)\n",
+                     (long long) cap_groups, (long long) cap_entries);
+        std::exit(1);
+    }
     if (max_group < 1 || max_group > kGroupPasses * GMAX) {
         std::fprintf(stderr, "moe_grouped_s2: a group of %d entries, at most %d\n", max_group, kGroupPasses * GMAX);
         std::exit(1);
@@ -286,7 +298,7 @@ void moe_grouped_select_old(int old) { g_select_old.store(old < 0 ? -1 : (old !=
 int moe_grouped_last_path() { return g_last_path.exchange(-1, std::memory_order_relaxed); }
 
 uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff) {
-    if (n_hits <= 0) return 0;
+    if (n_hits <= 0 || n_embd <= 0 || n_ff <= 0) return 0;
     const uint64_t gu = (uint64_t) n_hits * (uint64_t) (2 * n_ff) * 4;
     const uint64_t q8 = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 34;
     const uint64_t hs = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 4;
@@ -361,7 +373,7 @@ void moe_grouped_s2_wide(const unsigned long long* grp_ptr, const int32_t* grp_s
 
 void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,
                  int64_t n_embd, void* stream) {
-    if (cap <= 0) return;
+    if (cap <= 0 || n_embd <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     if ((n_embd & 3) == 0 && is_aligned16(parts) && is_aligned16(hit_out)) {
         const int n4 = (int) (n_embd >> 2);
@@ -380,8 +392,9 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
                                   const uint8_t* x_q8_0, void* scratch, float* out, void* stream,
                                   const float* x_scales, float* gate_up_trace) {
     if (n_hits <= 0) return;
-    if (x_scales == nullptr) {
-        std::fprintf(stderr, "moe_hit_grouped_s2_cpu_order requires fp32 activation scales\n");
+    if (x_scales == nullptr || !blob_base || !slot_index || !dst_index || !x_q8_0 || !scratch || !out ||
+        n_hits > INT32_MAX / (2 * FF) || n_hits > INT32_MAX / H) {
+        std::fprintf(stderr, "moe_hit_grouped_s2_cpu_order: invalid arguments (n_hits=%lld)\n", (long long) n_hits);
         std::exit(1);
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -393,7 +406,7 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
     float* hs = (float*) (hq + q8_bytes);
     float* hh = (float*) ((uint8_t*) hs + scale_bytes);
     float* xh = (float*) ((uint8_t*) hh + scale_bytes);
-    activation_correction_kernel<<<(H / 32 + THREADS - 1) / THREADS, THREADS, 0, cs>>>(
+    activation_correction_kernel<<<(unsigned) ((H / 32 + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
         x_q8_0, x_scales, xh, H / 32);
     check("cpu_order/input_correction", stream);
     const int rows_per_block = THREADS / 8;

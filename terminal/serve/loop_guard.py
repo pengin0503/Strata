@@ -29,6 +29,7 @@ XESTRATA_LOOP_GUARD / STRATA_LOOP_GUARD or request/config ``loop_guard``.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Any, Callable, Mapping, NamedTuple
@@ -112,6 +113,8 @@ class Loop(NamedTuple):
 
     @property
     def copies(self) -> float:
+        if self.period <= 0:
+            return 0.0
         return (self.repeats + self.period) / self.period
 
 
@@ -143,10 +146,11 @@ class LoopDetector:
                  reps_short: int = REPS_SHORT, reps_long: int = REPS_LONG, short_below: int = SHORT_BELOW,
                  reps_short_think: int = REPS_SHORT_THINK, reps_long_think: int = REPS_LONG_THINK,
                  min_span_think: int = MIN_SPAN_THINK):
-        self.p_min, self.p_max = p_min, p_max
-        self.need = [0] * (p_max + 1)           # the run a period needs in the answer ...
-        self.need_think = [0] * (p_max + 1)     # ... and in the thinking (more copies)
-        for p in range(p_min, p_max + 1):
+        self.p_min = max(1, int(p_min))
+        self.p_max = max(self.p_min, int(p_max))
+        self.need = [0] * (self.p_max + 1)      # the run a period needs in the answer ...
+        self.need_think = [0] * (self.p_max + 1)  # ... and in the thinking (more copies)
+        for p in range(self.p_min, self.p_max + 1):
             reps = reps_short if p < short_below else reps_long
             self.need[p] = max((reps - 1) * p, min_span - p)
             reps = reps_short_think if p < short_below else reps_long_think
@@ -309,10 +313,14 @@ class LoopGuard:
         smp = dict(base or {})
         rp = smp.get("repetition_penalty")
         rp = float(rp) if isinstance(rp, (int, float)) and not isinstance(rp, bool) else 1.0
+        if not math.isfinite(rp):
+            rp = 1.0
         smp["repetition_penalty"] = max(rp, LOOP_PENALTY)
         pln = smp.get("penalty_last_n")
         if not (isinstance(pln, int) and not isinstance(pln, bool) and (pln == -1 or pln >= self.window)):
             smp["penalty_last_n"] = self.window
+        if left <= 0:
+            return smp, 0
         return smp, max(1, min(left, self.until - written))
 
     def summary(self) -> list[str]:

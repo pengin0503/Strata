@@ -549,7 +549,7 @@ mix_bf16_gemv_kernel(
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu)), xb.z, sum);
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.w >> 16)), xb.w, sum);
         }
-    } else {
+    } else if ((K & 3) == 0) {
         const uint2* row_w4 = reinterpret_cast<const uint2*>(w_bf16 + static_cast<size_t>(row) * K);
         const float4* x4 = reinterpret_cast<const float4*>(x);
         const int k4 = K >> 2;
@@ -561,8 +561,9 @@ mix_bf16_gemv_kernel(
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu)), xv.z, sum);
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.y >> 16)), xv.w, sum);
         }
+    } else {
         const uint16_t* row_w1 = w_bf16 + static_cast<size_t>(row) * K;
-        for (int i = (k4 << 2) + lane; i < K; i += 32) {
+        for (int i = lane; i < K; i += 32) {
             sum = fmaf(bf16_to_f32(row_w1[i]), x[i], sum);
         }
     }
@@ -788,7 +789,8 @@ void mix_mad1_gemv_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (N <= 0 || K <= 0 || (K % kBlockK) != 0 || !d_codes || !d_scale || !d_x_rot || !d_y) return;
+    if (N <= 0 || K <= 0 || (K % kBlockK) != 0 || (N <= 1024 ? (N & 7) != 0 : (N % kChunkRows) != 0) ||
+        !d_codes || !d_scale || !d_x_rot || !d_y) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (group_bf16_scale) {
         switch (bits) {
@@ -825,8 +827,9 @@ void mix_mad1_moe_topk_f32(
     uint32_t mad_a,
     uint32_t mad_b,
     void* stream) {
-    if (top_k <= 0 || n_embd <= 0 || n_ff <= 0 || !d_gate_up_table || !d_down_table ||
-        !d_top_ids || !d_top_weights || !d_x_rot || !d_gu || !d_h_rot || !d_out) return;
+    if (top_k <= 0 || n_embd <= 0 || n_ff <= 0 || (n_embd % kBlockK) != 0 || (n_ff % kBlockK) != 0 ||
+        !d_gate_up_table || !d_down_table || !d_top_ids || !d_top_weights ||
+        !d_x_rot || !d_gu || !d_h_rot || !d_out) return;
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int n_gu = 2 * n_ff;
 

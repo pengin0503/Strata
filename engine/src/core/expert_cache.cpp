@@ -5,6 +5,9 @@
 #include "strata/core/wddm_anti_sawtooth.hpp"
 #endif
 #include "strata/core/mira_hot_stage_cache.hpp"
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/core/sota_expert_cache_hook.hpp"
+#endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -456,6 +459,11 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
                      (long long) n_layers, (long long) n_slots, (long long) blob_bytes,
                      (double) want / 1073741824.0);
     }
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (blob_bytes > 1 && sota_expert_cache_hook_active()) {
+        sota_expert_cache_emit_telemetry_once("expert_cache.open", n_layers, n_expert, n_slots, blob_bytes);
+    }
+#endif
     return true;
 }
 
@@ -522,6 +530,11 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
                      (unsigned long long) hb.min_slot_bytes,
                      (unsigned long long) hb.max_slot_bytes);
     }
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (sota_expert_cache_hook_active()) {
+        sota_expert_cache_emit_telemetry_once("expert_cache.open_sized", n_layers, n_expert, slots_, blob_);
+    }
+#endif
     return true;
 }
 

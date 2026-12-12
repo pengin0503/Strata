@@ -305,6 +305,10 @@ void json_line(const Args& a, const char* kind, const char* fixture, int64_t T, 
 int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cudaDeviceProp& pr) {
     const int64_t T = spec.T;
     const std::vector<int64_t> calls = plan_calls(T, a);
+    if (calls.empty()) {
+        std::fprintf(stderr, "empty call plan for T=%lld\n", (long long) T);
+        return 1;
+    }
     int64_t cmax = 0;
     for (auto c : calls) cmax = std::max(cmax, c);
     Fixture f = make_fixture(spec);
@@ -349,6 +353,8 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
                 }
             }
     }
+    const bool have_ref = a.parity && a.ref;
+    const Cmp ir = have_ref ? vs_ref(inc, ref, T) : Cmp{};
     std::printf("%-8s %-6s %-9s %9s %9s %9s %9s  %-34s %s\n", "path", "elig", "bitwise", "ref_y", "ref_state", "inc_y", "inc_state", "ms gates/conv/rec (mean)", "ran");
     for (int p : order) {
         RunOut& r = runs[p];
@@ -359,7 +365,6 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
             continue;
         }
         Cmp cr{}, ci{};
-        const bool have_ref = a.parity && a.ref;
         if (have_ref) cr = vs_ref(r, ref, T);
         ci = vs_incumbent(r, inc, T);
         const bool exact = r.y16 == inc.y16 && std::memcmp(r.state.data(), inc.state.data(), (kStateFloats + C * 3) * 4) == 0;
@@ -369,7 +374,6 @@ int run_case(const Args& a, const FixtureSpec& spec, const char* fname, const cu
         // verdict: finite, history exact, and not worse than max(floor, 3 x the incumbent's own error vs the oracle)
         const char* verdict = "PASS";
         if (have_ref) {
-            const Cmp ir = vs_ref(inc, ref, T);
             const double ys = std::max(2e-3, 3 * ir.y_nmax), ss = std::max(1e-4, 3 * ir.s_nmax);
             if (cr.nonfinite || !hist_ok) verdict = "FAIL-nonfinite-or-history";
             else if (cr.y_nmax > ys) verdict = "FAIL-output-vs-oracle";
@@ -405,7 +409,11 @@ int main(int argc, char** argv) {
         std::string k = argv[i];
         auto val = [&]() -> const char* { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", k.c_str()); std::exit(2); } return argv[++i]; };
         if (k == "--T") { a.Ts = parse_list(val()); }
-        else if (k == "--chunk") a.chunk = parse_list(val())[0];
+        else if (k == "--chunk") {
+            auto v = parse_list(val());
+            if (v.empty() || v[0] <= 0) { std::fprintf(stderr, "bad --chunk (must be > 0)\n"); return 2; }
+            a.chunk = v[0];
+        }
         else if (k == "--cuts") a.cuts = parse_list(val());
         else if (k == "--paths") {
             paths_given = true;
@@ -424,15 +432,25 @@ int main(int argc, char** argv) {
         else if (k == "--no-parity") a.parity = false;
         else if (k == "--bench") a.bench = true;
         else if (k == "--no-ref") a.ref = false;
-        else if (k == "--ref-heads") { a.ref_heads.clear(); for (auto x : parse_list(val())) a.ref_heads.push_back((int) x); }
+        else if (k == "--ref-heads") {
+            a.ref_heads.clear();
+            for (auto x : parse_list(val())) {
+                if (x < 0 || x >= HV) { std::fprintf(stderr, "bad --ref-heads %lld (must be in [0, %d))\n", (long long) x, HV); return 2; }
+                a.ref_heads.push_back((int) x);
+            }
+        }
         else if (k == "--reps") a.reps = std::atoi(val());
         else if (k == "--warmup") a.warmup = std::atoi(val());
         else if (k == "--any-sms") a.any_sms = true;
         else if (k == "--gsb") a.gsb = std::atoi(val());
         else if (k == "--tiles") a.tiles = std::atoi(val());
         else if (k == "--fallback-incumbent") a.fallback_incumbent = true;
-        else if (k == "--ld16") a.ld16 = parse_list(val())[0];
-        else if (k == "--state") a.fx.state = argv[++i];
+        else if (k == "--ld16") {
+            auto v = parse_list(val());
+            if (v.empty() || v[0] < 0) { std::fprintf(stderr, "bad --ld16\n"); return 2; }
+            a.ld16 = v[0];
+        }
+        else if (k == "--state") a.fx.state = val();
         else if (k == "--v-scale") a.fx.v_scale = (float) std::atof(val());
         else if (k == "--gate-scale") a.fx.gate_scale = (float) std::atof(val());
         else if (k == "--coherent-keys") a.fx.coherent_keys = true;
@@ -448,6 +466,13 @@ int main(int argc, char** argv) {
         }
     }
     if (a.Ts.empty()) a.Ts = {a.T};
+    for (int64_t t : a.Ts) {
+        if (t <= 0) { std::fprintf(stderr, "bad --T (must be > 0)\n"); return 2; }
+    }
+    for (int64_t c : a.cuts) {
+        if (c <= 0) { std::fprintf(stderr, "bad --cuts (values must be > 0)\n"); return 2; }
+    }
+    if (a.reps <= 0 || a.warmup < 0) { std::fprintf(stderr, "bad --reps / --warmup\n"); return 2; }
     if (!paths_given) a.paths = {sp::kGdnAuto, sp::kGdnKeyHead, sp::kGdnPipe, sp::kGdnChunked, sp::kGdnTc, sp::kGdnTcSplit};
     if (a.incumbent < 0) { std::fprintf(stderr, "bad --incumbent\n"); return 2; }
     int dev = 0;

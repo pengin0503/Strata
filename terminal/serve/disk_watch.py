@@ -23,7 +23,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -73,6 +72,7 @@ def is_enabled(enabled: bool | None = None, env: Mapping[str, str] | None = None
 
 def thresholds(total: int) -> tuple[int, int]:
     """Free-byte thresholds for warn and danger levels (absolute floors + scaled ceilings)."""
+    total = max(0, int(total))
     warn = min(int(0.25 * total), max(20 * G, int(0.10 * total)))
     danger = min(int(0.10 * total), max(8 * G, int(0.03 * total)))
     return warn, danger
@@ -111,18 +111,26 @@ def _mount_kind(path: Path) -> str:
         text = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "unknown"
-    target = str(path)
+    try:
+        target = str(path.resolve())
+    except OSError:
+        target = str(path)
     best, kind = -1, "unknown"
     for line in text.splitlines():
         fields = line.split()
         if len(fields) < 3:
             continue
         source, mount, fstype = fields[:3]
-        mount = mount.replace("\\040", " ").replace("\\011", "\t")
+        mount = (
+            mount.replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+        )
         if not (target == mount or target.startswith(mount.rstrip("/") + "/")) or len(mount) <= best:
             continue
         best = len(mount)
-        kind = "memory" if fstype == "tmpfs" else "loop" if source.startswith("/dev/loop") else "disk"
+        kind = "memory" if fstype in ("tmpfs", "ramfs") else "loop" if source.startswith("/dev/loop") else "disk"
     return kind
 
 
@@ -131,10 +139,13 @@ def _dir(raw) -> Path | None:
     if not isinstance(raw, (str, Path)) or not str(raw):
         return None
     p = Path(raw)
-    if p.is_dir():
-        return p
-    if p.parent.is_dir():
-        return p.parent
+    try:
+        if p.is_dir():
+            return p
+        if p.parent.is_dir():
+            return p.parent
+    except OSError:
+        return None
     return None
 
 
@@ -161,7 +172,7 @@ def process_paths(config_path=None) -> list[tuple[str, Path]]:
     if sys.platform.startswith("linux"):
         try:
             fd = os.readlink("/proc/self/fd/1")
-            if os.path.isfile(fd):
+            if not fd.endswith(" (deleted)") and os.path.isfile(fd):
                 _add(out, "console log", fd)
         except OSError:
             pass
@@ -171,7 +182,10 @@ def process_paths(config_path=None) -> list[tuple[str, Path]]:
 def paths(cfg: dict | None, config_path=None) -> list[tuple[str, Path]]:
     """Collect existing directories referenced by server config without creating any."""
     cfg = cfg if isinstance(cfg, dict) else {}
-    base = Path(cfg.get("cwd") or ".").resolve()
+    try:
+        base = Path(cfg.get("cwd") or ".").resolve()
+    except OSError:
+        base = Path(cfg.get("cwd") or ".")
     out = process_paths(config_path)
     for key in ("log", "conversation_save"):
         _add(out, key, _in_config(cfg, key, base))
@@ -233,7 +247,7 @@ def _snapshot(volumes: list[dict], clock, previous: str | None = None) -> dict:
             "volume": "loop file" if volumes else None,
         }
     primary = next((v for v in measured if v["kind"] == "disk"), measured[0])
-    total, free = primary["total"], primary["free"]
+    total, free = max(0, int(primary["total"])), max(0, int(primary["free"]))
     warn, danger = thresholds(total)
     his = max(HYSTERESIS_MIN, int(HYSTERESIS_FRAC * total))
     if previous == DANGER:
@@ -353,16 +367,30 @@ class Watcher:
         """Explicit opt-in state writer; never invoked unless persist_state=True."""
         if not self.persist_state or self.state_path is None:
             return
-        tmp: Path | None = None
+        state = self.state_path
+        tmp_name: str | None = None
+        fd: int | None = None
+        fd_owned = False
         try:
-            state = self.state_path
-            tmp = state.with_name(f"{state.name}.{uuid.uuid4().hex}.tmp")
-            tmp.write_text(json.dumps(snap), encoding="utf-8")
-            os.replace(tmp, state)
-        except Exception:  # noqa: BLE001
-            if tmp is not None:
+            payload = json.dumps(snap, allow_nan=False).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=state.parent, prefix=f".{state.name}.", suffix=".tmp")
+            fd_owned = True
+            with os.fdopen(fd, "wb") as stream:
+                fd_owned = False
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_name, state)
+            tmp_name = None
+        except (OSError, ValueError):
+            pass
+        finally:
+            if fd_owned and fd is not None:
                 with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
+                    os.close(fd)
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
 
     def check(self) -> bool:
         """Sample once when enabled. Returns False without touching disk when disabled."""

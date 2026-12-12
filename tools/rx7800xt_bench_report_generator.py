@@ -33,7 +33,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants (RX 7800 XT gfx1101 + DDR5-5600 + Fixed-Baseline KLD Gate)
@@ -155,7 +155,7 @@ class OsComparisonDelta:
 
 
 def _as_float(val: Any, default: Optional[float] = None) -> Optional[float]:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
         f = float(val)
@@ -165,11 +165,11 @@ def _as_float(val: Any, default: Optional[float] = None) -> Optional[float]:
 
 
 def _as_int(val: Any, default: int = 0) -> int:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -294,8 +294,10 @@ def parse_day0_report(
     wchk = wddm.get("checks") if isinstance(wddm.get("checks"), Mapping) else {}
 
     thresholds = kld.get("thresholds") if isinstance(kld.get("thresholds"), Mapping) else {}
-    gold_max = _as_float(thresholds.get("gold_max_kl"), KLD_GOLD_MAX) or KLD_GOLD_MAX
-    silver_max = _as_float(thresholds.get("silver_max_kl"), KLD_SILVER_MAX) or KLD_SILVER_MAX
+    raw_gold = _as_float(thresholds.get("gold_max_kl"))
+    gold_max = raw_gold if (raw_gold is not None and raw_gold >= 0.0) else KLD_GOLD_MAX
+    raw_silver = _as_float(thresholds.get("silver_max_kl"))
+    silver_max = raw_silver if (raw_silver is not None and raw_silver >= 0.0) else KLD_SILVER_MAX
     kl_max = _extract_kld_max(kld)
     raw_kld_grade = str(kld.get("grade") or verdict.get("kld_grade") or GRADE_SKIPPED)
     kld_grade = classify_kld_grade(
@@ -394,7 +396,7 @@ def parse_day0_report(
         wmma_peak_util_pct=round(wmma_peak_pct, 2),
         wmma_212w_util_pct=round(wmma_212w_pct, 2),
         decode_regime=str(roof_wk.get("decode_regime") or "memory_bandwidth_bound"),
-        yen_per_kwh=_as_float(power.get("yen_per_kwh"), 31.0) or 31.0,
+        yen_per_kwh=raw_yen if (raw_yen := _as_float(power.get("yen_per_kwh"))) is not None and raw_yen >= 0.0 else 31.0,
         gpu_tok_per_j=_as_float(peff.get("gpu_tok_per_j"), 0.0) or 0.0,
         sys_ac_tok_per_j=_as_float(peff.get("sys_ac_tok_per_j"), 0.0) or 0.0,
         gpu_yen_per_1m_out=_as_float(peff.get("gpu_yen_per_1m_out_tok"), 0.0) or 0.0,
@@ -421,7 +423,7 @@ def load_day0_json_file(
     baseline_name: str = DEFAULT_BASELINE_NAME,
 ) -> List[NormalizedRun]:
     """Load one Day-0 harness JSON file (single dict or list/bundle of runs)."""
-    raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    raw = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
     if isinstance(raw, Mapping):
         if isinstance(raw.get("runs"), list):
             return [
@@ -507,11 +509,11 @@ def compute_os_deltas(runs: Sequence[NormalizedRun]) -> List[OsComparisonDelta]:
                 decode_delta_pct=round(dec_pct, 2) if dec_pct is not None else None,
                 prefill_delta_tok_s=round(pf_delta, 2),
                 prefill_delta_pct=round(pf_pct, 2) if pf_pct is not None else None,
-                vram_bw_delta_gb_s=round(l.vram_achieved_bw_gb_s - w.vram_achieved_bw_gb_s, 2),
-                vram_bw_util_delta_pct=round(l.vram_peak_util_pct - w.vram_peak_util_pct, 2),
+                vram_bw_delta_gb_s=round(l.vram_achieved_bw_gb_s - w.vram_achieved_bw_gb_s, 2) if (math.isfinite(l.vram_achieved_bw_gb_s) and math.isfinite(w.vram_achieved_bw_gb_s)) else 0.0,
+                vram_bw_util_delta_pct=round(l.vram_peak_util_pct - w.vram_peak_util_pct, 2) if (math.isfinite(l.vram_peak_util_pct) and math.isfinite(w.vram_peak_util_pct)) else 0.0,
                 peak_vram_delta_gib=vram_delta,
-                sys_tok_per_j_delta=round(l.sys_ac_tok_per_j - w.sys_ac_tok_per_j, 4),
-                sys_yen_per_1m_delta=round(l.sys_ac_yen_per_1m_out - w.sys_ac_yen_per_1m_out, 2),
+                sys_tok_per_j_delta=round(l.sys_ac_tok_per_j - w.sys_ac_tok_per_j, 4) if (math.isfinite(l.sys_ac_tok_per_j) and math.isfinite(w.sys_ac_tok_per_j)) else 0.0,
+                sys_yen_per_1m_delta=round(l.sys_ac_yen_per_1m_out - w.sys_ac_yen_per_1m_out, 2) if (math.isfinite(l.sys_ac_yen_per_1m_out) and math.isfinite(w.sys_ac_yen_per_1m_out)) else 0.0,
                 kld_max_delta=kld_delta,
             )
         )
@@ -958,6 +960,32 @@ def render_html_report(
 # ---------------------------------------------------------------------------
 
 
+def _atomic_write_text(dest: Path, content: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    fd_owned = True
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _expand_inputs(paths: Sequence[Path]) -> List[Path]:
     resolved: List[Path] = []
     for p in paths:
@@ -1067,23 +1095,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     deltas = compute_os_deltas(runs)
     md_text = render_markdown_report(runs, title=args.title, deltas=deltas)
     html_text = render_html_report(runs, title=args.title, deltas=deltas)
-
-    def _atomic_write_text(dest: Path, content: str) -> None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, dest)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
 
     if args.out_md is not None:
         _atomic_write_text(args.out_md, md_text)

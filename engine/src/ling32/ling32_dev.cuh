@@ -14,21 +14,34 @@ namespace dev {
 
 constexpr float kNorm128 = 0.08838834764831845f;
 
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
 template <int MASK>
 __device__ __forceinline__ float wave32_xor_f32(float v) {
     const int x = __float_as_int(v);
     if constexpr (MASK == 16)
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
-    else
+    else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
         return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | MASK, 0xF, 0xF, false));
+    else
+        return __shfl_xor(v, MASK);
 }
 template <int MASK>
 __device__ __forceinline__ int wave32_xor_i32(int v) {
     if constexpr (MASK == 16)
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else
+    else if constexpr (MASK == 1 || MASK == 2 || MASK == 4 || MASK == 8)
         return __builtin_amdgcn_mov_dpp(v, 0x160 | MASK, 0xF, 0xF, false);
+    else
+        return __shfl_xor(v, MASK);
+}
+#elif defined(__HIP_DEVICE_COMPILE__)
+template <int MASK>
+__device__ __forceinline__ float wave32_xor_f32(float v) {
+    return __shfl_xor(v, MASK);
+}
+template <int MASK>
+__device__ __forceinline__ int wave32_xor_i32(int v) {
+    return __shfl_xor(v, MASK);
 }
 #else
 template <int MASK>
@@ -101,13 +114,29 @@ struct Sk {
 };
 
 // 8 consecutive weights idx0..idx0+7 (idx0 % 8 == 0) of a superblock payload as two words of 4 q bytes (q unsigned for S4/5/6, int8 for S8)
+__device__ __forceinline__ float div255_u8(uint32_t u) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    return fmaf(fmaf(-q, 255.0f, uf), rcp, q);
+#else
+    return static_cast<float>(u) / 255.0f;
+#endif
+}
+
 template <int CODE>
 __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[2]) {
     if constexpr (CODE == 8) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_memcpy(&w[0], pl + idx0, sizeof(uint32_t));
+        __builtin_memcpy(&w[1], pl + idx0 + 4, sizeof(uint32_t));
+#else
         uint32_t a = pl[idx0] | (pl[idx0 + 1] << 8) | (pl[idx0 + 2] << 16) | (static_cast<uint32_t>(pl[idx0 + 3]) << 24);
         uint32_t b = pl[idx0 + 4] | (pl[idx0 + 5] << 8) | (pl[idx0 + 6] << 16) | (static_cast<uint32_t>(pl[idx0 + 7]) << 24);
         w[0] = a;
         w[1] = b;
+#endif
         return;
     } else if constexpr (CODE == 2 || CODE == 3) {   // 2-bit planes: byte b holds the weights 4b .. 4b + 3 (low bits first); S3_K adds one bit plane at pl[64 + idx0 / 8] (bit k = weight idx0 + k)
         const int nb2 = idx0 >> 2;
@@ -150,7 +179,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* rowp, int nsb, const void
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* blk = rowp + static_cast<size_t>(sb) * Sk<CODE>::kBytes;
         const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (blk[1] << 8))));
-        const float eff = D * (static_cast<float>(blk[2 + g]) / 255.0f);
+        const float eff = D * div255_u8(blk[2 + g]);
         uint32_t w[2];
         load_w8<CODE>(blk + 6, idx0, w);
 #pragma unroll
@@ -381,15 +410,19 @@ constexpr size_t kVoltaCwBytes = 4 * 16 * kVoltaCwLd * 4;       // four warps
 inline size_t volta_extra_smem() {   // extra shared memory of the tensor-core kernels on the current device (sm_70 only)
     static std::atomic<int> cc[16] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
-    dev &= 15;
-    if (cc[dev].load() == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 0;
+    const int slot = dev & 15;
+    int cached = cc[slot].load(std::memory_order_acquire);
+    if (cached == 0) {
         int maj = 0, mnr = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
-        cc[dev].store(maj * 10 + mnr + 1);
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            return 0;
+        }
+        cached = maj * 10 + mnr + 1;
+        cc[slot].store(cached, std::memory_order_release);
     }
-    return cc[dev].load() == 71 ? kVoltaCwBytes : 0;
+    return cached == 71 ? kVoltaCwBytes : 0;
 }
 #if defined(L32_VOLTA_PATH)
 // Wrow0: the warp's 16 weight rows of the tile (fp16, row stride ldw, 32-byte aligned); Xh / Xl / Xm: [token][k] activation tiles of the group (stride ldw), NT16 x 16 tokens; Cw: this warp's 16 x kVoltaCwLd floats
@@ -470,7 +503,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
     }
     return make_uint4(out[0], out[1], out[2], out[3]);
 }
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1101__) && !defined(L32_SLOW_DECODE)
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__)) && !defined(L32_SLOW_DECODE)
 // RX 7800 XT (gfx1101, RDNA3): native v_perm_b32 + packed half2 v_pk_sub/fma_f16 decode (exact small integers,
 // zero float conversions, replaces the 8-float scalar fallback on HIP).
 template <int CODE>
@@ -518,7 +551,7 @@ __device__ __forceinline__ uint4 decode8_int(const uint32_t w[2]) {
 
 template <int CODE>
 __device__ __forceinline__ float group_scale(const uint8_t* blk, float Dh, int g) {
-    return Dh * (static_cast<float>(blk[2 + g]) / 255.0f) * (CODE == 8 ? 1.0f : 0.5f);
+    return Dh * div255_u8(blk[2 + g]) * (CODE == 8 ? 1.0f : 0.5f);
 }
 
 // Scale of an activation group: a power of two that brings the group maximum to [2^10, 2^11), so that the fp16 terms hi / mid / lo (which are normal numbers from 2^-14 up) keep their

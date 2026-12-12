@@ -33,15 +33,17 @@ export async function shrinkPicture(file: File, limit = 2 * 1024 * 1024): Promis
         let side = Math.min(1, 2048 / maxDim);
         for (let round = 0; round < 5; round++) {
             const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(bitmap.width * side));
-            canvas.height = Math.max(1, Math.round(bitmap.height * side));
-            const context = canvas.getContext('2d');
-            if (!context) { canvas.width=0;canvas.height=0; break; }
-            context.fillStyle = '#fff';
-            context.fillRect(0, 0, canvas.width, canvas.height);
-            context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-            const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', round < 2 ? 0.9 : 0.75));
-            canvas.width=0;canvas.height=0;
+            let blob: Blob | null = null;
+            try {
+                canvas.width = Math.max(1, Math.round(bitmap.width * side));
+                canvas.height = Math.max(1, Math.round(bitmap.height * side));
+                const context = canvas.getContext('2d');
+                if (!context) break;
+                context.fillStyle = '#fff';
+                context.fillRect(0, 0, canvas.width, canvas.height);
+                context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+                blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', round < 2 ? 0.9 : 0.75));
+            } finally { canvas.width=0;canvas.height=0; }
             if (blob && blob.size <= limit) return new File([blob], file.name.replace(/[.][a-z0-9]+$/i, '') + '.jpg', { type: 'image/jpeg' });
             side *= 0.75;
         }

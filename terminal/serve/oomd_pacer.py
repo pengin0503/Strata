@@ -346,6 +346,8 @@ def _same_file(a: Path, b: Path) -> bool:
 
 
 def _drop_cache(path: Path) -> bool:
+    if _DONTNEED is None or not hasattr(os, "posix_fadvise"):
+        return False
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(path, flags)

@@ -25,14 +25,20 @@ export function computerIdentity(hardware: Hardware) {
     host: hardware.host.name, platform: hardware.host.platform, arch: hardware.host.arch,
     cpu: hardware.cpu.model, cores: hardware.cpu.cores, ram: hardware.memory.totalGb,
     processors: hardware.processors?.map(p => [p.socket, p.model, p.cores]),
-    gpus: hardware.gpus.map(g => [g.id ?? g.index, g.name, g.vramGb, g.backend]),
+    gpus: (hardware.gpus ?? []).map(g => [(typeof g.id === 'string' && g.id.trim()) || g.index, g.name, g.vramGb, g.backend]),
     backend: hardware.accelerator.backend,
   });
 }
 export function defaultProfileKey(hardware: string, variantId: string) { return `${hardware}\n${variantId}`; }
 export function configIdentity(config: ConfigDocument): string {
-  const canonical = (v: unknown): unknown => Array.isArray(v) ? v.map(canonical) : v && typeof v === 'object'
-    ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).map(([k, item]) => [k, canonical(item)])) : v;
+  const canonical = (v: unknown, depth = 0): unknown => {
+    if (depth > 64) return null;
+    if (Array.isArray(v)) return v.map(item => canonical(item, depth + 1));
+    if (v && typeof v === 'object') {
+      return Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).map(([k, item]) => [k, canonical(item, depth + 1)]));
+    }
+    return v;
+  };
   return JSON.stringify(canonical(config));
 }
 export function readProfiles(text: string | null): RunProfiles {
@@ -44,7 +50,7 @@ export function readProfiles(text: string | null): RunProfiles {
   return { schema: 1, profiles, defaults };
 }
 export function saveProfile(store: RunProfiles, profile: RunProfile, makeDefault: boolean): RunProfiles {
-  const snapshot = structuredClone(profile);
+  const snapshot: RunProfile = typeof structuredClone === 'function' ? structuredClone(profile) : JSON.parse(JSON.stringify(profile));
   const next = { ...store, profiles: [...store.profiles.filter(p => p.id !== profile.id), snapshot], defaults: { ...store.defaults } };
   const key = defaultProfileKey(profile.hardware, profile.variantId);
   if (makeDefault) next.defaults[key] = profile.id;
@@ -60,9 +66,11 @@ export function resourceConfig(config: ConfigDocument, use: ComputerUse, hardwar
   };
 }
 export function recommendedConfig(engine: EngineConfig, hardware: Hardware, context = 'recommended', use: ComputerUse = 'shared'): ConfigDocument {
+  const ctx = typeof context === 'string' && context ? context : 'recommended';
+  const expertList = Array.isArray(engine?.expert) ? engine.expert : [];
   return resourceConfig({
     schema: 'strata.engine/1', batchAutomatic: true,
-    beginner: { priority: 'balanced', contextLength: context as ConfigDocument['beginner']['contextLength'], readImages: false, gpuIdle: 'never' },
-    expert: { ...Object.fromEntries(engine.expert.map(p => [p.id, p.recommended])), 'ctx.length': context === 'recommended' ? '128K' : context.toUpperCase() },
+    beginner: { priority: 'balanced', contextLength: ctx as ConfigDocument['beginner']['contextLength'], readImages: false, gpuIdle: 'never' },
+    expert: { ...Object.fromEntries(expertList.map(p => [p.id, p.recommended])), 'ctx.length': ctx === 'recommended' ? '128K' : ctx.toUpperCase() },
   }, use, hardware);
 }

@@ -40,7 +40,7 @@ constexpr size_t kGfx1101LdsMaxBytes = 65536;  // 64 KiB LDS per CU
 constexpr int kLdsPadHalf = 8;                 // +16 B padding: preserves uint4 alignment & avoids 32-bank conflicts
 
 // Wave AA (AA-7): RDNA3 gfx1101 WMMA tile swizzling (GroupSize=8) + s_setprio(1/0) wave priority hints.
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__))
 #define STRATA_RDNA3_WMMA_SETPRIO(prio) __builtin_amdgcn_s_setprio((prio))
 #else
 #define STRATA_RDNA3_WMMA_SETPRIO(prio) ((void) 0)
@@ -62,12 +62,16 @@ __device__ __forceinline__ void rdna3_swizzle_tile_id(
 static bool strata_wmma_gfx11_device() {
     static std::atomic<int> cache[64];   // 0 unknown, 1 yes, 2 no
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
+        return false;
+    }
     int c = cache[dev].load(std::memory_order_acquire);
     if (c == 0) {
         hipDeviceProp_t prop{};
-        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-                        strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
+        const bool got = hipGetDeviceProperties(&prop, dev) == hipSuccess;
+        if (!got) (void) hipGetLastError();
+        const bool ok = got && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
         c = ok ? 1 : 2;
         cache[dev].store(c, std::memory_order_release);
     }
@@ -140,12 +144,12 @@ struct WmmaTraits<__bf16> {
 // WGP-safe LDS-only barrier: prevents ROCm 10.2 clang from dropping lgkmcnt(0) / s_wait_dscnt
 // before s_barrier in WGP mode on gfx11/gfx12.
 static __device__ __forceinline__ void hip_lds_barrier() {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#elif defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
@@ -499,34 +503,25 @@ __global__ void __launch_bounds__(256, 2) gemm_wmma_rdna3_sb_64x128x64(
 
 // Opt-in (default OFF, ΔKLD=0.0 when unset) RDNA3 GroupSize=8 tile swizzling + s_setprio(1/0) + single-buffered LDS.
 static inline bool rdna3_wmma_swizzle_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
-        return v != nullptr && std::atoi(v) > 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_RDNA3_WMMA_SWIZZLE");
+    return v != nullptr && std::atoi(v) > 0;
 }
 
 static inline int wmma_gemm_v2_mode() {
-    static const int m = [] { const char* v = std::getenv("STRATA_WMMA_GEMM_V2"); return v ? std::atoi(v) : 0; }();
-    return m;
+    const char* v = std::getenv("STRATA_WMMA_GEMM_V2");
+    return v != nullptr ? std::atoi(v) : 0;
 }
 
 // Opt-in (default OFF, ΔKLD=0) small-M / Split-K tile dispatch hints for 60-CU gfx1101.
 static inline bool wmma_splitk_hints_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_WMMA_SPLITK_HINTS");
-        return v != nullptr && std::atoi(v) > 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_WMMA_SPLITK_HINTS");
+    return v != nullptr && std::atoi(v) > 0;
 }
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 static inline bool wmma_use_unsloth() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
-        return v != nullptr && std::atoi(v) > 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_WMMA_UNSLOTH");
+    return v != nullptr && std::atoi(v) > 0;
 }
 #endif
 
@@ -535,11 +530,12 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
                                              int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                              void* stream) {
     if (!X || !W || !Y || T <= 0 || N <= 0 || K <= 0) return false;
+    if (T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
     if (K % 16 != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
-    if (ldy < N) return false;
+    if (ldy < N || ldy > (1LL << 30)) return false;
 
     hipStream_t s = static_cast<hipStream_t>(stream);
     const bool aligned16 = ((((uintptr_t) X | (uintptr_t) W) & 15u) == 0);
@@ -548,7 +544,7 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
         dim3 block(256);
         dim3 grid((uint32_t) ((N + 127) / 128), (uint32_t) ((T + 63) / 64), 1);
         gemm_wmma_rdna3_sb_64x128x64<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
-        return true;
+        return hipGetLastError() == hipSuccess;
     }
     const int v2 = wmma_gemm_v2_mode();
     if (aligned16 && v2 >= 1 && T >= 32 && N >= 64 && (K % 32 == 0)) {
@@ -559,7 +555,7 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
         } else {
             gemm_wmma_v2_64x128x32<ElemT, false><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
         }
-        return true;
+        return hipGetLastError() == hipSuccess;
     }
 
     // Opt-in small-M tile hint: for 16 <= T < 32 with wide N >= 64, 64x64_4w gives 4x better W reuse in LDS.
@@ -577,7 +573,7 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
         dim3 grid((uint32_t) ((N + 15) / 16), (uint32_t) ((T + 15) / 16), 1);
         gemm_wmma_16x16_1w<ElemT><<<grid, block, 0, s>>>(X, W, Y, T, N, K, ldy, beta);
     }
-    return true;
+    return hipGetLastError() == hipSuccess;
 }
 
 bool strata_wmma_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y,
@@ -609,12 +605,14 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                            int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream) {
-    if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
+    if (!X || !Wd || !Wi || !lo || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0) return false;
     if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
-    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
+    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || nd > (1LL << 30) || ni > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
+    const int64_t grid64 = mt * ((nd + ni + 127) / 128);
+    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    const unsigned grid = (unsigned) grid64;
     pfg::kernel_hcdown<<<grid, 256, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni,
                                                                             lo, inj, (int) T, (int) K);
     return hipGetLastError() == hipSuccess;
@@ -626,10 +624,12 @@ bool strata_pf_hcdown_silu_bf16(const uint16_t* X, int64_t ldx, const uint16_t* 
     if (!X || !Wd || !Wi || !lo16 || !inj || T < 64 || nd < 1 || ni < 0 || K < 64 || K % 64 != 0 || ldx < K || ldx % 8 != 0)
         return false;
     if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
-    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30)) return false;
+    if (T > (1LL << 30) || K > (1LL << 30) || ldx > (1LL << 30) || nd > (1LL << 30) || ni > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) return false;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    const unsigned grid = (unsigned) (mt * ((nd + ni + 127) / 128));
+    const int64_t grid64 = mt * ((nd + ni + 127) / 128);
+    if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+    const unsigned grid = (unsigned) grid64;
     hipStream_t s = static_cast<hipStream_t>(stream);
     if (out_f16) {
         pfg::kernel_hcdown_silu<true><<<grid, 256, 0, s>>>(X, (int) ldx, Wd, Wi, (int) nd, (int) ni, lo16, inj, (int) T, (int) K, inv_hc);
@@ -667,7 +667,7 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
     if (ldx < K || ldw < K || ldx % 8 != 0 || ldw % 8 != 0 || ldx > (1LL << 30) || ldw > (1LL << 30)) return false;
-    if (ldy < N || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
+    if (ldy < N || ldy > (1LL << 30) || T > (1LL << 30) || N > (1LL << 30) || K > (1LL << 30)) return false;
     if (!strata_wmma_gfx11_device()) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_f16(X, ldx, W, ldw, Y, T, N, K, ldy, beta, stream);
@@ -678,10 +678,13 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int acc = beta == 1.0f ? 1 : 0;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    static const bool bk64 = [] { const char* v = std::getenv("STRATA_PF_BK64"); return !v || v[0] != '0'; }();
+    const char* bk64_env = std::getenv("STRATA_PF_BK64");
+    const bool bk64 = !bk64_env || bk64_env[0] != '0';
     const bool setprio = rdna3_wmma_swizzle_enabled();
     if (N >= 1024 && bk64 && K % 64 == 0) {
-        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        const int64_t grid64 = mt * ((N + 255) / 256);
+        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel_bk64<true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
                                                         (int) ldy, acc, (int) ldx, (int) ldw);
@@ -690,7 +693,9 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
                                                          (int) ldy, acc, (int) ldx, (int) ldw);
         }
     } else if (N >= 1024) {
-        const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
+        const int64_t grid64 = mt * ((N + 255) / 256);
+        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel<256, 64, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
                                                             (int) ldy, acc, (int) ldx, (int) ldw);
@@ -699,7 +704,9 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
                                                              (int) ldy, acc, (int) ldx, (int) ldw);
         }
     } else {
-        const unsigned grid = (unsigned) (mt * ((N + 127) / 128));
+        const int64_t grid64 = mt * ((N + 127) / 128);
+        if (grid64 <= 0 || grid64 > 0xFFFFFFFFLL) return false;
+        const unsigned grid = (unsigned) grid64;
         if (setprio) {
             pfg::kernel<128, 32, true><<<grid, 256, 0, s>>>((const _Float16*) X, (const _Float16*) W, Y, (int) T, (int) N, (int) K,
                                                             (int) ldy, acc, (int) ldx, (int) ldw);

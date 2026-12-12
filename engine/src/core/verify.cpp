@@ -23,6 +23,9 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#include "strata/core/sota_verify_hook.hpp"
+#endif
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -608,6 +611,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     ++windows;
     progress_at("decode");
     progress_beat();
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if (strata::core::sota_verify_hook_active()) {
+        strata::core::SotaVerifyStepInput sota_in{};
+        sota_in.window_t = (T > 0) ? static_cast<uint32_t>(T) : 1u;
+        sota_in.pos0 = pos0;
+        const int64_t sota_rem_cells =
+            (pos0 >= 0 && T >= 0 && max_cells > pos0 && (max_cells - pos0) > T)
+                ? (max_cells - pos0 - T)
+                : 0;
+        sota_in.kv_free_slots = static_cast<uint32_t>(
+            std::min<int64_t>(sota_rem_cells, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+        const auto sota_plan = strata::core::sota_verify_compute_step_plan(sota_in);
+        strata::core::sota_verify_emit_telemetry_once("verify", &sota_plan);
+    }
+#endif
     return true;
 }
 

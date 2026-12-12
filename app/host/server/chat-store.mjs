@@ -48,13 +48,14 @@ export function storeFailure(error) {
   return new ChatStoreError(error?.message ?? 'The chat could not be written.', 500, code ?? 'write-failed');
 }
 
-export function createChatStore({ dir, io = realIo, privateDir = () => {}, now = () => new Date() }) {
+export function createChatStore(opts = {}) {
+  const { dir, io = realIo, privateDir = () => {}, now = () => new Date() } = opts && typeof opts === 'object' ? opts : {};
   if (typeof dir !== 'string' || !dir.trim() || dir.includes('\0')) {
     throw new ChatStoreError('A valid chat store directory is required.', 500, 'bad-dir');
   }
   const root = join(dir, 'chats');
   const conflictsDir = join(root, 'conflicts');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  try { mkdirSync(root, { recursive: true, mode: 0o700 }); } catch (e) { throw storeFailure(e); }
   try { privateDir(root); } catch { /* the folder is inside the profile; the tighter ACL is best effort */ }
   let tmpCount = 0;
   let index = new Map();   // id -> entry
@@ -93,17 +94,18 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     } catch { /* every chat is read below */ }
     for (const id of files) {
       const known = saved?.get(id);
-      if (known && Number.isFinite(known.rev)) {
+      if (known) {
         try { const st = statSync(fileOf(id)); if (st.mtimeMs < indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
       }
       try {
-        const parsed = JSON.parse(readFileSync(fileOf(id), 'utf8'));
+        const raw = readFileSync(fileOf(id), 'utf8');
+        const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a chat file');
         // A chat saved by a newer Strata (a higher format) is not damaged: it is kept apart, never offered for deletion, never overwritten.
         if (Number.isInteger(parsed.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
         if (parsed.v !== CHAT_FORMAT || !parsed.session || typeof parsed.session !== 'object' || Array.isArray(parsed.session) || parsed.session.id !== id) throw new Error('not a chat file');
         const rev = Number.isInteger(parsed.rev) && parsed.rev >= 1 ? parsed.rev : 1;
-        map.set(id, entryOf(id, rev, parsed.session, statSync(fileOf(id)).size));
+        map.set(id, entryOf(id, rev, parsed.session, bytesOf(raw)));
       } catch { damaged.add(id); }
     }
     index = map;
@@ -116,7 +118,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       await io.writeFile(temp, text, { sync });
       for (let attempt = 0; ; attempt++) {
         try { await io.rename(temp, path); break; }
-        catch (e) { if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; await new Promise(r => setTimeout(r, 40 * (attempt + 1))); }   // an antivirus scan holds the file for a moment on Windows
+        catch (e) { if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; await new Promise(r => { const t = setTimeout(r, 40 * (attempt + 1)); t.unref?.(); }); }   // an antivirus scan holds the file for a moment on Windows
       }
     } catch (e) {
       try { await io.unlink(temp); } catch { /* nothing to remove */ }
@@ -158,7 +160,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     async read(id) {
       if (!validChatId(id) || !index.has(id)) return null;
       try { return await io.readFile(fileOf(id), 'utf8'); }
-      catch (e) { if (e?.code === 'ENOENT') { index.delete(id); return null; } throw storeFailure(e); }
+      catch (e) { if (e?.code === 'ENOENT') { index.delete(id); indexDirty = true; return null; } throw storeFailure(e); }
     },
     /**
      * Save one chat. `sessionText` is the chat's JSON as the page wrote it. Resolves { id, rev, bytes, conflict }.
@@ -248,6 +250,7 @@ export async function drainChatStore(chatStore, opts) {
     if (chatStore && typeof chatStore.idle === 'function') await chatStore.idle();
     return true;
   })();
+  wait.catch(() => {});
   const timedOut = new Promise(resolve => {
     timer = setTimeout(() => resolve(false), limit);
     timer.unref?.();

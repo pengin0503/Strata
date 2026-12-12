@@ -10,7 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__F16C__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 #include <immintrin.h>
 #endif
 
@@ -152,7 +152,7 @@ inline float safe_bf16_to_fp32_impl(uint16_t h, const DequantSafeOptions& opts, 
     return apply_scalar_safety(out, opts, had_nonfinite);
 }
 
-// Fast Zen 5 AVX-512F / unrolled Q2_0 block dequantizer using 4-entry LUT {-d, 0, +d, +2d}.
+// Fast Zen 5 AVX-512F / AVX2 / unrolled Q2_0 block dequantizer using 4-entry LUT {-d, 0, +d, +2d}.
 inline void dequant_block_q2_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
@@ -165,16 +165,26 @@ inline void dequant_block_q2_0_fast(const uint8_t* block, float* out, const Dequ
     const __m512 vlut = _mm512_load_ps(lut16);
     const __m512i mask3 = _mm512_set1_epi32(0x03);
     const __m512i shifts = _mm512_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6);
-    // Unpack 4 bytes -> 16 2-bit codes per ZMM store (4 iterations = 64 elements).
+    const __m512i q32 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs)));
+    const __m512i step4 = _mm512_set1_epi32(4);
+    __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    // Unpack 4 bytes -> 16 2-bit codes per ZMM store via single vpermd (4 iterations = 64 elements).
     for (int g = 0; g < 4; ++g) {
-        const uint8_t b0 = qs[g * 4 + 0];
-        const uint8_t b1 = qs[g * 4 + 1];
-        const uint8_t b2 = qs[g * 4 + 2];
-        const uint8_t b3 = qs[g * 4 + 3];
-        const __m512i bytes = _mm512_setr_epi32(
-            b0, b0, b0, b0, b1, b1, b1, b1, b2, b2, b2, b2, b3, b3, b3, b3);
+        const __m512i bytes = _mm512_permutexvar_epi32(idx, q32);
         const __m512i codes = _mm512_and_si512(_mm512_srlv_epi32(bytes, shifts), mask3);
         _mm512_storeu_ps(out + g * 16, _mm512_permutexvar_ps(codes, vlut));
+        idx = _mm512_add_epi32(idx, step4);
+    }
+#elif defined(__AVX2__)
+    const __m256 vlut = _mm256_setr_ps(-d, 0.0f, d, 2.0f * d, -d, 0.0f, d, 2.0f * d);
+    const __m256i mask3 = _mm256_set1_epi32(0x03);
+    const __m256i shifts = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    for (int g = 0; g < 8; ++g) {
+        const int b0 = qs[g * 2 + 0];
+        const int b1 = qs[g * 2 + 1];
+        const __m256i bytes = _mm256_setr_epi32(b0, b0, b0, b0, b1, b1, b1, b1);
+        const __m256i codes = _mm256_and_si256(_mm256_srlv_epi32(bytes, shifts), mask3);
+        _mm256_storeu_ps(out + g * 8, _mm256_permutevar8x32_ps(vlut, codes));
     }
 #else
     const float lut[4] = {-d, 0.0f, d, 2.0f * d};
@@ -189,7 +199,7 @@ inline void dequant_block_q2_0_fast(const uint8_t* block, float* out, const Dequ
 #endif
 }
 
-// Fast Zen 5 AVX-512F / unrolled Q4_0 block dequantizer.
+// Fast Zen 5 AVX-512F / AVX2 / unrolled Q4_0 block dequantizer.
 inline void dequant_block_q4_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
@@ -204,6 +214,16 @@ inline void dequant_block_q4_0_fast(const uint8_t* block, float* out, const Dequ
     const __m512i hi = _mm512_sub_epi32(_mm512_srli_epi32(q32, 4), bias8);
     _mm512_storeu_ps(out, _mm512_mul_ps(_mm512_cvtepi32_ps(lo), vd));
     _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(hi), vd));
+#elif defined(__AVX2__)
+    const __m256 vd = _mm256_set1_ps(d);
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i bias8 = _mm256_set1_epi32(8);
+    const __m256i q0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs)));
+    const __m256i q1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8)));
+    _mm256_storeu_ps(out, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(q0, mask0f), bias8)), vd));
+    _mm256_storeu_ps(out + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(q1, mask0f), bias8)), vd));
+    _mm256_storeu_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_srli_epi32(q0, 4), bias8)), vd));
+    _mm256_storeu_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_srli_epi32(q1, 4), bias8)), vd));
 #else
     for (int j = 0; j < 16; j += 4) {
         const uint8_t b0 = qs[j + 0], b1 = qs[j + 1], b2 = qs[j + 2], b3 = qs[j + 3];
@@ -219,7 +239,7 @@ inline void dequant_block_q4_0_fast(const uint8_t* block, float* out, const Dequ
 #endif
 }
 
-// Fast Zen 5 AVX-512F / unrolled Q8_0 block dequantizer.
+// Fast Zen 5 AVX-512F / AVX2 / unrolled Q8_0 block dequantizer.
 inline void dequant_block_q8_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
@@ -230,6 +250,12 @@ inline void dequant_block_q8_0_fast(const uint8_t* block, float* out, const Dequ
     const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
     _mm512_storeu_ps(out, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0)), vd));
     _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1)), vd));
+#elif defined(__AVX2__)
+    const __m256 vd = _mm256_set1_ps(d);
+    for (int g = 0; g < 32; g += 8) {
+        const __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + g));
+        _mm256_storeu_ps(out + g, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8)), vd));
+    }
 #else
     for (int j = 0; j < 32; j += 4) {
         out[j + 0] = static_cast<float>(static_cast<int8_t>(qs[j + 0])) * d;
@@ -240,7 +266,7 @@ inline void dequant_block_q8_0_fast(const uint8_t* block, float* out, const Dequ
 #endif
 }
 
-// Fast Zen 5 AVX-512F / alignment-safe Q5_0 block dequantizer.
+// Fast Zen 5 AVX-512F / AVX2 / alignment-safe Q5_0 block dequantizer.
 inline void dequant_block_q5_0_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                     bool& had_nonfinite) noexcept {
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
@@ -258,6 +284,25 @@ inline void dequant_block_q5_0_fast(const uint8_t* block, float* out, const Dequ
     const __m512i x_hi = _mm512_sub_epi32(_mm512_mask_or_epi32(hi4, static_cast<__mmask16>(h >> 16), hi4, bit4), bit4);
     _mm512_storeu_ps(out, _mm512_mul_ps(_mm512_cvtepi32_ps(x_lo), vd));
     _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(x_hi), vd));
+#elif defined(__AVX2__)
+    const __m256 vd = _mm256_set1_ps(d);
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i mask1 = _mm256_set1_epi32(1);
+    const __m256i bias16 = _mm256_set1_epi32(16);
+    const __m256i sh0 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i sh8 = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i vh_lo = _mm256_set1_epi32(static_cast<int>(h));
+    const __m256i vh_hi = _mm256_set1_epi32(static_cast<int>(h >> 16));
+    const __m256i q0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs)));
+    const __m256i q1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8)));
+    const __m256i b0 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_lo, sh0), mask1), 4);
+    const __m256i b1 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_lo, sh8), mask1), 4);
+    const __m256i b2 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_hi, sh0), mask1), 4);
+    const __m256i b3 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_hi, sh8), mask1), 4);
+    _mm256_storeu_ps(out, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(q0, mask0f), b0), bias16)), vd));
+    _mm256_storeu_ps(out + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(q1, mask0f), b1), bias16)), vd));
+    _mm256_storeu_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(q0, 4), b2), bias16)), vd));
+    _mm256_storeu_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_or_si256(_mm256_srli_epi32(q1, 4), b3), bias16)), vd));
 #else
     for (int j = 0; j < 16; ++j) {
         const int x0 = static_cast<int>(qs[j] & 0x0Fu) | static_cast<int>(((h >> static_cast<unsigned>(j)) & 1u) << 4u);
@@ -268,11 +313,60 @@ inline void dequant_block_q5_0_fast(const uint8_t* block, float* out, const Dequ
 #endif
 }
 
-// Fast Zen 5 AVX-512F IQ4_NL block dequantizer.
+// Fast Zen 5 AVX-512F / AVX2 / alignment-safe Q5_1 block dequantizer.
+inline void dequant_block_q5_1_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
+                                    bool& had_nonfinite) noexcept {
+    const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
+    const float m = safe_fp16_to_fp32_impl(safe_read_u16_le(block + 2), opts, had_nonfinite);
+    const uint32_t h = safe_read_u32_le(block + 4);
+    const uint8_t* qs = block + 8;
+#if defined(__AVX512F__)
+    const __m512 vd = _mm512_set1_ps(d);
+    const __m512 vm = _mm512_set1_ps(m);
+    const __m512i mask0f = _mm512_set1_epi32(0x0F);
+    const __m512i bit4 = _mm512_set1_epi32(16);
+    const __m128i q_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m512i q32 = _mm512_cvtepu8_epi32(q_bytes);
+    const __m512i lo4 = _mm512_and_si512(q32, mask0f);
+    const __m512i hi4 = _mm512_srli_epi32(q32, 4);
+    const __m512i x_lo = _mm512_mask_or_epi32(lo4, static_cast<__mmask16>(h & 0xFFFFu), lo4, bit4);
+    const __m512i x_hi = _mm512_mask_or_epi32(hi4, static_cast<__mmask16>(h >> 16), hi4, bit4);
+    _mm512_storeu_ps(out, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(x_lo), vd), vm));
+    _mm512_storeu_ps(out + 16, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(x_hi), vd), vm));
+#elif defined(__AVX2__)
+    const __m256 vd = _mm256_set1_ps(d);
+    const __m256 vm = _mm256_set1_ps(m);
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i mask1 = _mm256_set1_epi32(1);
+    const __m256i sh0 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i sh8 = _mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i vh_lo = _mm256_set1_epi32(static_cast<int>(h));
+    const __m256i vh_hi = _mm256_set1_epi32(static_cast<int>(h >> 16));
+    const __m256i q0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs)));
+    const __m256i q1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8)));
+    const __m256i b0 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_lo, sh0), mask1), 4);
+    const __m256i b1 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_lo, sh8), mask1), 4);
+    const __m256i b2 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_hi, sh0), mask1), 4);
+    const __m256i b3 = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(vh_hi, sh8), mask1), 4);
+    _mm256_storeu_ps(out, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_or_si256(_mm256_and_si256(q0, mask0f), b0)), vd), vm));
+    _mm256_storeu_ps(out + 8, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_or_si256(_mm256_and_si256(q1, mask0f), b1)), vd), vm));
+    _mm256_storeu_ps(out + 16, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_or_si256(_mm256_srli_epi32(q0, 4), b2)), vd), vm));
+    _mm256_storeu_ps(out + 24, _mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_or_si256(_mm256_srli_epi32(q1, 4), b3)), vd), vm));
+#else
+    for (int j = 0; j < 16; ++j) {
+        const int x0 = static_cast<int>(qs[j] & 0x0Fu) | static_cast<int>(((h >> static_cast<unsigned>(j)) & 1u) << 4u);
+        const int x1 = static_cast<int>(qs[j] >> 4u) | static_cast<int>(((h >> static_cast<unsigned>(j + 16)) & 1u) << 4u);
+        out[j] = static_cast<float>(x0) * d + m;
+        out[j + 16] = static_cast<float>(x1) * d + m;
+    }
+#endif
+}
+
+// Fast Zen 5 AVX-512F / AVX2 / safe-scalar IQ4_NL block dequantizer.
 inline void dequant_block_iq4_nl_fast(const uint8_t* block, float* out, const DequantSafeOptions& opts,
                                       bool& had_nonfinite) noexcept {
-#if defined(__AVX512F__) && defined(__AVX2__)
     const float d = safe_fp16_to_fp32_impl(safe_read_u16_le(block), opts, had_nonfinite);
+#if defined(__AVX512F__) && defined(__AVX2__)
     const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(strata::kvalues_iq4nl)));
     const __m256i mask256 = _mm256_set1_epi8(0x0F);
     const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 2));
@@ -285,10 +379,27 @@ inline void dequant_block_iq4_nl_fast(const uint8_t* block, float* out, const De
     const __m128i hi_i8 = _mm256_extracti128_si256(vals, 1);
     _mm512_storeu_ps(out, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8))));
     _mm512_storeu_ps(out + 16, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8))));
+#elif defined(__AVX2__)
+    const __m256i lut256 = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(strata::kvalues_iq4nl)));
+    const __m256i mask256 = _mm256_set1_epi8(0x0F);
+    const __m128i codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 2));
+    const __m128i hi_codes = _mm_srli_epi16(codes, 4);
+    const __m256i idx = _mm256_and_si256(
+        _mm256_inserti128_si256(_mm256_castsi128_si256(codes), hi_codes, 1), mask256);
+    const __m256i vals = _mm256_shuffle_epi8(lut256, idx);
+    const __m256 scale = _mm256_set1_ps(d);
+    const __m128i lo_i8 = _mm256_castsi256_si128(vals);
+    const __m128i hi_i8 = _mm256_extracti128_si256(vals, 1);
+    _mm256_storeu_ps(out, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8))));
+    _mm256_storeu_ps(out + 8, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)))));
+    _mm256_storeu_ps(out + 16, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8))));
+    _mm256_storeu_ps(out + 24, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)))));
 #else
-    (void) opts;
-    (void) had_nonfinite;
-    strata::dequantize_iq4_nl(block, out);
+    const uint8_t* qs = block + 2;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = d * static_cast<float>(strata::kvalues_iq4nl[qs[j] & 0x0Fu]);
+        out[j + 16] = d * static_cast<float>(strata::kvalues_iq4nl[qs[j] >> 4u]);
+    }
 #endif
 }
 
@@ -381,6 +492,14 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
                     _mm512_storeu_ps(dst + i, _mm512_cvtph_ps(h16));
                 }
             }
+#elif defined(__AVX2__) && defined(__F16C__)
+            if (!post_scan) {
+                for (; i + 8 <= dst_elems; i += 8) {
+                    if (i + 64 < dst_elems) prefetch_l1(src + (i + 64) * 2);
+                    const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
+                    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h8));
+                }
+            }
 #endif
             for (; i < dst_elems; ++i) {
                 dst[i] = safe_fp16_to_fp32_impl(safe_read_u16_le(src + i * 2), opts, had_nonfinite);
@@ -396,6 +515,15 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
                     const __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 2));
                     const __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16);
                     _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(u32));
+                }
+            }
+#elif defined(__AVX2__)
+            if (!post_scan) {
+                for (; i + 8 <= dst_elems; i += 8) {
+                    if (i + 64 < dst_elems) prefetch_l1(src + (i + 64) * 2);
+                    const __m128i u16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
+                    const __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16);
+                    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(u32));
                 }
             }
 #endif
@@ -432,7 +560,7 @@ DequantStatus dequantize_row_safe(int32_t ggml_type,
             for (size_t b = 0; b < nblocks; ++b) {
                 if (b + 2 < nblocks) prefetch_l1(src + (b + 2) * 24);
                 if (b + 8 < nblocks) prefetch_l2(src + (b + 8) * 24);
-                strata::dequantize_q5_1(src + b * 24, dst + b * 32);
+                dequant_block_q5_1_fast(src + b * 24, dst + b * 32, opts, had_nonfinite);
             }
             break;
         }
@@ -545,7 +673,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < 64; ++j) {
                     const float v = out[j];
                     const bool finite = std::isfinite(v) && std::isfinite(d);
-                    const bool ok = finite && ((v == -d) || (v == 0.0f) || (v == d) || (v == 2.0f * d) || (d == 0.0f));
+                    const bool ok = finite && ((v == -d) || (v == 0.0f) || (v == d) || (v == 2.0f * d));
                     if (!ok) {
                         ++bad;
                         if (bad < 4)

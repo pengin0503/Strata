@@ -529,11 +529,22 @@ def format_svm1_manifest(handles: Sequence[str]) -> bytes:
 
 
 def write_concatenated_sve(target: Path, sources: Sequence[Path]) -> Path:
-    """Concatenate legacy ``SVE1`` embedding files into ``target``."""
-    with target.open("wb") as dst:
-        for src in sources:
-            with Path(src).open("rb") as src_fh:
-                shutil.copyfileobj(src_fh, dst, length=1024 * 1024)
+    """Atomically concatenate legacy ``SVE1`` embedding files into ``target``."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with tmp.open("wb") as dst:
+            for src in sources:
+                with Path(src).open("rb") as src_fh:
+                    shutil.copyfileobj(src_fh, dst, length=1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
     return target
 
 
@@ -599,9 +610,6 @@ def encode_images_wire(
             raise ValueError(stripped[4:].strip() or "the engine refused ENC")
         if stripped.startswith("ENC OK "):
             replies.append(stripped[4:])
-            continue
-        if time.monotonic() > deadline:
-            raise EngineDiedError("the engine did not answer the ENC command")
     return replies
 
 
@@ -754,17 +762,29 @@ class DynamicVisionController:
 
     @staticmethod
     def _readline_bounded(stream: Any, *, timeout_s: float = 60.0, max_bytes: int = 65536) -> str:
+        eff_timeout = (
+            max(0.0, float(timeout_s))
+            if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and math.isfinite(timeout_s)
+            else 60.0
+        )
         if os.name != "nt":
             fileno = getattr(stream, "fileno", None)
             if callable(fileno):
                 try:
                     fd = fileno()
-                except (OSError, ValueError, io.UnsupportedOperation if 'io' in globals() else AttributeError):
+                except (OSError, ValueError, AttributeError):
                     fd = -1
                 if isinstance(fd, int) and fd >= 0:
-                    ready, _, _ = select.select([fd], [], [], timeout_s)
-                    if not ready:
-                        raise TimeoutError(f"CPU vision sidecar timed out after {timeout_s:.1f}s")
+                    if hasattr(select, "poll"):
+                        poller = select.poll()
+                        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                        events = poller.poll(int(eff_timeout * 1000.0))
+                        if not events:
+                            raise TimeoutError(f"CPU vision sidecar timed out after {eff_timeout:.1f}s")
+                    else:
+                        ready, _, _ = select.select([fd], [], [], eff_timeout)
+                        if not ready:
+                            raise TimeoutError(f"CPU vision sidecar timed out after {eff_timeout:.1f}s")
         return str(stream.readline(max_bytes))
 
     def close_sidecar(self) -> None:
@@ -933,7 +953,8 @@ class DynamicVisionController:
     ) -> List[Tuple[Path, int]]:
         if self.proc is None or self.proc.poll() is not None:
             self._start_cpu_sidecar()
-        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+        if self.proc is None or self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError("CPU vision sidecar pipes are unavailable")
 
         det_list = list(details) if details is not None else [None] * len(sources)
         out_list: List[Tuple[Path, int]] = []
@@ -969,7 +990,10 @@ class DynamicVisionController:
                     reply = self._readline_bounded(self.proc.stdout, timeout_s=VISION_ENCODE_TIMEOUT_S, max_bytes=65536).strip()
                     if not reply.startswith("OK "):
                         raise ValueError(f"CPU vision sidecar failed: {reply!r}")
-                    n_tok = int(reply.split()[1])
+                    reply_parts = reply.split()
+                    if len(reply_parts) < 2:
+                        raise ValueError(f"CPU vision sidecar returned malformed reply: {reply!r}")
+                    n_tok = int(reply_parts[1])
                     final_path = self.dir / f"{stem}.sve"
                     os.replace(part, final_path)
                     self._cache_put(key, final_path, n_tok, protect=batch_keys)
@@ -989,7 +1013,8 @@ class DynamicVisionController:
             for k in added_keys:
                 entry = self.cache.pop(k, None)
                 if entry is not None:
-                    entry[0].unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        entry[0].unlink(missing_ok=True)
             raise
         return out_list
 
@@ -1117,8 +1142,8 @@ class DynamicVisionController:
                         for _, stem, data in group:
                             img = self.dir / f"{stem}-{tag}.img"
                             part = self.dir / f"{stem}-{tag}.part"
-                            img.write_bytes(data)
                             jobs.append((img, part))
+                            img.write_bytes(data)
                         use_budget = eff_max > 0 and (eff_max, eff_min) != (start_max, start_min)
                         lines = self.engine.encode_images(
                             jobs,
@@ -1126,8 +1151,12 @@ class DynamicVisionController:
                             max_tokens=eff_max if use_budget else 0,
                             min_tokens=eff_min if use_budget else 0,
                         )
+                        if len(lines) != len(group):
+                            raise ValueError(f"ENC reply count mismatch: expected {len(group)}, got {len(lines)}")
                         for (key, stem, _), (_, part), line in zip(group, jobs, lines):
                             parts = line.split()
+                            if len(parts) < 2:
+                                raise ValueError(f"malformed ENC reply: {line!r}")
                             n = int(parts[1])
                             out = self.dir / f"{stem}.sve"
                             os.replace(part, out)
@@ -1159,7 +1188,8 @@ class DynamicVisionController:
                     self._media_handles.pop(k, None)
                     if entry is not None:
                         self._path_handles.pop(str(entry[0]), None)
-                        entry[0].unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            entry[0].unlink(missing_ok=True)
                 raise
             except ValueError as e:
                 msg = str(e)

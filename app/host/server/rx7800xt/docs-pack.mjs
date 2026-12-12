@@ -133,7 +133,8 @@ export class InMemoryDocsIndex {
   }
 
   addDocuments(docs = []) {
-    if (!Array.isArray(docs)) return;
+    if (!Array.isArray(docs) || docs.length === 0) return;
+    let changed = false;
     for (const raw of docs) {
       if (!raw || !raw.doc_id) continue;
       const pack = String(raw.pack ?? 'default');
@@ -144,10 +145,22 @@ export class InMemoryDocsIndex {
       for (const t of tTok) tf.set(t, (tf.get(t) ?? 0) + 2);
       for (const t of bTok) tf.set(t, (tf.get(t) ?? 0) + 1);
       const entry = { ...doc, tf, length: tTok.length * 2 + bTok.length };
-      this._docs.push(entry);
-      this._byKey.set(`${pack}::${doc.doc_id}`, entry);
-      if (!this._byKey.has(`*::${doc.doc_id}`)) this._byKey.set(`*::${doc.doc_id}`, entry);
+      const key = `${pack}::${doc.doc_id}`;
+      const existing = this._byKey.get(key);
+      if (existing) {
+        const idx = this._docs.indexOf(existing);
+        if (idx >= 0) this._docs[idx] = entry;
+        else this._docs.push(entry);
+      } else {
+        this._docs.push(entry);
+      }
+      this._byKey.set(key, entry);
+      if (!this._byKey.has(`*::${doc.doc_id}`) || this._byKey.get(`*::${doc.doc_id}`) === existing) {
+        this._byKey.set(`*::${doc.doc_id}`, entry);
+      }
+      changed = true;
     }
+    if (!changed) return;
     this._df.clear();
     let totalLen = 0;
     for (const d of this._docs) {
@@ -214,6 +227,7 @@ export function createDocsPackEngine(opts) {
   const enabled = isDocsPacksEnabled(env);
   const resolvedDir = resolvePacksDir({ env, platform, packsDir });
   let initialized = false;
+  let closed = false;
   let initPromise = null;
   let backend = enabled ? 'uninitialized' : 'disabled';
   let fallbackReason = null;
@@ -221,19 +235,22 @@ export function createDocsPackEngine(opts) {
   const memoryIndex = new InMemoryDocsIndex(fallbackDocs);
 
   async function ensureInit() {
-    if (initialized || !enabled) return;
+    if (initialized || !enabled || closed) return;
     if (!initPromise) {
       initPromise = (async () => {
         try {
           let entries = [];
           if (existsSync(resolvedDir)) {
-            try { entries = readdirSync(resolvedDir); } catch { entries = []; }
+            try { entries = readdirSync(resolvedDir, { withFileTypes: true }); } catch { entries = []; }
           }
           const dbFiles = entries
-            .filter(f => typeof f === 'string' && f.endsWith('.pack.db') && !f.includes('\0'))
+            .filter(e => e && !e.isDirectory() && typeof e.name === 'string' && e.name.endsWith('.pack.db') && e.name !== '.pack.db' && !e.name.includes('\0') && !e.name.includes('/') && !e.name.includes('\\'))
+            .map(e => e.name)
             .sort()
             .map(f => ({ pack: basename(f, '.pack.db'), path: join(resolvedDir, f) }));
-          const sqliteMod = await sqliteLoader();
+          let sqliteMod = null;
+          try { sqliteMod = await sqliteLoader(); } catch { sqliteMod = null; }
+          if (closed) return;
           if (!sqliteMod?.DatabaseSync || dbFiles.length === 0) {
             backend = 'memory-bm25';
             fallbackReason = !sqliteMod?.DatabaseSync ? 'node:sqlite unavailable' : 'no .pack.db files found';
@@ -248,6 +265,7 @@ export function createDocsPackEngine(opts) {
           ];
           let fts5Ok = true;
           for (const file of dbFiles) {
+            if (closed) break;
             let db = null;
             try {
               db = new sqliteMod.DatabaseSync(toSqliteReadOnlyUri(file.path), { readOnly: true });
@@ -255,6 +273,7 @@ export function createDocsPackEngine(opts) {
               const probe = db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS fts5").get();
               if (probe && Number(probe.fts5) === 0) throw new Error('no such module: fts5');
               db.prepare('SELECT doc_id, title FROM docs_fts LIMIT 0').all();
+              if (closed) { try { db.close(); } catch {} break; }
               sqliteHandles.push({ pack: file.pack, db });
             } catch (err) {
               if (FTS5_MISSING_RE.test(String(err?.message ?? err))) {
@@ -262,13 +281,14 @@ export function createDocsPackEngine(opts) {
                 fallbackReason = 'no such module: fts5';
               }
               if (db) try { db.close(); } catch {}
+              if (!fts5Ok) break;
             }
           }
-          if (!fts5Ok) {
+          if (!fts5Ok || closed) {
             for (const h of sqliteHandles) try { h.db.close(); } catch {}
             sqliteHandles.length = 0;
           }
-          backend = (fts5Ok && sqliteHandles.length > 0) ? 'sqlite-fts5' : 'memory-bm25';
+          backend = closed ? 'closed' : (fts5Ok && sqliteHandles.length > 0) ? 'sqlite-fts5' : 'memory-bm25';
         } finally {
           initialized = true;
         }
@@ -286,8 +306,10 @@ export function createDocsPackEngine(opts) {
     },
     async search(options = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', results: [], total: 0 };
+      if (closed) return { enabled: true, backend: 'closed', fallbackReason, results: [], total: 0 };
       const { query, pack = null, limit = 5 } = options && typeof options === 'object' ? options : {};
       await ensureInit();
+      if (closed) return { enabled: true, backend: 'closed', fallbackReason, results: [], total: 0 };
       const rawLimit = Number(limit);
       const maxResults = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(20, Math.floor(rawLimit))) : 5;
       if (backend === 'sqlite-fts5' && sqliteHandles.length > 0) {
@@ -325,8 +347,10 @@ export function createDocsPackEngine(opts) {
     },
     async read(options = {}) {
       if (!enabled) return { enabled: false, backend: 'disabled', document: null };
+      if (closed) return { enabled: true, backend: 'closed', document: null };
       const { doc_id, pack = null, offset = 0, max_chars = 4000 } = options && typeof options === 'object' ? options : {};
       await ensureInit();
+      if (closed) return { enabled: true, backend: 'closed', document: null };
       if (typeof doc_id !== 'string' || doc_id.trim() === '') {
         return { enabled: true, backend, document: null };
       }
@@ -368,8 +392,10 @@ export function createDocsPackEngine(opts) {
       return { enabled: true, backend, document: memoryIndex.read(doc_id, { pack, offset, maxChars: max_chars }) };
     },
     close() {
+      closed = true;
       for (const h of sqliteHandles) try { h.db.close(); } catch {}
       sqliteHandles.length = 0;
+      if (enabled) backend = 'closed';
     },
   };
 }

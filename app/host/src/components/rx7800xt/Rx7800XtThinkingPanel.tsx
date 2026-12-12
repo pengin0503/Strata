@@ -1,4 +1,4 @@
-import { useMemo, useState, type FC } from "react";
+import { useId, useMemo, useRef, useState, type FC, type KeyboardEvent } from "react";
 import {
   clampThinkBudget,
   extendThinkingBudget,
@@ -36,19 +36,28 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
   onExtendThinking,
 }) => {
   const [open, setOpen] = useState<boolean>(defaultOpen);
+  const contentId = useId();
+  const toggleBtnRef = useRef<HTMLButtonElement>(null);
+
+  const safeTokens = Number.isFinite(thinkingTokens) && thinkingTokens >= 0 ? thinkingTokens : 0;
+  const safeElapsedMs = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : 0;
+  const safePrefill = typeof prefillTokS === "number" && Number.isFinite(prefillTokS) && prefillTokS >= 0 ? prefillTokS : null;
+  const safeDecode = typeof decodeTokS === "number" && Number.isFinite(decodeTokS) && decodeTokS >= 0 ? decodeTokS : null;
+  const safeBudget = Number.isFinite(currentThinkBudget) ? currentThinkBudget : 768;
+
   const summary = useMemo(
     () =>
       formatThinkingSpeedSummary({
-        thinkingTokens,
-        elapsedMs,
-        prefillTokS,
-        decodeTokS,
+        thinkingTokens: safeTokens,
+        elapsedMs: safeElapsedMs,
+        prefillTokS: safePrefill,
+        decodeTokS: safeDecode,
         truncated,
       }),
-    [thinkingTokens, elapsedMs, prefillTokS, decodeTokS, truncated]
+    [safeTokens, safeElapsedMs, safePrefill, safeDecode, truncated]
   );
 
-  const clampedCurrentBudget = clampThinkBudget(currentThinkBudget);
+  const clampedCurrentBudget = clampThinkBudget(safeBudget);
   const nextBudget = extendThinkingBudget(clampedCurrentBudget, "step");
   const canExtend = nextBudget > clampedCurrentBudget;
 
@@ -58,12 +67,24 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
     onOpenChange?.(next);
   };
 
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.keyCode === 229 || e.key === "Process") return;
+    if (open && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      onOpenChange?.(false);
+      toggleBtnRef.current?.focus();
+    }
+  };
+
   return (
     <div
       className="rx7800xt-thinking-panel"
       data-testid="rx7800xt-thinking-panel"
       data-open={String(open)}
       data-truncated={String(summary.isTruncated)}
+      onKeyDown={handleKeyDown}
       style={{
         borderRadius: 8,
         border: "1px solid var(--border, rgba(148,163,184,0.25))",
@@ -74,8 +95,10 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <button
+          ref={toggleBtnRef}
           type="button"
           aria-expanded={open}
+          aria-controls={contentId}
           onClick={handleToggle}
           style={{
             display: "inline-flex",
@@ -125,6 +148,8 @@ export const Rx7800XtThinkingPanel: FC<Rx7800XtThinkingPanelProps> = ({
 
       {open && (
         <pre
+          id={contentId}
+          tabIndex={0}
           data-testid="rx7800xt-thinking-content"
           style={{
             marginTop: 8,

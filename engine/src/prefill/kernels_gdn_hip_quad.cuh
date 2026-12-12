@@ -41,6 +41,9 @@ constexpr int QCB = 32;                         // columns per block
 constexpr int QTH = QCB * 4;                    // threads per block: 4 Wave32 waves, 4 lanes per column
 constexpr int QRS = 36;                         // staged row-group stride (32 rows + 4 pad: bank-conflict-free)
 constexpr int QPF = HT * 2 * S / 4 / QTH;       // float4 of q/k each thread prefetches per chunk (2)
+static_assert(S == 128, "kernels_gdn_hip_quad.cuh requires S == 128");
+static_assert(S % QCB == 0 && (HT * 2 * S) % (4 * QTH) == 0, "QCB/QPF alignment mismatch");
+static_assert(QRS >= 32 && (QRS & 3) == 0, "QRS must be >= 32 and 16-byte aligned for float4 LDS access");
 
 __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                               const float* __restrict__ gate,
@@ -50,6 +53,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_kernel(float* __restrict_
     __shared__ float sgb[2][2][HT];                         // [buffer][gate | beta][token]
     __shared__ float sv[2][HT][QCB];                        // [buffer][token][column] v
     static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad_kernel LDS exceeds gfx1101 64 KiB/CU");
+    if (T <= 0) return;
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * QCB + cl;   // row group, column in block / head
@@ -150,6 +154,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_pp_kernel(float* __restri
     __shared__ float sgb[2][2][HT];                         // [buffer][gate | beta][token]
     __shared__ float sv[2][HT][QCB];                        // [buffer][token][column] v
     static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad_pp_kernel LDS exceeds gfx1101 64 KiB/CU");
+    if (T <= 0) return;
     const int head = blockIdx.x / (S / QCB), cb = blockIdx.x % (S / QCB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl = wave * 8 + (lane & 7), col = cb * QCB + cl;   // row group, column in block / head
@@ -262,6 +267,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad_pp_kernel(float* __restri
 // A lane's two columns share the k / q rows from LDS and run two independent FMA dependency chains per Wave32 wave.
 constexpr int C2CB = 64;                          // columns per block
 constexpr int C2PF = HT * 2 * S / 4 / QTH;        // float4 of q/k each thread prefetches per chunk (2)
+static_assert(S % C2CB == 0 && (HT * 2 * S) % (4 * QTH) == 0, "C2CB/C2PF alignment mismatch");
 __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                 const float* __restrict__ gate,
                                                                 const float* __restrict__ beta,
@@ -270,6 +276,7 @@ __global__ void __launch_bounds__(QTH, 2) gdn_rec_quad2c_kernel(float* __restric
     __shared__ float sgb[2][2][HT];
     __shared__ float sv[2][HT][C2CB];
     static_assert(sizeof(sqk) + sizeof(sgb) + sizeof(sv) <= 65536u, "gdn_rec_quad2c_kernel LDS exceeds gfx1101 64 KiB/CU");
+    if (T <= 0) return;
     const int head = blockIdx.x / (S / C2CB), cb = blockIdx.x % (S / C2CB);
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int g = lane >> 3, cl0 = wave * 16 + (lane & 7), cl1 = cl0 + 8;   // the lane's two columns in the block
@@ -379,6 +386,7 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __
                                                                  uint16_t* __restrict__ y16,
                                                                  int64_t rows, int64_t ld16) {
     __shared__ float wsum[2][4];
+    if (rows <= 0) return;
     const int col = threadIdx.x;
     const float gam = gamma[col];
     int buf = 0;
@@ -396,7 +404,8 @@ __global__ void __launch_bounds__(S, 4) gdn_out_norm_loop_kernel(const float* __
         __syncthreads();
         const float ss = wsum[buf][0] + wsum[buf][1] + wsum[buf][2] + wsum[buf][3];
         const float bp = oc * rsqrtf(ss / (float) S + eps) * gam, sg = sigm(z[at]);
-        const size_t o16 = (size_t) (row / HV) * ld16 + (size_t) (row % HV) * S + col;
+        const size_t urow = (size_t) row;
+        const size_t o16 = (urow / (size_t) HV) * (size_t) ld16 + (urow % (size_t) HV) * S + col;
         if constexpr (WY) {
             const float v = bp * sg;
             y[at] = v;

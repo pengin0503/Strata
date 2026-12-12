@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
+import glob
 import hashlib
 import json
 import math
@@ -33,6 +34,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -590,7 +592,7 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
             sp = {k: int(md[k]) for k in md if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
             tk = ST.Tokenizer(list(toks), list(merges), list(types) if isinstance(types, list) else None, pre, sp)
             entry = {"ok": True, "seconds": round(time.time() - t0, 2)}
-            if text_probe and all(ch in tk.ids for ch in G_BYTE_CHARS):
+            if text_probe and all(ch in tk.ids for ch in _byte_chars()):
                 probe = "def f(x):\n\treturn x  # café 你好\n"
                 ids = tk.encode(probe)
                 entry["roundtrip"] = tk.decode(ids) == probe
@@ -603,12 +605,15 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     return r
 
 
+_BYTE_CHARS_CACHE: list[str] | None = None
+
+
 def _byte_chars():
-    import strata_tokenizer as ST
-    return sorted(ST.BYTE_TO_UNICODE.values())
-
-
-G_BYTE_CHARS = _byte_chars()
+    global _BYTE_CHARS_CACHE
+    if _BYTE_CHARS_CACHE is None:
+        import strata_tokenizer as ST
+        _BYTE_CHARS_CACHE = sorted(ST.BYTE_TO_UNICODE.values())
+    return _BYTE_CHARS_CACHE
 
 
 def template_report(md: dict) -> dict:
@@ -688,7 +693,13 @@ def hf_list(repo: str, rev: str, subdir: str = "") -> list[dict]:
             raise ValueError("HF tree response is not a JSON list")
         out.extend(e for e in page if isinstance(e, dict))
         m = re.search(r'<([^>]+)>;\s*rel="next"', link)
-        url = m.group(1) if m else None
+        if m:
+            next_url = urllib.parse.urljoin(url, m.group(1))
+            if urllib.parse.urlparse(next_url).scheme not in ("http", "https"):
+                raise ValueError("HF pagination Link has unsupported scheme: %r" % (next_url,))
+            url = next_url
+        else:
+            url = None
     return [e for e in out if e.get("type") == "file" and isinstance(e.get("path"), str) and e["path"].lower().endswith(".gguf")]
 
 
@@ -740,7 +751,7 @@ def mtp_report(md: dict, arch: str | None, names: set[str], siblings: list[str])
     n = md.get(p + "nextn_predict_layers")
     in_file = bool(n) or any(".nextn." in x for x in names)
     sep = [s for s in siblings if re.search(r"mtp|draft", s, re.I)]
-    return {"in_file_layers": int(n) if isinstance(n, int) else 0, "nextn_tensors": sorted(x for x in names if ".nextn." in x)[:8],
+    return {"in_file_layers": int(n) if isinstance(n, int) and not isinstance(n, bool) else 0, "nextn_tensors": sorted(x for x in names if ".nextn." in x)[:8],
             "in_file": in_file, "separate_drafter_files": sep}
 
 
@@ -796,13 +807,16 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
     # ---- split completeness
     split = {"count": md.get("split.count"), "found": len(files), "complete": True, "problems": []}
     sc = md.get("split.count")
-    if isinstance(sc, int) and sc > 1:
-        nos = sorted(f.md.get("split.no") for f in files)
-        if nos != list(range(sc)):
+    if isinstance(sc, int) and not isinstance(sc, bool) and sc > 1:
+        nos = sorted(
+            (f.md.get("split.no") for f in files),
+            key=lambda x: (not isinstance(x, int) or isinstance(x, bool), x if isinstance(x, int) and not isinstance(x, bool) else 0),
+        )
+        if any(not isinstance(n, int) or isinstance(n, bool) for n in nos) or nos != list(range(sc)):
             split["complete"] = False
-            split["problems"].append("shards present: %s of %d" % ([n + 1 for n in nos if isinstance(n, int)], sc))
+            split["problems"].append("shards present: %s of %d" % ([n + 1 for n in nos if isinstance(n, int) and not isinstance(n, bool)], sc))
         total = md.get("split.tensors.count")
-        if isinstance(total, int) and total != len(names):
+        if isinstance(total, int) and not isinstance(total, bool) and total != len(names):
             split["complete"] = False
             split["problems"].append("split.tensors.count is %d, the shards hold %d" % (total, len(names)))
     elif len(files) > 1:
@@ -897,7 +911,6 @@ def verdict(rep: dict, arch: str | None) -> dict:
     elif arch is not None and arch not in OTHER_ENGINES:
         blockers.append("architecture '%s' is not a family Strata knows and no key set fits qwen4exp or qwen35moe" % arch)
     # ---- dense / expert-less models
-    md_experts = rep["geometry"]["n_expert"] if rep["geometry"] else None
     if rep["quant"]["roles"].get("routed_gate") is None and rep["tensor_count"] and fam is not None:
         blockers.append("no routed expert tensors: a dense model is a new engine path")
     # ---- quant support
@@ -960,7 +973,7 @@ def verdict(rep: dict, arch: str | None) -> dict:
             notes.append("known layer types under a new name: architecture '%s' must be added to model_family_from_arch (and its %s guard)" % (arch, fam))
         if fam == "qwen35moe":
             shape_fields = rep["qwen35_limit_violations"]
-        path = {"qwen4exp": "the Flash-Next engine path (src/program, src/kernels)", "qwen35moe": "src/qwen35 (strata-q36)"}[fam]
+        path = {"qwen4exp": "the Flash-Next engine path (src/program, src/kernels)", "qwen35moe": "src/qwen35 (strata-q36)"}.get(fam)
         backends = usable
     if case == "B" and fam == "qwen4exp":
         notes.append("kernels are compiled for the Flash-Next shape (include/strata/core/geometry.hpp): a rebuild with another geometry header, "
@@ -1018,10 +1031,10 @@ def draft_entry(rep: dict, files: list[FileInfo], arch: str | None) -> tuple[dic
         cfg["geometry"] = {k: g[k] for k in ("n_embd", "n_layers", "n_expert", "n_expert_used", "n_ff", "n_head", "n_head_kv", "head_dim", "qsa_interval")}
         if fam == "qwen35moe":
             # setup.py OWN_PATH_FAMILIES['qwen36']: "kv_bytes_per_token": 11 * 2 * 256 * 2 * 4 and "state_gb" (the GDN recurrent state)
-            n_gdn = g["n_layers"] - n_attn
+            n_gdn = max(0, g["n_layers"] - n_attn)
             entry["kv_bytes_per_token"] = (n_attn + g["n_mtp_layers"]) * 2 * g["head_dim"] * g["n_head_kv"] * 4
             entry["state_gb"] = round((n_gdn * g["ssm_v_heads"] * g["ssm_state_size"] ** 2 * 4 +
-                                       n_gdn * (g["ssm_d_conv"] - 1) * g["ssm_conv_channels"] * 4) / 1e9, 2)
+                                       n_gdn * max(0, g["ssm_d_conv"] - 1) * g["ssm_conv_channels"] * 4) / 1e9, 2)
             cfg["kv_bytes_per_token"], cfg["state_gb"] = entry["kv_bytes_per_token"], entry["state_gb"]
         entry["models"] = {"FILL-IN-QUANT": {"about": "FILL-IN", "ram_gb": math.ceil(size / 1e9 * 1.4),
                                               "_ram_gb": "estimate: file size x 1.4, rounded up; measure before use"}}
@@ -1050,7 +1063,7 @@ def collect(args) -> tuple[list[FileInfo], list[str]]:
             paths.append(pp)
             m = SHARD_RE.match(pp.name)
             if m:                                   # any shard of a set stands for the set
-                for q in sorted(pp.parent.glob("%s-*-of-%s.gguf" % (m.group("stem"), m.group("n")))):
+                for q in sorted(pp.parent.glob("%s-*-of-%s.gguf" % (glob.escape(m.group("stem")), m.group("n")))):
                     if q not in paths:
                         paths.append(q)
         else:
@@ -1120,7 +1133,7 @@ def render(report: dict) -> str:
                        % (tk["model"], tk["pre"], tk["n_tokens"], tk["n_merges"], tk.get("same_vocabulary_as_flash_next"),
                           (tk.get("builds") or {}).get("ok", "not tried")))
             out.append("  chat template: %s, tool calls: %s, thinking tags: %s"
-                       % (ct.get("known_as") or ct.get("sha256", "none")[:12], ct.get("tool_call_format"), ct.get("has_think_tags")))
+                       % (ct.get("known_as") or (ct.get("sha256") or "none")[:12], ct.get("tool_call_format"), ct.get("has_think_tags")))
             out.append("  MTP: in file %s, drafter files %s; picture readers: %s"
                        % (s["mtp"]["in_file"], s["mtp"]["separate_drafter_files"] or "none",
                           [(p["file"], p["projector_type"], "ours" if p["supported"] else "NOT ours") for p in s["projectors"]] or "none"))
@@ -1146,7 +1159,28 @@ def main(argv=None) -> int:
     t_read = time.time() - t0
     report = run(infos, build_tokenizer=not a.no_tokenizer_build)
     report["seconds"] = {"headers": round(t_read, 1), "total": round(time.time() - t0, 1)}
-    pathlib.Path(a.out).write_text(json.dumps(report, indent=1, default=str, allow_nan=False), encoding="utf-8")
+    out_path = pathlib.Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd_owned = False
+            fh.write(json.dumps(report, indent=1, default=str, allow_nan=False).encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     if not a.quiet:
         print(render(report))
         print("\nJSON: %s   (%.1f s, headers %.1f s)" % (a.out, report["seconds"]["total"], t_read))

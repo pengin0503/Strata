@@ -8,6 +8,7 @@ turns' compressed tool results stay byte-identical on follow-up turns and preser
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -58,10 +59,9 @@ _ERROR_LINE_RE = re.compile(
     r"|\bexception\b|\bassert(?:ion)?(?:error)?\b|\bsummary\b)",
     re.IGNORECASE,
 )
-_DIFF_STAT_ADD_RE = re.compile(r"^\+[^+]")
-_DIFF_STAT_DEL_RE = re.compile(r"^-[^-]")
 _HTML_DIV_RE = re.compile(r"</div", re.IGNORECASE)
 _HTML_BODY_OR_SCRIPT_RE = re.compile(r"</(?:body|script)", re.IGNORECASE)
+_WS_RUN_RE = re.compile(r"[ \t]+")
 
 # Bounded LRU cache for deterministic compress_text() results so multi-turn conversations do not
 # re-scan historical tool outputs on every turn.
@@ -266,7 +266,7 @@ class _HtmlTextExtractor(HTMLParser):
 
     def extracted(self) -> str:
         raw = "".join(self._parts)
-        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        lines = [_WS_RUN_RE.sub(" ", line).strip() for line in raw.splitlines()]
         compact: list[str] = []
         for line in lines:
             if line or (compact and compact[-1] != ""):
@@ -313,10 +313,15 @@ def _compress_diff(text: str) -> str | None:
         while header_end < len(sec) and not sec[header_end].startswith("@@"):
             header_end += 1
         body = sec[header_end:]
-        changed = [ln for ln in body if _DIFF_STAT_ADD_RE.match(ln) or _DIFF_STAT_DEL_RE.match(ln)]
-        if len(changed) > 100 and len(body) > 70:
-            adds = sum(1 for ln in body if _DIFF_STAT_ADD_RE.match(ln))
-            dels = sum(1 for ln in body if _DIFF_STAT_DEL_RE.match(ln))
+        adds = 0
+        dels = 0
+        for ln in body:
+            if len(ln) >= 2:
+                if ln[0] == "+" and ln[1] != "+":
+                    adds += 1
+                elif ln[0] == "-" and ln[1] != "-":
+                    dels += 1
+        if adds + dels > 100 and len(body) > 70:
             omitted = len(body) - 65
             out.extend(sec[:header_end])
             out.extend(body[:40])
@@ -417,7 +422,7 @@ def _compress_plain(text: str) -> str | None:
 
     middle = text[head_cut:tail_cut]
     middle_lines = middle.splitlines()
-    highlights = [ln for ln in middle_lines if _ERROR_LINE_RE.search(ln)][:15]
+    highlights = [(ln[:500] + "..." if len(ln) > 500 else ln) for ln in middle_lines if _ERROR_LINE_RE.search(ln)][:15]
     parts = [text[:head_cut].rstrip("\n")]
     parts.append(
         f"[... {len(middle_lines)} lines / {len(middle)} chars omitted (context_compress BETA)]"
@@ -474,7 +479,7 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
     """Resolve the tool name for each message (via _call_id, message name, or positional call pairing)."""
     by_id: dict[str, str] = {}
     for msg in messages:
-        if msg.get("role") != "assistant":
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
         calls = msg.get("tool_calls")
         if not isinstance(calls, list):
@@ -492,17 +497,17 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
     i = 0
     n = len(messages)
     while i < n:
-        if messages[i].get("role") != "tool":
+        if not isinstance(messages[i], dict) or messages[i].get("role") != "tool":
             i += 1
             continue
         j = i
-        while j < n and messages[j].get("role") == "tool":
+        while j < n and isinstance(messages[j], dict) and messages[j].get("role") == "tool":
             j += 1
         # _order_chat_tool_results / _order_tool_results drop _call_id after aligning each tool run
         # positionally with the preceding assistant turn's tool_calls.
         run_calls: list[str | None] = []
         k = i - 1
-        while k >= 0 and messages[k].get("role") == "assistant":
+        while k >= 0 and isinstance(messages[k], dict) and messages[k].get("role") == "assistant":
             calls = messages[k].get("tool_calls")
             if isinstance(calls, list):
                 prefix: list[str | None] = []
@@ -526,12 +531,18 @@ def _resolve_tool_names(messages: list[dict[str, Any]]) -> list[str | None]:
     return resolved
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def _estimate_text_tokens(text: str, count_tokens: Callable[[str], int] | None = None) -> int:
     if not text:
         return 0
     if count_tokens is not None:
-        return max(0, int(count_tokens(text)))
-    return max(1, (len(text.encode("utf-8")) + 2) // 3)
+        counted = count_tokens(text)
+        if _is_finite_number(counted):
+            return max(0, int(counted))
+    return max(1, (len(text.encode("utf-8", errors="replace")) + 2) // 3)
 
 
 def _estimate_message_tokens(
@@ -569,7 +580,7 @@ def _estimate_message_tokens(
                     total += _estimate_text_tokens(args, count_tokens)
                 elif args is not None:
                     total += _estimate_text_tokens(
-                        json.dumps(args, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+                        json.dumps(args, ensure_ascii=False, separators=(",", ":"), sort_keys=True, default=str),
                         count_tokens,
                     )
     return total
@@ -586,7 +597,7 @@ def auto_watermark_index(
     resend historical messages verbatim, i* is invariant across all subsequent turns once crossed,
     keeping both the 0..75% uncompressed prefix and the >= i* compressed suffix byte-identical in KV.
     """
-    if max_context <= 0 or not messages:
+    if not _is_finite_number(max_context) or max_context <= 0 or not messages:
         return len(messages)
     limit = int(max_context * AUTO_WATERMARK_RATIO)
     cum = 0
@@ -612,8 +623,9 @@ def compress_messages(
     if mode not in MODES:
         return messages, {"applied": False, "compressed": 0, "chars_before": 0, "chars_after": 0}
     try:
+        safe_max_ctx = int(max_context) if _is_finite_number(max_context) else 0
         start_idx = (
-            auto_watermark_index(messages, int(max_context or 0), count_tokens)
+            auto_watermark_index(messages, safe_max_ctx, count_tokens)
             if mode == AUTO
             else 0
         )
@@ -632,7 +644,7 @@ def compress_messages(
         chars_before = 0
         chars_after = 0
         for idx, msg in enumerate(messages):
-            if idx < start_idx or msg.get("role") != "tool":
+            if idx < start_idx or not isinstance(msg, dict) or msg.get("role") != "tool":
                 out.append(msg)
                 continue
             tname = tool_names[idx]

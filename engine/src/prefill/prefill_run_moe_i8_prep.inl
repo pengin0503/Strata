@@ -36,7 +36,7 @@
                         // writes the rows of Dm the combine reads.  Not with a layer the fused kernels take (they are the faster path on the
                         // cards that have them), (in a build with MMQ) a layer the CPU share took experts of, a peer, STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4
                         // tails, Hadamard-folded or nibble layers; and only for groups of 256 entries or more (native_expert_i8_prompt).
-                        static const bool i8_group_env = env_cfg::prefill_group_gather();   // the group walk's own switch: the I8 launches ride on it
+                        const bool i8_group_env = env_cfg::prefill_group_gather();   // the group walk's own switch: the I8 launches ride on it
                         strata::kernels::NativeExpertLayout i8_L{};
                         bool i8_l = false;
                         bool i8_few = false;   // the few-rows route: the layer's groups run on native_expert_grouped, the activations as quantize_q8_1_rows makes them
@@ -106,9 +106,8 @@
                             fz_staged_l = true;
                             if (!use_mmq) {   // a fused-only layer (the class default, or STRATA_PF_STAGED_FO=1): said once
 #if !defined(STRATA_PF_OWN_ONLY)   // a build without MMQ says it in its start-up line (own_only_line.hpp)
-                                static bool said_fo = false;
-                                if (!said_fo) {
-                                    said_fo = true;
+                                static std::atomic<bool> said_fo{false};
+                                if (!said_fo.exchange(true, std::memory_order_relaxed)) {
                                     std::fprintf(stderr, "strata prefill: a layer with no MMQ tile reads prompt pieces below %lld tokens on the fused kernels' staged group "
                                                          "entry, routed experts only. STRATA_PF_STAGED_FO=0 keeps the old rule.\n", (long long) stream_all_min());
                                 }
@@ -118,8 +117,8 @@
                             else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
                         if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
-                            if (static bool said = false; !said) {
-                                said = true;
+                            static std::atomic<bool> said{false};
+                            if (!said.exchange(true, std::memory_order_relaxed)) {
                                 if (strata::kernels::native_expert_i8_by_default()) {
 #if !defined(STRATA_PF_OWN_ONLY)   // a build without MMQ says what runs in its start-up line (own_only_line.hpp), per chunk size: this one would be wrong above the P100's stream floor
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 kernels (the default of this build or graphics card; STRATA_EXPERT_I8=0 goes back to the old kernels)\n");
@@ -131,7 +130,9 @@
                                 if (m.fr_xq) cudaFree(m.fr_xq);
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
-                                if (cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                const size_t n_blocks = ((size_t) N + 31u) / 32u;
+                                if (cudaMalloc(&m.fr_xq, (size_t) T * n_blocks * 36u) != cudaSuccess) {
+                                    (void) cudaGetLastError();
                                     m.fr_xq = nullptr;
                                     err = "prefill: int8 experts: no memory for the activations";
                                     return false;
@@ -139,6 +140,7 @@
                                 m.fr_xq_rows = T;
                             }
                             if (m.i8_rec == nullptr && cudaMalloc((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
+                                (void) cudaGetLastError();
                                 m.i8_rec = nullptr;
                                 err = "prefill: int8 experts: no memory for the group record";
                                 return false;
@@ -198,10 +200,10 @@
                                         a = b;
                                     }
                                 }
-                                if (m.bounds_host.size() > bounds_ints(m.g->n_expert)) {
-                                    err = "prefill: STRATA_PF_GROUP_SCRATCH's bounds table overflowed";
-                                    return false;
-                                }
+                            }
+                            if (m.bounds_host.size() > bounds_ints(m.g->n_expert)) {
+                                err = "prefill: group bounds table overflowed";
+                                return false;
                             }
                             if (grp_mapped) {
                                 int32_t* bh = m.grp_host + 3 * m.grp_tk;
@@ -221,7 +223,7 @@
                             // products beat the per-group MMQ at this layer's rows per expert, H can be q8_1 in one pass
                             // (no Hadamard, NVFP4 or FP4 rows; not STRATA_DBG_NAN, which reads H in floats), and not the
                             // fused layout (its Hq holds stream_all_min() - 1 tokens' rows).
-                            static const bool ws_dbg = env_cfg::dbg_nan();
+                            const bool ws_dbg = env_cfg::dbg_nan();
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
                                 lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
@@ -243,8 +245,8 @@
                                 }
                                 ws_layer = all && ((uint64_t) (uintptr_t) ip_base | at | lay.fmt[(size_t) l].down_off) % ws::kAlign == 0;
                                 if (ws_layer) {
-                                    if (static bool said_ws = false; !said_ws) {
-                                        said_ws = true;
+                                    static std::atomic<bool> said_ws{false};
+                                    if (!said_ws.exchange(true, std::memory_order_relaxed)) {
                                         std::fprintf(stderr, "strata prefill: a resident layer's experts weight-stationary, one "
                                                              "launch per product (STRATA_MMQ_WS=1)\n");
                                     }

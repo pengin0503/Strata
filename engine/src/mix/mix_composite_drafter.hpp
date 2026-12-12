@@ -80,15 +80,8 @@ class SuffixV3Drafter {
           it->second.push(pos, config_.bucket_cap);
           return;
         }
+        // compact_history_and_rebuild_index() already re-indexes history_.size() - 1.
         compact_history_and_rebuild_index();
-        const std::size_t new_pos = history_.size() - 1;
-        if (history_.size() >= config_.min_match_len) {
-          const uint64_t new_key = hash_suffix_ending_at(new_pos);
-          if (ngram_index_.size() < config_.max_index_keys ||
-              ngram_index_.find(new_key) != ngram_index_.end()) {
-            ngram_index_[new_key].push(new_pos, config_.bucket_cap);
-          }
-        }
         return;
       }
       ngram_index_[key].push(pos, config_.bucket_cap);
@@ -654,11 +647,18 @@ class CompositeDrafterPolicy {
       }
       const double a = alpha_hat(kind);
       const int limit_k = std::min(capped_max_k, avail_k);
+      double e_tau = 1.0;
       for (int k = 1; k <= limit_k; ++k) {
+        e_tau = 1.0 + a * e_tau;  // Bit-identical Horner step to expected_accepted_tokens(k, a)
         const double c_d = draft_cost(kind, k);
         const double c_v = verify_cost(k);
-        const double e_tau = expected_accepted_tokens(k, a);
-        const double sp = net_speedup(k, a, c_d, c_v);
+        double sp = 0.0;
+        if (std::isfinite(c_d) && std::isfinite(c_v) && c_d >= 0.0 && c_v >= 0.0) {
+          const double total_cost = c_d + c_v;
+          if (std::isfinite(total_cost) && total_cost > 0.0) {
+            sp = e_tau / total_cost;
+          }
+        }
         if (sp > best_score) {
           best_score = sp;
           best.drafter = kind;

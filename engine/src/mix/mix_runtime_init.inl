@@ -2,7 +2,8 @@
     void init(const std::string& mix_path, const std::string& ple_path, int ctx_len, uint64_t cap_mib,
               bool enable_spec = false,
               const strata::kernels::PleIoOptions& ple_io = strata::kernels::PleIoOptions{}) {
-        max_ctx = ((ctx_len + 3) / 4) * 4;
+        const int clamped_ctx = std::max(ctx_len, 4);
+        max_ctx = ((clamped_ctx + 3) / 4) * 4;
         const int alloc_n = enable_spec ? kMaxN : 1;
         check_hip(hipStreamCreate(&stream), "hipStreamCreate");
         check_hip(hipStreamCreateWithFlags(&stream2, hipStreamNonBlocking), "hipStreamCreate2");
@@ -76,6 +77,7 @@
         int g_idx = 0;
         for (int l = 0; l < kLayers; ++l) {
             if (!model.layers()[l].is_qsa) {
+                if (g_idx >= 30) { std::fprintf(stderr, "ERROR: GDN layer count exceeds 30\n"); std::exit(1); }
                 uint8_t* base = d_gdn_state_buf + static_cast<size_t>(g_idx++) * g_stride;
                 gdn_states[l].S = reinterpret_cast<float*>(base);
                 gdn_states[l].hist = reinterpret_cast<float*>(base + g_sb);
@@ -122,16 +124,16 @@
                 size_t free_b = 0, total_b = 0;
                 if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
                     const size_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
-                    size_t cap_mib = 15360;
+                    size_t safe_cap_mib = (cap_mib >= 4096 && cap_mib < 15360) ? static_cast<size_t>(cap_mib) : 15360;
                     if (const char* cap_env = std::getenv("STRATA_HIP_SAFE_CAP_MIB")) {
                         const long long v = std::atoll(cap_env);
-                        if (v >= 4096) cap_mib = static_cast<size_t>(v);
+                        if (v >= 4096) safe_cap_mib = static_cast<size_t>(v);
                     }
                     const size_t a_scb_est = strata::q4lite::attn_scratch_bytes(attn_shape, alloc_n, max_ctx);
                     // Reserve decode scratch + prefill workspace + 640 MiB safety margin
                     const size_t reserve_b = a_scb_est + 640ULL * 1024ULL * 1024ULL;
-                    const size_t cap_b = cap_mib * 1024ULL * 1024ULL;
-                    const size_t avail_b = (cap_b > used_b + reserve_b) ? (cap_b - used_b - reserve_b) : 0;
+                    const size_t cap_b = (safe_cap_mib >= (total_b >> 20)) ? total_b : (safe_cap_mib * 1024ULL * 1024ULL);
+                    const size_t avail_b = (cap_b > used_b && (cap_b - used_b) > reserve_b) ? (cap_b - used_b - reserve_b) : 0;
                     if (hot_layer_bytes > 0) {
                         max_vram_layers = static_cast<int>(std::min<size_t>(10, avail_b / hot_layer_bytes));
                     }
@@ -141,6 +143,7 @@
             int n_vram = 0, n_ram = 0;
             for (int l = 0; l < kLayers; ++l) {
                 if (model.layers()[l].is_qsa) {
+                    if (a_idx >= 10) { std::fprintf(stderr, "ERROR: QSA layer count exceeds 10\n"); std::exit(1); }
                     uint8_t* ext_base = d_attn_state_buf + static_cast<size_t>(a_idx) * ext_sb;
                     uint8_t* kv_base_dev = nullptr;
                     const bool is_vram = (a_idx < max_vram_layers);
@@ -188,6 +191,7 @@
             int a_idx = 0;
             for (int l = 0; l < kLayers; ++l) {
                 if (model.layers()[l].is_qsa) {
+                    if (a_idx >= 10) { std::fprintf(stderr, "ERROR: QSA layer count exceeds 10\n"); std::exit(1); }
                     uint8_t* base = d_attn_state_buf + static_cast<size_t>(a_idx++) * a_sb;
                     strata::q4lite::attn_state_assign(attn_shape, max_ctx, base, attn_states[l]);
                     strata::q4lite::attn_state_reset(attn_shape, attn_states[l], stream);
@@ -333,9 +337,32 @@
     }
 
     bool load_lora(const std::string& lhl_path, float user_scale, std::string& err) {
+        auto free_lora_state = [&]() {
+            if (d_lora_A) { (void) hipFree(d_lora_A); d_lora_A = nullptr; }
+            if (d_lora_B) { (void) hipFree(d_lora_B); d_lora_B = nullptr; }
+            if (d_lora_z) { (void) hipFree(d_lora_z); d_lora_z = nullptr; }
+            if (d_layer_lora_z) { (void) hipFree(d_layer_lora_z); d_layer_lora_z = nullptr; }
+            if (d_layer_lora_z2) { (void) hipFree(d_layer_lora_z2); d_layer_lora_z2 = nullptr; }
+            for (auto& ll : layer_loras) {
+                if (ll.attn_A) { (void) hipFree(ll.attn_A); ll.attn_A = nullptr; }
+                if (ll.attn_B) { (void) hipFree(ll.attn_B); ll.attn_B = nullptr; }
+                if (ll.sh_A) { (void) hipFree(ll.sh_A); ll.sh_A = nullptr; }
+                if (ll.sh_B) { (void) hipFree(ll.sh_B); ll.sh_B = nullptr; }
+                if (ll.moe_A) { (void) hipFree(ll.moe_A); ll.moe_A = nullptr; }
+                if (ll.moe_B) { (void) hipFree(ll.moe_B); ll.moe_B = nullptr; }
+                ll.attn_r = ll.sh_r = ll.moe_r = 0;
+            }
+            layer_loras.clear();
+            lora_rank = 0;
+            lora_eff_scale = 0.0f;
+            layer_lora_scale = 0.0f;
+            has_layer_lora = false;
+            lora_mib = 0.0;
+        };
         if (strata::mix::GgufLoraHost::is_gguf_file(lhl_path)) {
             strata::mix::GgufLoraHost g;
             if (!g.load_from_file(lhl_path, kLayers, err)) return false;
+            free_lora_state();
             size_t total_bytes = 0;
             auto upload_u16 = [&](const std::vector<uint16_t>& v, uint16_t*& dst, const char* tag) {
                 if (v.empty()) return;
@@ -355,32 +382,36 @@
             }
             layer_loras.assign(static_cast<size_t>(kLayers), LayerLoraGpu{});
             int n_active_layers = 0;
+            int max_layer_rank = 512;
             for (int il = 0; il < kLayers; ++il) {
                 const auto& src = g.layers[il];
                 auto& dst = layer_loras[il];
                 bool any = false;
-                if (src.attn_out.rank > 0) {
+                if (src.attn_out.rank > 0 && !src.attn_out.a_f16.empty() && !src.attn_out.b_f16.empty()) {
                     upload_u16(src.attn_out.a_f16, dst.attn_A, "gguf attn A");
                     upload_u16(src.attn_out.b_f16, dst.attn_B, "gguf attn B");
                     dst.attn_r = src.attn_out.rank;
+                    max_layer_rank = std::max(max_layer_rank, dst.attn_r);
                     any = true;
                 }
-                if (src.sh_down.rank > 0) {
+                if (src.sh_down.rank > 0 && !src.sh_down.a_f16.empty() && !src.sh_down.b_f16.empty()) {
                     upload_u16(src.sh_down.a_f16, dst.sh_A, "gguf sh A");
                     upload_u16(src.sh_down.b_f16, dst.sh_B, "gguf sh B");
                     dst.sh_r = src.sh_down.rank;
+                    max_layer_rank = std::max(max_layer_rank, dst.sh_r);
                     any = true;
                 }
-                if (src.moe_down.rank > 0) {
+                if (src.moe_down.rank > 0 && !src.moe_down.a_f16.empty() && !src.moe_down.b_f16.empty()) {
                     upload_u16(src.moe_down.a_f16, dst.moe_A, "gguf moe A");
                     upload_u16(src.moe_down.b_f16, dst.moe_B, "gguf moe B");
                     dst.moe_r = src.moe_down.rank;
+                    max_layer_rank = std::max(max_layer_rank, dst.moe_r);
                     any = true;
                 }
                 if (any) ++n_active_layers;
             }
             if (n_active_layers > 0) {
-                const size_t lz_bytes = static_cast<size_t>(kMaxN) * 512 * sizeof(float);
+                const size_t lz_bytes = static_cast<size_t>(kMaxN) * static_cast<size_t>(max_layer_rank) * sizeof(float);
                 check_hip(hipMalloc(&d_layer_lora_z, lz_bytes), "d_layer_lora_z");
                 check_hip(hipMalloc(&d_layer_lora_z2, lz_bytes), "d_layer_lora_z2");
                 total_bytes += 2 * lz_bytes;
@@ -418,6 +449,7 @@
             a_ptr = a_f16.data();
             b_ptr = b_f16.data();
         }
+        free_lora_state();
         const size_t a_bytes = static_cast<size_t>(lora.rank) * kD * sizeof(uint16_t);
         const size_t b_bytes = static_cast<size_t>(kV) * lora.rank * sizeof(uint16_t);
         const size_t z_bytes = static_cast<size_t>(kMaxN) * lora.rank * sizeof(float);

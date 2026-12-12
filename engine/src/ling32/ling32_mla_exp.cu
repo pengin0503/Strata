@@ -92,27 +92,15 @@ __device__ __forceinline__ void cp_async_wait() {
 
 // ---------------------------------------------------------------------------------------------------------------- weights: BF16 -> fp16 x 256
 __device__ __forceinline__ float quad_max(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
-    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
-    return v;
-#else
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
     v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
     return v;
-#endif
 }
 
 __device__ __forceinline__ float quad_sum(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
-    return v;
-#else
     v += __shfl_xor_sync(0xffffffffu, v, 1);
     v += __shfl_xor_sync(0xffffffffu, v, 2);
     return v;
-#endif
 }
 
 __global__ void __launch_bounds__(256) mla_exp_cvt_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
@@ -445,7 +433,7 @@ __global__ void __launch_bounds__(32 * WARPS, 1) mla_exp_attn_kernel(const float
 __global__ void __launch_bounds__(kVD) mla_exp_final_kernel(const float* __restrict__ Oacc, const float* __restrict__ ML, const float* __restrict__ gate, float* __restrict__ out, int H) {
     const size_t th = static_cast<size_t>(blockIdx.x) * H + blockIdx.y;
     const float l = ML[th * 2 + 1];
-    const float mult = l > 0.0f ? 1.0f / l : 0.0f;
+    const float mult = (l > 0.0f && isfinite(l)) ? (1.0f / l) : 0.0f;
     const float gv = 1.0f / (1.0f + expf(-gate[th]));
     out[th * kVD + threadIdx.x] = Oacc[th * kVD + threadIdx.x] * mult * gv;
 }
@@ -459,12 +447,14 @@ bool mla_exp_ok(int nope, int rope, int vhead, int kv_lora) { return nope == kNo
 
 // bytes of the workspace for chunks of up to nmax tokens, H heads, slab keys per slab
 size_t mla_exp_workspace_bytes(int nmax, int H, int slab) {
+    if (nmax < 0 || H <= 0 || slab <= 0) return 0;
     const size_t kv = static_cast<size_t>(H) * slab * (2 * kQK + 2 * kVD) * sizeof(__half);
     const size_t st = static_cast<size_t>(nmax) * H * (kVD + 2) * sizeof(float);
     return kv + st + 256;
 }
 
 void mla_exp_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_out, cudaStream_t s) {
+    if (n == 0) return;
     mla_exp_cvt_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(bf16_in, fp16_out, n);
     check_cuda(cudaGetLastError(), "mla_exp_cvt_kernel launch");
 }
@@ -472,7 +462,8 @@ void mla_exp_convert_weights(const uint16_t* bf16_in, size_t n, uint16_t* fp16_o
 // q [N][H][192] (nope then rope), cache fp32 [kv][lat_stride] (c 512 then k_pe 64), out [N][H][128] (already times sigmoid(gate)).  pos0 = cache position of token 0; the keys are 0 .. pos0 + N - 1.
 void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const uint16_t* wk16, const uint16_t* wv16, const float* gate, float* out, int N, int H, int pos0, float scale, void* ws,
                      size_t ws_bytes, int slab, cudaStream_t s) {
-    if (slab <= 0 || (slab % 64) != 0 || (slab % kBK) != 0) { std::fprintf(stderr, "ling32: expanded MLA slab must be a multiple of 64\n"); std::abort(); }
+    if (N <= 0 || H <= 0) return;
+    if (pos0 < 0 || slab <= 0 || (slab % 64) != 0 || (slab % kBK) != 0) { std::fprintf(stderr, "ling32: expanded MLA invalid pos0=%d or slab=%d\n", pos0, slab); std::abort(); }
     char* p = static_cast<char*>(ws);
     const size_t kpl = static_cast<size_t>(H) * slab * kQK, vpl = static_cast<size_t>(H) * slab * kVD;
     __half* Khi = reinterpret_cast<__half*>(p);
@@ -485,8 +476,8 @@ void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const u
     constexpr int kWarps = 8;
     const size_t proj_smem = (2 * kPBM * kPS + 256 * kPS) * sizeof(__half);
     int ccmaj = 0, dev = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, dev);
+    check_cuda(cudaGetDevice(&dev), "mla_exp cudaGetDevice");
+    check_cuda(cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, dev), "mla_exp cudaDeviceGetAttribute");
     const size_t attn_smem = (ccmaj >= 8 ? 2 : 1) * kStageBytes;   // Turing: one stage (43 KB; two would not fit its 64 KB)
     set_smem_attr(mla_exp_proj_kernel, proj_smem, "mla_exp_proj_kernel");
     set_smem_attr(mla_exp_attn_kernel<kWarps>, attn_smem, "mla_exp_attn_kernel");
@@ -494,9 +485,11 @@ void mla_exp_prefill(const float* q, const float* cache, int lat_stride, const u
     for (int k0 = 0; k0 < total; k0 += slab) {
         const int nvalid = std::min(slab, total - k0);
         mla_exp_proj_kernel<<<dim3(slab / kPBM, H), 256, proj_smem, s>>>(cache, lat_stride, wk16, wv16, Khi, Klo, Vhi, Vlo, slab, k0, nvalid);
+        check_cuda(cudaGetLastError(), "mla_exp_proj_kernel launch");
         mla_exp_rope_kernel<<<dim3(slab / 32, H), 256, 0, s>>>(cache, lat_stride, Khi, Klo, slab, k0, nvalid);
+        check_cuda(cudaGetLastError(), "mla_exp_rope_kernel launch");
         mla_exp_attn_kernel<kWarps><<<dim3((N + 16 * kWarps - 1) / (16 * kWarps), H), 32 * kWarps, attn_smem, s>>>(q, Khi, Klo, Vhi, Vlo, Oacc, ML, N, H, pos0, k0, slab, nvalid, k0 == 0 ? 1 : 0, scale);
-        check_cuda(cudaGetLastError(), "mla_exp slab launch");
+        check_cuda(cudaGetLastError(), "mla_exp_attn_kernel launch");
     }
     mla_exp_final_kernel<<<dim3(N, H), kVD, 0, s>>>(Oacc, ML, gate, out, H);
     check_cuda(cudaGetLastError(), "mla_exp_final_kernel launch");

@@ -107,6 +107,13 @@
                                             if (P.tcur[(size_t) t]++ == 0) P.touched.push_back(t);
                                         }
                                         const size_t nt = P.touched.size();
+                                        const size_t need = 2 * nt + 1 + (size_t) (r1 - r0);
+                                        if (at + need > P.adds_cap) {
+                                            for (int32_t t : P.touched) P.tcur[(size_t) t] = 0;
+                                            err = "prefill: the peer's group tables overflow";
+                                            cudaSetDevice(prevd);
+                                            return false;
+                                        }
                                         int32_t* a = P.host_adds + at;   // [tokens nt | starts nt + 1 | rows]
                                         a[nt] = 0;
                                         for (size_t i = 0; i < nt; ++i) {
@@ -121,12 +128,7 @@
                                         for (int32_t t : P.touched) P.tcur[(size_t) t] = 0;
                                         P.adds_at[g2] = at;
                                         P.ntok[g2] = (int32_t) nt;
-                                        at += 2 * nt + 1 + (size_t) (r1 - r0);
-                                    }
-                                    if (at > P.adds_cap) {
-                                        err = "prefill: the peer's group tables overflow";
-                                        cudaSetDevice(prevd);
-                                        return false;
+                                        at += need;
                                     }
                                     copy_i32(P.adds, P.host_adds, (int64_t) at, ps);
                                 }
@@ -138,7 +140,8 @@
                                     int64_t maxr = 0;
                                     mmq::GatherGroup pgg{};
                                     const uint8_t* pblob[MMQ_GROUP] = {};
-                                    int pgg_slots[mmq::kGatherGroupMax] = {};
+                                    constexpr int kPeerSlotMax = MMQ_GROUP > mmq::kGatherGroupMax ? MMQ_GROUP : mmq::kGatherGroupMax;
+                                    int pgg_slots[kPeerSlotMax] = {};
                                     int pgg_nslots = 0;
                                     const bool pgg_now = !peer_i8 && tier_sort && lay.native && ngx <= mmq::kGatherGroupMax;
                                     for (size_t j = j0; j < j1; ++j) {
@@ -306,17 +309,15 @@
                                     for (size_t i = 0; i <= MMQ_GROUP; ++i)
                                         P.bounds_host[n + 1 + g2 * (MMQ_GROUP + 1) + i] =
                                             P.bounds_host[std::min(n, g2 * MMQ_GROUP + i)] - P.bounds_host[g2 * MMQ_GROUP];
-                                if (!peer_i8) {
-                                    if (P.p2p || P.bounds_host.size() > PeerPrefill::kHostBounds) {
-                                        if (P.up_ring.h2d(P.bounds, P.bounds_host.data(), P.bounds_host.size() * 4, ps) != cudaSuccess) {   // #1996
-                                            cudaSetDevice(prevd);
-                                            err = "prefill: the peer's group bounds upload failed";
-                                            return false;
-                                        }
-                                    } else {
-                                        std::memcpy(P.host_bounds, P.bounds_host.data(), P.bounds_host.size() * 4);
-                                        copy_i32(P.bounds, P.host_bounds, (int64_t) P.bounds_host.size(), ps);
+                                if (P.p2p || P.bounds_host.size() > PeerPrefill::kHostBounds) {
+                                    if (P.up_ring.h2d(P.bounds, P.bounds_host.data(), P.bounds_host.size() * 4, ps) != cudaSuccess) {   // #1996
+                                        cudaSetDevice(prevd);
+                                        err = "prefill: the peer's group bounds upload failed";
+                                        return false;
                                     }
+                                } else {
+                                    std::memcpy(P.host_bounds, P.bounds_host.data(), P.bounds_host.size() * 4);
+                                    copy_i32(P.bounds, P.host_bounds, (int64_t) P.bounds_host.size(), ps);
                                 }
                                 mmq::quantize(P.mixed, P.src, P.Xq, mmq_gt, N, N, rows_peer, ps);
                                 pe.mark(kPeMoeGemm, ps);
@@ -355,8 +356,8 @@
                                     dn.ld_dst = N;
                                     P.run_ctx->run(dn, ps);
                                     if (P.out_pipe && nr > 0) {   // this group's rows go back while the next group computes
-                                        cudaEventRecord(P.ev_grp[g2], ps);
-                                        cudaStreamWaitEvent(P.s_out, P.ev_grp[g2], 0);
+                                        cudaEventRecord(P.ev_grp[g2 % PeerPrefill::kGrpEv], ps);
+                                        cudaStreamWaitEvent(P.s_out, P.ev_grp[g2 % PeerPrefill::kGrpEv], 0);
                                         cudaMemcpyPeerAsync(m.Dm + (size_t) (peer_at + r0) * N, prevd, P.Dm + (size_t) r0 * N,
                                                             P.dev, (size_t) nr * N * 4, P.s_out);
                                     }

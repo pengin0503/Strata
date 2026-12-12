@@ -177,7 +177,7 @@ def set_role(roles: dict[int, str], cards: list[dict], idx: int, role: str) -> t
             note = f"old_main_helper:{old}"
     elif role == "helper":
         if out.get(idx) == "main":
-            others = sorted([i for i in out if i != idx and out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
+            others = sorted([i for i in out if i != idx and i in cs and out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
             if not others:
                 return out, "only_main"
             out[idx] = "helper"
@@ -189,7 +189,7 @@ def set_role(roles: dict[int, str], cards: list[dict], idx: int, role: str) -> t
         was_main = out.get(idx) == "main"
         out[idx] = "off"
         if was_main:
-            nxt = sorted([i for i in out if out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
+            nxt = sorted([i for i in out if i in cs and out[i] == "helper"], key=lambda i: (-_speed(cs[i]), i))
             if nxt:
                 out[nxt[0]] = "main"
                 note = f"promoted:{nxt[0]}"
@@ -492,6 +492,17 @@ def _ordinals(value: str | None, indexes: list[int]) -> list[int] | None:
     return out
 
 
+def _canon_vendor(vendor: str | None) -> str | None:
+    v = str(vendor or "").strip().lower()
+    if v in ("amd", "hip", "rocm"):
+        return "amd"
+    if v in ("nvidia", "cuda"):
+        return "nvidia"
+    if v in ("intel", "sycl"):
+        return "intel"
+    return v or None
+
+
 def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = None, *, alike: bool = False) -> list[int] | None:
     """The card numbers (the numbers `--gpu` takes) that CUDA_VISIBLE_DEVICES leaves visible (NVIDIA), or ROCR_VISIBLE_DEVICES and then HIP_VISIBLE_DEVICES (AMD); None when
     nothing restricts them or the list cannot be read (a UUID, or CUDA's own card order when the cards differ and CUDA_DEVICE_ORDER is not PCI_BUS_ID).
@@ -499,13 +510,7 @@ def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = N
     import os
     env = os.environ if environ is None else environ
     cards = sorted(indexes)
-    v = str(vendor or "").strip().lower()
-    if v in ("hip", "rocm"):
-        v = "amd"
-    elif v == "cuda":
-        v = "nvidia"
-    elif v == "sycl":
-        v = "intel"
+    v = _canon_vendor(vendor)
     if v == "amd":
         seen: list[int] | None = None
         for name in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
@@ -529,21 +534,22 @@ def env_visible(indexes: list[int], vendor: str | None, environ: dict | None = N
 
 def visible_cards(cards: list[dict], vendor: str | None, environ: dict | None = None, keep: set[int] | frozenset[int] = frozenset()) -> list[dict]:
     """`cards` without the ones the environment hides (env_visible); a card in `keep` (named with --gpu, which the server sets the visibility from) stays."""
-    if vendor is None:
-        vendors = {str(c.get("vendor") or "").strip().lower() for c in cards} - {""}
-        if len(vendors) > 1:
-            out: list[dict] = []
-            for c in cards:
-                cv = str(c.get("vendor") or "").strip().lower() or None
-                group = [x for x in cards if (str(x.get("vendor") or "").strip().lower() or None) == cv]
-                vis = env_visible([_idx(x) for x in group], cv, environ, alike=len({(str(x.get("name")), round(_mem(x))) for x in group}) <= 1)
-                if vis is None or _idx(c) in vis or _idx(c) in keep:
-                    out.append(c)
-            return out
-    vis = env_visible([_idx(c) for c in cards], vendor, environ, alike=len({(str(c.get("name")), round(_mem(c))) for c in cards}) <= 1)
+    target = _canon_vendor(vendor)
+    if target is None:
+        groups: dict[str | None, list[dict]] = {}
+        for c in cards:
+            groups.setdefault(_canon_vendor(c.get("vendor")), []).append(c)
+        vis_by_vendor = {
+            cv: (env_visible([_idx(x) for x in grp], cv, environ,
+                             alike=len({(str(x.get("name")), round(_mem(x))) for x in grp}) <= 1) if cv is not None else None)
+            for cv, grp in groups.items()
+        }
+        return [c for c in cards if (vis := vis_by_vendor[_canon_vendor(c.get("vendor"))]) is None or _idx(c) in vis or _idx(c) in keep]
+    same = [c for c in cards if _canon_vendor(c.get("vendor")) in (None, target)]
+    vis = env_visible([_idx(c) for c in same], target, environ, alike=len({(str(c.get("name")), round(_mem(c))) for c in same}) <= 1)
     if vis is None:
         return list(cards)
-    return [c for c in cards if _idx(c) in vis or _idx(c) in keep]
+    return [c for c in cards if _canon_vendor(c.get("vendor")) not in (None, target) or _idx(c) in vis or _idx(c) in keep]
 
 
 # ---- speed of each card (the same measure the engine orders a split by: multiprocessors x max clock) ------------------------------------
@@ -611,22 +617,23 @@ def amd_speeds(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, flo
         except (OSError, ValueError):
             continue
         if simd > 0:
-            out[ordinal] = float(simd) * float(clk or 1)
+            if clk > 0:
+                out[ordinal] = float(simd) * float(clk)
             ordinal += 1
     return out
 
 
 def add_speeds(gpus: list[dict]) -> None:
     """Puts "speed" on NVIDIA (CUDA) and AMD (Linux ROCm KFD) cards of a hardware report (in place); a card it cannot measure keeps none."""
-    nv = [g for g in gpus if str(g.get("vendor") or "").lower() == "nvidia"]
+    nv = [g for g in gpus if _canon_vendor(g.get("vendor")) == "nvidia"]
     if nv:
         sp = nvidia_speeds()
         for g in nv:
-            if g.get("index") in sp:
-                g["speed"] = sp[g["index"]]
-    amd = [g for g in gpus if str(g.get("vendor") or "").lower() == "amd"]
+            if g.get("index") is not None and _idx(g) in sp:
+                g["speed"] = sp[_idx(g)]
+    amd = [g for g in gpus if _canon_vendor(g.get("vendor")) == "amd"]
     if amd:
         sp = amd_speeds()
         for g in amd:
-            if g.get("index") in sp:
-                g["speed"] = sp[g["index"]]
+            if g.get("index") is not None and _idx(g) in sp:
+                g["speed"] = sp[_idx(g)]

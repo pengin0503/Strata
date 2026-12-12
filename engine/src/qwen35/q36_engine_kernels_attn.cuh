@@ -1,15 +1,21 @@
 // Included by q36_engine.cu inside anonymous namespace.
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) exclusive attention & elementwise kernels.
+// Dual-backend attention & elementwise kernels: RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) + CUDA (sm_86+).
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "q36_engine_kernels_attn requires Wave32 (gfx1101)");
 #endif
 
-// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101): waits on lgkmcnt(0) without draining in-flight vmcnt.
+// WGP-safe LDS-only barrier on RDNA3/4 (waits on lgkmcnt(0) without draining vmcnt); __syncthreads() on CUDA.
 __device__ __forceinline__ void q36_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 
 // ------------------------------------------------------------------------------------------------ small kernels
@@ -67,6 +73,7 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 __device__ __forceinline__ void fwht256_row(float* b) {
     const int i = (int) threadIdx.x;
     float v = b[i];
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     // Intra-wave stages h = 1, 2, 4, 8 via in-register DPP row_xmask
     {
         const float p = __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
@@ -90,6 +97,14 @@ __device__ __forceinline__ void fwht256_row(float* b) {
         const float p = __int_as_float(__builtin_amdgcn_permlanex16(vi, vi, 0x76543210u, 0xfedcba98u, false, false));
         v = (i & 16) ? (p - v) : (v + p);
     }
+#else
+    // CUDA / generic Wave32 intra-wave butterfly stages h = 1, 2, 4, 8, 16 via warp shuffle
+#pragma unroll
+    for (int h = 1; h <= 16; h <<= 1) {
+        const float p = __shfl_xor_sync(0xffffffffu, v, h);
+        v = (i & h) ? (p - v) : (v + p);
+    }
+#endif
     // Inter-wave stages h = 32, 64, 128 via LDS with WGP-safe lgkmcnt(0) barriers
     b[i] = v;
     q36_lds_barrier();
@@ -160,6 +175,7 @@ __global__ void __launch_bounds__(kThreads, 4) k_add_rms(float* x, const float* 
 __global__ void __launch_bounds__(kThreads, 4) k_moe_out(float* x, const float* parts, const int32_t* prow, const float* wts, int K_,
                           const float* shared, const float* sgate, int sg_stride, const float* wn, float* h, int n,
                           float eps) {
+    if (K_ <= 0 || K_ > 16) return;
     __shared__ float sh[kThreads / 32];
     __shared__ const float* pk[16];
     const int t = blockIdx.x;
@@ -719,5 +735,5 @@ __global__ void __launch_bounds__(256, 4) k_attn_merge(const float* pacc, const 
         den = fmaf(w, pl[o], den);
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
-    out[gi] = num / den * sigm(gate[gi]);
+    out[gi] = den > 0.f ? (num / den) * sigm(gate[gi]) : 0.f;
 }

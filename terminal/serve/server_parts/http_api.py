@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import errno
 import hmac
-import json
+import ipaddress
 import math
 import os
-import re
 import socket
 import socketserver
 import sys
@@ -56,9 +55,10 @@ from serve.server_parts.http_sampling import (  # noqa: F401
 
 def _parse_http_backlog(raw: str | None, default: int = 256) -> int:
     try:
-        return int(raw) if raw else default
+        val = int(raw) if raw else default
     except (TypeError, ValueError):
         return default
+    return min(4096, val)
 
 
 class BadBody(Exception):
@@ -131,7 +131,7 @@ def warn_tight_ram(arena_mib) -> None:
     """The model's experts live in RAM (INFO arena_mib, engine 0.1.10+).  With less than ~6 GB left beside them for the
     system, the engine and this server, Linux ends the engine mid-answer when memory runs out (issue #27) and Windows
     pages to disk; say so at start instead of after a lost answer."""
-    if not isinstance(arena_mib, int) or arena_mib <= 0:
+    if not isinstance(arena_mib, int) or isinstance(arena_mib, bool) or arena_mib <= 0:
         return
     try:
         import psutil
@@ -151,11 +151,14 @@ def warn_budget_over_ram(args) -> str | None:
     """#1080: an explicit `--resident-budget-gib N` bigger than the RAM this PC has free (or than its total beside
     ~6 GB for everything else) pushes experts into swap or the file tier: decode that is "dead slow" until the number is
     removed.  A warning at start, never a refusal (recommend, never force).  -> the sentence printed, or None."""
-    try:
-        budget = float(args[list(args).index("--resident-budget-gib") + 1])
-    except (ValueError, IndexError):
+    if not args:
         return None
-    if not math.isfinite(budget):
+    try:
+        arg_list = list(args)
+        budget = float(arg_list[arg_list.index("--resident-budget-gib") + 1])
+    except (ValueError, IndexError, TypeError):
+        return None
+    if not math.isfinite(budget) or budget <= 0:
         return None
     try:
         import psutil
@@ -189,7 +192,7 @@ def desktop_vram_note(backend, vram_free_mib, args: list, desktop: bool) -> str:
     cache, ~24 GB) to system RAM, which the experts already fill - the OOM killer then ends the compositor.  The
     default reserve (700 MiB) is sized for a card without a desktop.  A recommendation, nothing changes: "" when it
     does not apply."""
-    if backend != "hip" or not desktop or not isinstance(vram_free_mib, int) or vram_free_mib >= DESKTOP_FREE_MIB:
+    if backend != "hip" or not desktop or not isinstance(vram_free_mib, int) or isinstance(vram_free_mib, bool) or vram_free_mib < 0 or vram_free_mib >= DESKTOP_FREE_MIB:
         return ""
     try:
         reserve = int(args[args.index("--vram-reserve-mib") + 1]) if "--vram-reserve-mib" in args else 700
@@ -222,7 +225,6 @@ def host_name(value) -> str:
 
 
 def _is_ip(name: str) -> bool:
-    import ipaddress
     try:
         ipaddress.ip_address(name)
         return True
@@ -319,15 +321,7 @@ def key_matches(given: str, key) -> bool:
     arrives as UTF-8 from most clients and as Latin-1 from some; the right key passes in both forms (#725: the
     bytes were re-encoded before, so a UTF-8 key never matched).  Constant-time (#213).  #1344: `key` may name several
     keys (see key_list); the given one must match any, and every key is compared whatever the outcome."""
-    raw = given.encode("latin-1", "replace")
-    ok = False
-    for k in key_list(key):
-        ok |= hmac.compare_digest(raw, k.encode())
-        try:
-            ok |= hmac.compare_digest(raw, k.encode("latin-1"))
-        except UnicodeEncodeError:
-            pass
-    return ok
+    return matched_key(given, key) is not None
 
 
 def matched_key(given: str, key):
@@ -335,7 +329,7 @@ def matched_key(given: str, key):
     byte-forms, #725; every key compared whatever the outcome, #213), but it answers WHICH key passed: #5004's
     per-key limits ("api_keys") need the key's identity, not only its right to be here.  A hit on several keys
     (the same key written twice) keeps the first - a policy is looked up by the key string either way."""
-    raw = given.encode("latin-1", "replace")
+    raw = (given or "").encode("latin-1", "replace")
     hit = None
     for k in key_list(key):
         ok = hmac.compare_digest(raw, k.encode())

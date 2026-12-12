@@ -276,16 +276,16 @@ def build_gemma5_moe_spec(
       - native_ctx in [131072, 1048576] (128K to 1M)
       - ple_params_b >= 0.0 (optional PLE/Engram table)
     """
-    if not (25.0 <= total_params_b <= 45.0):
+    if not (math.isfinite(total_params_b) and 25.0 <= total_params_b <= 45.0):
         raise ValueError(f"Gemma 5 MoE total_params_b must be in [25.0, 45.0], got {total_params_b}")
-    if not (3.0 <= active_params_b <= 4.0):
+    if not (math.isfinite(active_params_b) and 3.0 <= active_params_b <= 4.0):
         raise ValueError(f"Gemma 5 MoE active_params_b must be in [3.0, 4.0], got {active_params_b}")
     if kv_mode not in ("hybrid_swa", "gqa"):
         raise ValueError(f"Gemma 5 MoE kv_mode must be 'hybrid_swa' or 'gqa', got {kv_mode!r}")
     if not (131072 <= native_ctx <= 1048576):
         raise ValueError(f"Gemma 5 MoE native_ctx must be in [131072, 1048576], got {native_ctx}")
-    if ple_params_b < 0.0:
-        raise ValueError(f"ple_params_b must be >= 0.0, got {ple_params_b}")
+    if not math.isfinite(ple_params_b) or ple_params_b < 0.0:
+        raise ValueError(f"ple_params_b must be finite and >= 0.0, got {ple_params_b}")
     if n_layers < 8 or experts_per_layer < 8 or active_experts_per_tok < 1:
         raise ValueError("Invalid layer/expert geometry for Gemma 5 MoE template")
 
@@ -592,14 +592,22 @@ class PackVerdict:
 # ---------------------------------------------------------------------------
 def parse_ctx_tokens(raw: int | str) -> int:
     """Parse context size such as 262144, '256K', '512k', or '1M' into tokens."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Context tokens must be > 0, got {raw!r}")
     if isinstance(raw, int):
         val = raw * 1024 if raw <= 2048 else raw
     else:
         s = str(raw).strip().lower()
         if s.endswith("k"):
-            val = int(round(float(s[:-1]) * 1024))
+            num = float(s[:-1])
+            if not math.isfinite(num):
+                raise ValueError(f"Context tokens must be finite, got {raw!r}")
+            val = int(round(num * 1024))
         elif s.endswith("m"):
-            val = int(round(float(s[:-1]) * 1024 * 1024))
+            num = float(s[:-1])
+            if not math.isfinite(num):
+                raise ValueError(f"Context tokens must be finite, got {raw!r}")
+            val = int(round(num * 1024 * 1024))
         else:
             parsed = int(s)
             val = parsed * 1024 if parsed <= 2048 else parsed
@@ -698,7 +706,7 @@ def allocate_moe_slots(spec: ModelArchSpec, total_slots: int, *, min_per_layer: 
         slots = [0] * n_layers
     else:
         weights = _default_layer_weights(spec)
-        base_min = min(min_per_layer, clamped // n_layers, e_per_layer)
+        base_min = max(0, min(min_per_layer, clamped // n_layers, e_per_layer))
         slots = [base_min] * n_layers
         remaining = clamped - sum(slots)
         heap: list[tuple[float, int]] = []
@@ -776,7 +784,7 @@ def estimate_roofline(
 
     # 2. Decode KV cache read traffic per token
     eff_ctx = decode_eval_ctx if decode_eval_ctx is not None else min(ctx_tokens, max(32768, ctx_tokens // 2))
-    ctx_frac = min(1.0, float(eff_ctx) / float(max(1, ctx_tokens)))
+    ctx_frac = max(0.0, min(1.0, float(eff_ctx) / float(max(1, ctx_tokens))))
     if kv_bd.kv_placement == "NOSI_HOT_VRAM_COLD_RAM":
         kv_vram_read_gb = (kv_bd.kv_vram_mib / MIB_PER_GIB) * GIB_TO_GB
         kv_ram_read_gb = min(0.064, (kv_bd.kv_ram_mib / MIB_PER_GIB) * 0.02) * GIB_TO_GB
@@ -886,6 +894,12 @@ def pack_model(
         raise ValueError(f"Unknown quant {quant!r} for {spec.key}. Available: {sorted(spec.quants)}")
     if ctx_tokens <= 0:
         raise ValueError(f"ctx_tokens must be > 0, got {ctx_tokens}")
+    if checkpoints < 0:
+        raise ValueError(f"checkpoints must be >= 0, got {checkpoints}")
+    if not (math.isfinite(hw.vram_cap_gib) and hw.vram_cap_gib > 0.0):
+        raise ValueError(f"HardwareBudget.vram_cap_gib must be finite and > 0, got {hw.vram_cap_gib}")
+    if not (math.isfinite(hw.ram_cap_gib) and hw.ram_cap_gib > 0.0):
+        raise ValueError(f"HardwareBudget.ram_cap_gib must be finite and > 0, got {hw.ram_cap_gib}")
 
     kv_key = normalize_kv_format(kv_format)
     kv_spec = KV_FORMATS[kv_key]
@@ -911,7 +925,7 @@ def pack_model(
     resolved_ple: str | None = None
     if spec.ple_params_b > 0.0:
         if ple_quant is None:
-            resolved_ple = "Q5_1" if "Q5_1" in spec.ple_variants else next(iter(spec.ple_variants))
+            resolved_ple = "Q5_1" if "Q5_1" in spec.ple_variants else next(iter(spec.ple_variants), None)
         elif ple_quant.lower() == "none":
             resolved_ple = None
         else:

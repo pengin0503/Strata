@@ -20,7 +20,7 @@ import { CONTEXT_TOKENS, VARIANTS, downloadUrl, footprint, localModels, refreshL
 export const REAL = process.env.STRATA_REAL_ENGINE === '1';
 import { MODELS_DIR, diskFreeGb, get as getStore, update } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
-import { EventHub, nowIso, round, uid } from './util.mjs';
+import { nowIso, round, uid } from './util.mjs';
 import { locateModelFile } from './model-files.mjs';
 
 /** In-memory runtime state that never needs persisting. */
@@ -32,6 +32,7 @@ let hubRef = null;
 export function pathFor(v) {
   if (!v || typeof v !== 'object') return null;
   if (v.local) return v.local.path;
+  if (!v.id || !v.source?.file) return null;
   return locateModelFile(MODELS_DIR, v) ?? join(MODELS_DIR, v.id, v.source.file);
 }
 
@@ -41,6 +42,7 @@ export function isOnDisk(id) {
   if (v.local) return localModels.ready(v);
   // In design mode "installed" is a state file entry, not a file on disk.
   if (!REAL && getStore().installed?.[id]?.simulated) return true;
+  if (!v.id || !v.source?.file) return false;
   return !!locateModelFile(MODELS_DIR, v);
 }
 
@@ -65,9 +67,10 @@ export function init(hub) {
   for (const ac of downloads.values()) { try { ac.abort(); } catch { /* ignore */ } }
   downloads.clear();
   supervisor.init(hub);
+  const variantIds = new Set(VARIANTS.map(v => v.id));
   if (!REAL) {
     const previous = getStore();
-    const old = Object.keys(previous.installed ?? {}).filter(id => !id.startsWith('local-') && !VARIANTS.some(v=>v.id===id));
+    const old = Object.keys(previous.installed ?? {}).filter(id => !id.startsWith('local-') && !variantIds.has(id));
     if (old.length) {
       const balanced=(VARIANTS.find(v=>v.quant==='Q4_K_M') ?? VARIANTS[0])?.id;
       if (balanced) {
@@ -77,26 +80,29 @@ export function init(hub) {
     }
   }
 
+  const diskSet = new Set();
+  const onDisk = [];
   runtime.clear();
   for (const v of VARIANTS) {
-    runtime.set(v.id, { state: isOnDisk(v.id) ? 'installed' : 'available' });
+    const present = isOnDisk(v.id);
+    if (present) { diskSet.add(v.id); onDisk.push(v); }
+    runtime.set(v.id, { state: present ? 'installed' : 'available' });
   }
 
   // Trust the filesystem over the JSON state file.
   const s = getStore();
   const installed = { ...(s.installed ?? {}) };
-  for (const id of Object.keys(installed)) if (!VARIANTS.some(v => v.id === id)) delete installed[id];
+  for (const id of Object.keys(installed)) if (!variantIds.has(id)) delete installed[id];
   for (const v of VARIANTS) {
-    if (isOnDisk(v.id) && !installed[v.id]) installed[v.id] = { installedAt: nowIso() };
-    if (!isOnDisk(v.id) && installed[v.id]) delete installed[v.id];
+    if (diskSet.has(v.id) && !installed[v.id]) installed[v.id] = { installedAt: nowIso() };
+    else if (!diskSet.has(v.id) && installed[v.id]) delete installed[v.id];
   }
   const patch = { installed };
-  if (s.loaded && !isOnDisk(s.loaded)) patch.loaded = null;
-  if (s.current && !isOnDisk(s.current)) patch.current = null;
+  if (s.loaded && !diskSet.has(s.loaded)) patch.loaded = null;
+  if (s.current && !diskSet.has(s.current)) patch.current = null;
 
   // Files on disk are the source of truth for "current", so a state file that
   // disagrees with the filesystem heals itself.
-  const onDisk = VARIANTS.filter((v) => isOnDisk(v.id));
   if (!REAL && !patch.current && !s.current && onDisk.length) {   // design mode only: in the real mode this made an imported GGUF the remembered model
     patch.current = (onDisk.find((v) => v.tier === 'starter') ?? onDisk[0]).id;
   }
@@ -105,41 +111,49 @@ export function init(hub) {
 
 export function library() {
   const s = getStore();
-  const usedGb = VARIANTS.reduce((sum, v) => sum + (isOnDisk(v.id) ? diskUsage(v.id) : 0), 0);
   const engine = supervisor.status();
   const activeDownloads = [...runtime.values()].filter((r) => r.state === 'downloading').length;
+  let usedGb = 0;
+
+  const variants = VARIANTS.map((v) => {
+    const entry = runtime.get(v.id) ?? { state: 'available' };
+    const onDisk = isOnDisk(v.id);
+    const usage = onDisk ? diskUsage(v.id) : 0;
+    usedGb += usage;
+    const loading = REAL ? engine.status === 'starting' && engine.modelId === v.id : entry.state === 'loading';
+    const isLoaded = REAL ? engine.running && engine.modelId === v.id : s.loaded === v.id;
+    const state = loading ? 'loading' : entry.state === 'error' ? 'error' : onDisk ? (isLoaded ? 'loaded' : 'installed') : v.local ? 'error' : entry.state;
+    const fam = String(v.family ?? '');
+    return {
+      ...v,
+      catalog: {
+        family: fam.startsWith('Qwen3-Coder') ? 'Qwen Coder' : 'Qwen',
+        version: fam,
+        purpose: fam.includes('Coder') ? 'Coding-focused instruction model' : 'General text and conversation',
+        capabilities: fam.includes('Coder') ? ['Text', 'Code'] : ['Text'],
+        agentApproved: false,
+        balancedRank: v.role === 'best-fit' ? 1 : v.tier === 'starter' ? 10 : 5,
+        review: 'Capability review pending',
+      },
+      diskGb: onDisk ? round(usage, 2) : v.diskGb,
+      state,
+      progress: entry.progress,
+      error: v.local && !onDisk ? 'The local file is missing or has changed. Use a local model again to reconnect it.' : entry.error,
+      installedAt: v.local ? onDisk ? v.importedAt : undefined : s.installed?.[v.id]?.installedAt,
+      downloadUrl: downloadUrl(v),
+    };
+  });
+
+  const rawFree = diskFreeGb(MODELS_DIR);
+  const freeGb = Number.isFinite(rawFree) ? round(rawFree, 0) : 0;
 
   return {
     mode: REAL ? 'real' : 'simulated',
     current: s.current,
     loaded: REAL ? (engine.running ? engine.modelId : null) : s.loaded,
-    variants: VARIANTS.map((v) => {
-      const entry = runtime.get(v.id) ?? { state: 'available' };
-      const onDisk = isOnDisk(v.id);
-      const loading = REAL ? engine.status === 'starting' && engine.modelId === v.id : entry.state === 'loading';
-      const isLoaded = REAL ? engine.running && engine.modelId === v.id : s.loaded === v.id;
-      const state = loading ? 'loading' : entry.state === 'error' ? 'error' : onDisk ? (isLoaded ? 'loaded' : 'installed') : v.local ? 'error' : entry.state;
-      return {
-        ...v,
-        catalog: {
-          family: v.family.startsWith('Qwen3-Coder') ? 'Qwen Coder' : 'Qwen',
-          version: v.family,
-          purpose: v.family.includes('Coder') ? 'Coding-focused instruction model' : 'General text and conversation',
-          capabilities: v.family.includes('Coder') ? ['Text', 'Code'] : ['Text'],
-          agentApproved: false,
-          balancedRank: v.role === 'best-fit' ? 1 : v.tier === 'starter' ? 10 : 5,
-          review: 'Capability review pending',
-        },
-        diskGb: onDisk ? round(diskUsage(v.id), 2) : v.diskGb,
-        state,
-        progress: entry.progress,
-        error: v.local && !onDisk ? 'The local file is missing or has changed. Use a local model again to reconnect it.' : entry.error,
-        installedAt: v.local ? onDisk ? v.importedAt : undefined : s.installed?.[v.id]?.installedAt,
-        downloadUrl: downloadUrl(v),
-      };
-    }),
+    variants,
     downloads: { active: activeDownloads, queued: 0, totalGbToday: round(usedGb, 2) },
-    disk: { modelsDir: MODELS_DIR, usedGb: round(usedGb, 2), freeGb: round(diskFreeGb(MODELS_DIR), 0) },
+    disk: { modelsDir: MODELS_DIR, usedGb: round(usedGb, 2), freeGb },
     engine: { status: engine.status, binary: engine.binary, port: engine.port, modelId: engine.modelId },
   };
 }
@@ -263,17 +277,14 @@ export async function load(id, hooks = {}) {
 
 export async function unload(hooks = {}) {
   const safeHooks = hooks && typeof hooks === 'object' ? hooks : {};
-  if (!REAL) {
-    update({ loaded: null });
-    const s = getStore();
-    if (s.current && runtime.has(s.current)) runtime.set(s.current, { state: 'installed' });
-    emit();
-    await safeHooks.onPhase?.('idle', null);
-    return library();
-  }
-  await supervisor.stop();
+  if (REAL) await supervisor.stop();
   update({ loaded: null });
   const s = getStore();
+  for (const [id, entry] of runtime.entries()) {
+    if (entry.state === 'loading' || entry.state === 'loaded') {
+      runtime.set(id, { state: isOnDisk(id) ? 'installed' : 'available' });
+    }
+  }
   if (s.current && runtime.has(s.current)) runtime.set(s.current, { state: 'installed' });
   emit();
   await safeHooks.onPhase?.('idle', null);
@@ -289,7 +300,7 @@ function simulateInstall(v) {
   downloads.set(v.id, ac);
   runtime.set(v.id, {
     state: 'downloading',
-    progress: { pct: 0, mbps: 140, etaSec: totalSec, stage: `Fetching ${v.source.file}` },
+    progress: { pct: 0, mbps: 140, etaSec: totalSec, stage: `Fetching ${v.source?.file ?? v.id}` },
   });
   emit();
 
@@ -312,7 +323,7 @@ function simulateInstall(v) {
         pct,
         mbps: 120 + Math.sin(elapsed * 2.2) * 28,
         etaSec: Math.max(0, totalSec - elapsed),
-        stage: pct < 55 ? `Fetching ${v.source.file}` : pct < 88 ? 'Verifying shard hashes' : 'Finalising files',
+        stage: pct < 55 ? `Fetching ${v.source?.file ?? v.id}` : pct < 88 ? 'Verifying shard hashes' : 'Finalising files',
       },
     });
     emit();
@@ -347,6 +358,7 @@ async function simulateLoad(v, hooks) {
 
   for (const pct of [38, 64, 86, 100]) {
     await new Promise((r) => { const t = setTimeout(r, 420); t.unref?.(); });
+    if (runtime.get(v.id)?.state !== 'loading') return library();
     runtime.set(v.id, {
       state: 'loading',
       progress: { pct, mbps: 0, etaSec: Math.max(0, (100 - pct) / 30), stage: pct < 70 ? 'Mapping weights into memory' : 'Warming expert cache' },
@@ -357,7 +369,7 @@ async function simulateLoad(v, hooks) {
   update({ loaded: v.id, current: v.id });
   runtime.set(v.id, { state: 'loaded' });
   emit();
-  await hooks.onPhase?.('ready', v.id);
+  await hooks?.onPhase?.('ready', v.id);
   return library();
 }
 

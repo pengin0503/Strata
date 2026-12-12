@@ -3,7 +3,7 @@
                         // expert) is released once the blob is read; `cslot`: the expert-cache slot the blob is in (-1:
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
-                        static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(env_cfg::prefill_mmq_raw()));
+                        const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(env_cfg::prefill_mmq_raw()));
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
@@ -239,13 +239,17 @@
                                 const int64_t fo0 = m.off[(size_t) e], fne = m.cnt[(size_t) e];
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
-                                    if (m.fr_rec == nullptr || m.fr_xq_rows < T) {
-                                        if (m.fr_xq) cudaFree(m.fr_xq);
-                                        m.fr_xq = nullptr;
+                                    if (m.fr_xq == nullptr || m.fr_rec == nullptr || m.fr_scr == nullptr || m.fr_xq_rows < T) {
+                                        if (m.fr_xq != nullptr) {
+                                            (void) cudaFree(m.fr_xq);
+                                            m.fr_xq = nullptr;
+                                        }
+                                        m.fr_xq_rows = 0;
                                         const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
                                         if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
                                             (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
                                             (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
+                                            (void) cudaGetLastError();
                                             err = "prefill: few-row experts: no memory";
                                             return false;
                                         }
@@ -365,7 +369,8 @@
                             // walk's `gg_nslots == 0 -> give_back(consumed)` then hands back everything up to here), so no slot of the open group
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
-                            static const bool i8_defer = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v != nullptr && v[0] == '1'; }();
+                            const char* i8_defer_env = std::getenv("STRATA_I8_DEFER");
+                            const bool i8_defer = i8_defer_env != nullptr && i8_defer_env[0] == '1';
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&

@@ -57,17 +57,22 @@ inline int device_smem_optin() {   // the largest dynamic shared memory a block 
 #else
     static std::atomic<int> cache[64];
     int dev = 0;
-    cudaGetDevice(&dev);
-    int v = cache[dev & 63].load();
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { cudaGetLastError(); return 48 * 1024; }
+    int v = cache[dev & 63].load(std::memory_order_relaxed);
     if (v > 0) return v;
     int x = 0;
     if (cudaDeviceGetAttribute(&x, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || x <= 0) { cudaGetLastError(); x = 48 * 1024; }
-    cache[dev & 63].store(x);
+    cache[dev & 63].store(x, std::memory_order_relaxed);
     return x;
 #endif
 }
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_L32_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define STRATA_L32_UNLIKELY(x) (x)
+#endif
 inline void check_cuda(cudaError_t e, const char* what) {
-    if (__builtin_expect(e != cudaSuccess, 0)) {
+    if (STRATA_L32_UNLIKELY(e != cudaSuccess)) {
         std::fprintf(stderr, "ling32: %s failed: %s\n", what, cudaGetErrorString(e));
         std::abort();
     }
@@ -75,11 +80,11 @@ inline void check_cuda(cudaError_t e, const char* what) {
 // dynamic shared memory above 48 KiB needs an opt-in per kernel on CUDA; on HIP/gfx1101 64 KiB LDS is available natively without runtime attribute calls.
 template <class F>
 inline void set_dyn_smem(F kern, size_t dyn_bytes, size_t static_bytes, const char* what) {
-    if (__builtin_expect(dyn_bytes + static_bytes > static_cast<size_t>(device_smem_optin()), 0)) {
+    if (STRATA_L32_UNLIKELY(dyn_bytes + static_bytes > static_cast<size_t>(device_smem_optin()))) {
         std::fprintf(stderr, "ling32: %s needs %zu bytes of shared memory per block, this device allows %d\n", what, dyn_bytes + static_bytes, device_smem_optin());
         std::abort();
     }
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL)
     (void) kern;
 #else
     check_cuda(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_bytes)), what);
@@ -97,14 +102,19 @@ inline bool prefer_one_stage(F2 kern2, size_t smem2, F1 kern1, size_t smem1, int
     const size_t lim = static_cast<size_t>(device_smem_optin());
     if (smem2 > lim) return true;
     if (smem1 > lim) return false;
+#if defined(STRATA_USE_SYCL)
+    (void) kern2; (void) kern1; (void) threads;
+    return false;
+#else
 #if !defined(STRATA_USE_HIP)
-    cudaFuncSetAttribute(kern2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
-    cudaFuncSetAttribute(kern1, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem1));
+    if (cudaFuncSetAttribute(kern2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2)) != cudaSuccess) cudaGetLastError();
+    if (cudaFuncSetAttribute(kern1, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem1)) != cudaSuccess) cudaGetLastError();
 #endif
     int o2 = 0, o1 = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, kern2, threads, smem2);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, kern1, threads, smem1);
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, kern2, threads, smem2) != cudaSuccess) { cudaGetLastError(); o2 = 0; }
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, kern1, threads, smem1) != cudaSuccess) { cudaGetLastError(); o1 = 0; }
     return o1 > o2;
+#endif
 }
 extern int g_w2_nt;    // AMD WMMA GEMMs: tokens per block of the trunk GEMM = 16 x this (2 or 4; 0 = by the device: 4 on gfx12); STRATA_L32_W2_NT
 extern int g_w2_pack;   // AMD trunk GEMM from a coalesced repack of the S8 weights (bit-identical to the unpacked one): 1 on, 0 off, -1 = by the device (on for gfx12); STRATA_L32_W2_PACK
@@ -115,8 +125,13 @@ extern int g_kda_chunk_force;   // tests: 0 = by the device (32 where the 91 KiB
 struct DeviceGuard {
     int prev = -1;
     explicit DeviceGuard(int d) {
-        cudaGetDevice(&prev);
-        if (prev != d) cudaSetDevice(d); else prev = -1;
+        if (d < 0) return;
+        if (cudaGetDevice(&prev) != cudaSuccess) { prev = -1; return; }
+        if (prev != d) {
+            if (cudaSetDevice(d) != cudaSuccess) prev = -1;
+        } else {
+            prev = -1;
+        }
     }
     ~DeviceGuard() {
         if (prev >= 0) cudaSetDevice(prev);

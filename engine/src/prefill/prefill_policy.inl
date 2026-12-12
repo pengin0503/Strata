@@ -22,31 +22,24 @@ constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring
 // The staged walk's batched group entry (fz_staged below): on by default in a CUDA build, opt-in (STRATA_PF_FUSED=1) in a HIP build (owner 2026-11-12, "8 yes for
 // nvidia"; staged_group_rule.hpp).  The card's own fused rule (fused::native_supported) still has to take the layer's formats.
 inline bool staged_group_entry_on() {
-    static const bool on = [] {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
-        constexpr bool hip = true;
+    constexpr bool hip = true;
 #else
-        constexpr bool hip = false;
+    constexpr bool hip = false;
 #endif
-        const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
-        if (fd != nullptr && fd[0] == '1') return true;
-        return strata::prefill::staged_group_entry_default(hip, std::getenv("STRATA_PF_FUSED"));
-    }();
-    return on;
+    const char* fd = std::getenv("STRATA_PF_MOE_FUSED_DEQUANT");
+    if (fd != nullptr && fd[0] == '1') return true;
+    return strata::prefill::staged_group_entry_default(hip, std::getenv("STRATA_PF_FUSED"));
 }
 // STRATA_PREFILL_GROUP_GATHER (unset or not 0): the staged walk's resident groups (read again here for P4-SMALL's fused groups, which
 // need that staging: the same variable, the same answer)
 inline bool staged_group_gather() {
-    static const bool on = env_cfg::prefill_group_gather();
-    return on;
+    return env_cfg::prefill_group_gather();
 }
 // STRATA_PREFILL_STREAM_AHEAD=0 keeps the previous routed-only upload schedule (A/B).
 inline bool stream_ahead_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PREFILL_STREAM_AHEAD");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    return on;
+    const char* v = std::getenv("STRATA_PREFILL_STREAM_AHEAD");
+    return v == nullptr || std::atoi(v) != 0;
 }
 // Step 3: from this chunk size on, every non-resident expert of every layer streams in a fixed order through a
 // ring_slots()-slot ring (nearly all 512 are routed at such a chunk), so the copy engine keeps working through the
@@ -54,24 +47,21 @@ inline bool stream_ahead_enabled() {
 // #828: STRATA_TEST_PAGEABLE=1 makes every pinned host allocation with a pageable fallback in Prefill::init fail, so the
 // fallbacks (what an LXC container's memlock limit forces) run on a PC that can pin - for ASan / MALLOC_CHECK_=3 runs.
 inline bool force_pageable() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_TEST_PAGEABLE"); return e != nullptr && e[0] == '1'; }();
-    return v;
+    const char* e = std::getenv("STRATA_TEST_PAGEABLE");
+    return e != nullptr && e[0] == '1';
 }
 // #1057: the Stager threads wait by sleeping (atomic wait, blocking-sync events) instead of a yield spin.  On Linux the
 // spinners starved a pinned host thread (DGX Spark IQ3_S 8K prompt 91 -> 1,222 tok/s with sleeping waits); on Windows
 // the 5070 read an 8K Q2_0 prompt 1.2% slower with them (1,469.5 -> 1,452 tok/s, 10 pairs), so they stay spinning
 // there.  Same output either way.  STRATA_STAGER_SLEEP=1/0 forces either.
 inline bool stager_sleep() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_STAGER_SLEEP");
-        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+    const char* e = std::getenv("STRATA_STAGER_SLEEP");
+    if (e != nullptr && e[0] != '\0') return e[0] != '0';
 #if defined(_WIN32)
-        return false;
+    return false;
 #else
-        return true;
+    return true;
 #endif
-    }();
-    return v;
 }
 constexpr int RING_MAX = 1024;          // the arrays; the ring itself is ring_slots(), at most ring_cap()
 // The chunk size from which every expert streams: 1024 since 0.1.30 (was 2048).  Measured on the 5070, Q2_0 / IQ2_XS,
@@ -109,7 +99,8 @@ struct DevPropSlot {
 DevPropSlot g_dev_prop_cache[kDevPropCacheMax];
 
 inline bool cached_device_properties(int dev, cudaDeviceProp& out) {
-    if (dev < 0 || dev >= kDevPropCacheMax) {
+    if (dev < 0) return false;
+    if (dev >= kDevPropCacheMax) {
         if (cudaGetDeviceProperties(&out, dev) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
@@ -184,10 +175,12 @@ inline bool stream_floor_class_measured() {
 // measured (Windows gfx1151 with a layer set that is fused-only on every layer, and the entry's own prerequisites: the staged walk's resident-group gather and its group entry).  Decided once when
 // the expert layout is known (a call before that answers from the variable alone and is not cached).
 inline bool staged_fo_on() {
+    const char* env = std::getenv("STRATA_PF_STAGED_FO");
+    if (strata::prefill::staged_fo_switch(env)) return true;
+    if (strata::prefill::staged_fo_off(env)) return false;
     static std::atomic<int> cached{-1};
     const int c = cached.load(std::memory_order_acquire);
     if (c >= 0) return c == 1;
-    const char* env = std::getenv("STRATA_PF_STAGED_FO");
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return strata::prefill::staged_fo_switch(env);
     const bool cls = stream_floor_class_measured();
@@ -204,7 +197,7 @@ inline bool staged_fo_on() {
 // from `order` / `off`, the CPU's rows are the last block of Dm and the GPU never writes them (share_own_rule.hpp).  A build with MMQ keeps the old rule (MMQ's groups take the layer).
 // STRATA_PF_SHARE_OWN=0 is the old rule everywhere, =1 the new one in a build with MMQ too (research).
 inline bool share_keeps_own_kernels(int64_t rows_cpu) {
-    static const char* const env = std::getenv("STRATA_PF_SHARE_OWN");
+    const char* const env = std::getenv("STRATA_PF_SHARE_OWN");
 #if defined(STRATA_PF_OWN_ONLY)
     constexpr bool own_only = true;
 #else
@@ -223,11 +216,8 @@ int g_sp_cc_major = 0, g_sp_cc_minor = 0;          // the card's compute capabil
 bool g_sp_integrated = true;                       // not known as discrete until the card answered
 // STRATA_SWITCH_POINT as set: -1 unset, 1 for "1", 0 for any other value (the way back)
 inline int switch_point_env() {
-    static const int e = [] {
-        const char* v = std::getenv("STRATA_SWITCH_POINT");
-        return v != nullptr && v[0] != '\0' ? strata::prefill::switch_point::env_state(v) : -1;
-    }();
-    return e;
+    const char* v = std::getenv("STRATA_SWITCH_POINT");
+    return v != nullptr && v[0] != '\0' ? strata::prefill::switch_point::env_state(v) : -1;
 }
 // the card's counts have arrived (set_card_expert_share ran: a single card, no batch slots)
 inline bool switch_point_known() { return g_sp_resident.load(std::memory_order_acquire) >= 0; }
@@ -254,8 +244,7 @@ inline strata::prefill::switch_point::Card sp_card() {
 // STRATA_PREFILL_CPU_SHARE_AUTO (BW-H): the link-aware limit and expert width of the default-armed share (share_rules.hpp link_rule).  Unset: on for the class measured (CUDA, discrete, one card,
 // start-up link probe ran, compute capability 12.0); 1: on for any CUDA card; any other value (0): off, the share keeps its limit 3,072 and its 8-token experts.
 inline int link_rule_env() {
-    static const int env = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_AUTO"); return strata::prefill::share_rules::env_state(v); }();
-    return env;
+    return strata::prefill::share_rules::env_state(std::getenv("STRATA_PREFILL_CPU_SHARE_AUTO"));
 }
 inline bool link_rule_on() {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
@@ -281,12 +270,16 @@ inline bool plain_pack_all_fused() {
 // A build without MMQ (STRATA_PF_OWN_ONLY) on a gfx12 card (R9700, RX 9070 / 9060) loading a native pack whose every layer is a trellis pair (Gyro-S TQK6 / TQK7 and the other trellis types) that the fused kernels
 // take (layers_all_fused_only(): no layer on MMQ or on the FP16 path).  Below the floor the staged fused entry reads these layers about twice as slowly as MMQ did (R9700, Gyro-S, 128 to 1,000 tokens: 542 to 1,241 ms
 // against 252 to 659 ms), the streamed walk is faster than MMQ at every size (167 to 415 ms).  False in a build with MMQ, on every other card, and without a loaded layout.
-inline bool trellis_gfx12_all_fused() {
-#if defined(STRATA_PF_OWN_ONLY) && defined(STRATA_USE_HIP)
+inline bool layers_all_trellis() {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return false;
     for (const auto& f : lay.fmt)
         if (f.gu_type < (int) strata::quant::Type::TQ2_T || f.gu_type > (int) strata::quant::Type::TQP7) return false;   // not a trellis gate/up
+    return true;
+}
+inline bool trellis_gfx12_all_fused() {
+#if defined(STRATA_PF_OWN_ONLY) && defined(STRATA_USE_HIP)
+    if (!layers_all_trellis()) return false;
     cudaDeviceProp prop{};
     if (!cached_current_device_properties(prop)) return false;
     return strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName) && layers_all_fused_only();
@@ -299,11 +292,7 @@ inline bool trellis_gfx12_all_fused() {
 // sm_80+ card with STRATA_PF_FUSED_TQ=1; none with STRATA_PF_FUSED=0 or _TQ=0), so the floor is lowered exactly where those kernels run.  False in a build with MMQ, on HIP, and without a loaded layout.
 inline bool trellis_cuda_all_fused() {
 #if defined(STRATA_PF_OWN_ONLY) && !defined(STRATA_USE_HIP)
-    const auto& lay = strata::kernels::cpu::expert_layout();
-    if (!lay.native || lay.fmt.empty()) return false;
-    for (const auto& f : lay.fmt)
-        if (f.gu_type < (int) strata::quant::Type::TQ2_T || f.gu_type > (int) strata::quant::Type::TQP7) return false;   // not a trellis gate/up
-    return layers_all_fused_only();
+    return layers_all_trellis() && layers_all_fused_only();
 #else
     return false;
 #endif
@@ -314,11 +303,7 @@ inline bool trellis_cuda_all_fused() {
 // (stream_floor_rule.hpp) and --short-read keeps 64 (staged_fo_rule.hpp).  False in a build with MMQ, on Linux, on every other card, and without a loaded layout.
 inline bool trellis_g1151_all_fused() {
 #if defined(STRATA_PF_OWN_ONLY) && defined(STRATA_USE_HIP) && defined(_WIN32)
-    const auto& lay = strata::kernels::cpu::expert_layout();
-    if (!lay.native || lay.fmt.empty()) return false;
-    for (const auto& f : lay.fmt)
-        if (f.gu_type < (int) strata::quant::Type::TQ2_T || f.gu_type > (int) strata::quant::Type::TQP7) return false;   // not a trellis gate/up
-    return stream_floor_class_measured() && layers_all_fused_only();
+    return layers_all_trellis() && stream_floor_class_measured() && layers_all_fused_only();
 #else
     return false;
 #endif
@@ -385,11 +370,13 @@ inline int64_t default_stream_floor() {
 // the expert layout be loaded; before that the old rule answers and nothing is cached.  Integrated cards, HIP builds and a build with MMQ never take it.  STRATA_PF_PLAIN_FLOOR=0 is the way back.
 inline bool plain_discrete_floor_now() {
 #if defined(STRATA_PF_OWN_ONLY) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const char* env = std::getenv("STRATA_PF_PLAIN_FLOOR");
+    if (strata::prefill::plain_floor_off(env)) return false;
     static std::atomic<int> cached{-1};
     const int c = cached.load(std::memory_order_acquire);
     if (c >= 0) return c == 1;
     if (strata::kernels::cpu::expert_layout().n_layers <= 0 || !switch_point_known()) return false;
-    const bool v = strata::prefill::plain_takes_discrete_floor(plain_pack_all_fused(), !g_sp_integrated, std::getenv("STRATA_PF_PLAIN_FLOOR"));
+    const bool v = strata::prefill::plain_takes_discrete_floor(plain_pack_all_fused(), !g_sp_integrated, env);
     cached.store(v ? 1 : 0, std::memory_order_release);
     return v;
 #else
@@ -397,7 +384,8 @@ inline bool plain_discrete_floor_now() {
 #endif
 }
 inline int64_t stream_all_min() {
-    static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
+    const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN");
+    const int64_t env = e != nullptr ? (int64_t) std::atoll(e) : (int64_t) -1;
     if (env >= 0) return env;
 #if defined(STRATA_PF_OWN_ONLY)
     const bool discrete = plain_discrete_floor_now();
@@ -440,13 +428,10 @@ bool g_share_default = false;
 // which experts the CPU takes (the balance's EMA and the per-layer gate are both skipped, as with the variable).
 double g_share_fixed = -1.0;
 inline double cpu_share_explicit() {   // -2: the variable is not set; -1: measured
-    static const double v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE");
-        if (e == nullptr) return -2.0;
-        if (std::strcmp(e, "auto") == 0) return -1.0;
-        return std::clamp(std::atof(e), 0.0, 1.0);
-    }();
-    return v;
+    const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE");
+    if (e == nullptr) return -2.0;
+    if (std::strcmp(e, "auto") == 0) return -1.0;
+    return std::clamp(std::atof(e), 0.0, 1.0);
 }
 inline double cpu_share_env() {   // -1: measured
     const double v = cpu_share_explicit();
@@ -460,8 +445,8 @@ inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
 // read one after another: 117-132 tokens 1.80-1.92 -> 1.16 s, 325-335 2.12-2.89 -> 1.36-1.63 s, 524 3.33 -> 1.99 s,
 // 1067 3.74 -> 2.64 s, 2012 4.33 -> 4.22 s, 3.2-3.5K unchanged (the whole chain 36.0 -> 29.7 s).
 inline bool pf_peer_cpu() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_PF_PEER_CPU"); return e != nullptr && std::atoi(e) != 0; }();
-    return on;
+    const char* e = std::getenv("STRATA_PF_PEER_CPU");
+    return e != nullptr && std::atoi(e) != 0;
 }
 // STRATA_PREFILL_CPU_SHARE_NT (BW-3 / BW-4, opt-in): the most tokens of a chunk one expert may route and still be the CPU share's to take.  Default 0 = the pool's MAXT (8): only
 // the experts a few tokens route to, as since 0.1.41.  N > 8: the CPU also takes experts of up to N tokens (cheapest first, as before); the pool runs such an expert as jobs of MAXT
@@ -469,11 +454,9 @@ inline bool pf_peer_cpu() {
 // rows cost 10 KB each over the link, so an expert of ~300 tokens costs more to bring back than to stream (3 MB): N is clamped to 256.  The rows of one layer are capped (kShareRowsMax).
 int g_share_nt_arch = 0;   // BW-H: the link rule's expert width (share_rules::link_rule), set by arm_cpu_share for the default-armed share
 inline int cpu_share_nt() {
-    static const bool explicit_nt = env_cfg::cpu_share_nt_raw() != nullptr;
-    static const int env_n = [] {
-        const char* e = env_cfg::cpu_share_nt_raw();
-        return e ? std::atoi(e) : 0;
-    }();
+    const char* e = env_cfg::cpu_share_nt_raw();
+    const bool explicit_nt = e != nullptr;
+    const int env_n = explicit_nt ? std::atoi(e) : 0;
     const int n = (!explicit_nt && g_share_nt_arch > 0 && g_share_default && cpu_share_explicit() == -2.0) ? g_share_nt_arch : env_n;
     return n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(n, 256);
 }
@@ -483,11 +466,9 @@ constexpr int64_t kShareRowsMax = 16384;   // the CPU share's rows a layer may t
 // on chunks up to ~3K tokens, where few tokens route to many of the streamed experts; 1024 keeps the old limit.
 int64_t g_share_limit_arch = 0;   // AMD-Q: the default limit of a gfx12 card (share_rules::gfx12_share_limit), set by arm_cpu_share
 inline int64_t cpu_share_max() {
-    static const int64_t v = [] {
-        const char* e = env_cfg::cpu_share_max_raw();
-        return e ? std::max<int64_t>(kStreamAllMinDefault, (int64_t) std::atoll(e)) : (int64_t) 3072;
-    }();
-    static const bool explicit_max = env_cfg::cpu_share_max_raw() != nullptr;
+    const char* e = env_cfg::cpu_share_max_raw();
+    const bool explicit_max = e != nullptr;
+    const int64_t v = explicit_max ? std::max<int64_t>(kStreamAllMinDefault, (int64_t) std::atoll(e)) : (int64_t) 3072;
     // its measured range; STRATA_PF_PEER_CPU's is 3072 (see pf_peer_cpu)
     if (g_share_default && cpu_share_explicit() == -2.0 && !explicit_max && !pf_peer_cpu())   // the default-armed share: share_rules::default_share_limit (STRATA_PREFILL_CPU_SHARE_MAX=1024 restores the old 1,024)
         return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();

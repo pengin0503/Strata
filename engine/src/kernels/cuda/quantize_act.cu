@@ -41,14 +41,18 @@ namespace {
 constexpr int QK8_0 = 32;
 constexpr unsigned kWarpFullMask = 0xFFFFFFFFu;
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
-static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requires Wave32");
-#endif
-
 #if defined(__gfx1101__) || defined(__HIP_PLATFORM_AMD__)
 #define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
 #define STRATA_QA_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T))
+#endif
+
+// Host+device consistent selector for warp-per-block Q8_0 kernel and its launch grid.
+// Never gate launch geometry on device-only __gfx*__ macros (undefined in hipcc host pass).
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#define STRATA_QA_WARP_Q8_0 1
+#else
+#define STRATA_QA_WARP_Q8_0 0
 #endif
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
@@ -57,6 +61,10 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requ
 #define STRATA_QA_DPP_WAVE32 1
 #else
 #define STRATA_QA_DPP_WAVE32 0
+#endif
+
+#if STRATA_QA_DPP_WAVE32 && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "quantize_act RDNA3/RDNA4 path requires Wave32");
 #endif
 
 __device__ __forceinline__ float wave32_max(float v) {
@@ -85,12 +93,44 @@ __device__ __forceinline__ float wave32_max(float v) {
 // first run.  Three copies of a converter whose failure mode is silent wrong bits was two copies too many.
 
 
+#if STRATA_QA_WARP_Q8_0
+// HIP Wave32: coalesced 128-byte lane-parallel Q8_0 quantization (in-register DPP on RDNA3/RDNA4, shuffle fallback otherwise).
+__global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
+                                     long long n_blocks) {
+    const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = (int) (threadIdx.x & 31);
+    if (b >= n_blocks) return;
+    const float xi = x[b * QK8_0 + lane];
+    uint8_t* out = blocks + b * 34;
+    const float amax = wave32_max(fmaxf(0.0f, fabsf(xi)));
+    if (amax == 0.0f) {
+        if (lane == 0) {
+            const uint16_t zb = f16_from_f32(0.0f);
+            out[0] = (uint8_t) (zb & 0xFF);
+            out[1] = (uint8_t) (zb >> 8);
+        }
+        out[2 + lane] = 0;
+        return;
+    }
+    const float d32 = amax / 127.0f;
+    if (lane == 0) {
+        const uint16_t d16bits = f16_from_f32(d32);
+        out[0] = (uint8_t) (d16bits & 0xFF);
+        out[1] = (uint8_t) (d16bits >> 8);
+    }
+    double q = rint((double) xi / (double) d32);
+    if (q > 127.0) q = 127.0;
+    if (q < -128.0) q = -128.0;
+    out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
+}
+#else
 __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 2) quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                      long long n_blocks) {
     const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
     quantize_q8_0_block(x + b * QK8_0, blocks + b * 34);
 }
+#endif
 
 /// **THE HIT PATH'S QUANTIZER, AND IT EXISTS TO REPRODUCE `act_quant_q8_1` EXACTLY (R4.2h, round 331).**
 ///
@@ -143,9 +183,9 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) quantize_q8_0_scaled_kernel(cons
         out[1] = (uint8_t) (d16bits >> 8);
     }
     // VERBATIM from `cpu/expert.cpp:159-162`: reciprocal multiply, then `t + copysign(0.5, t)` truncated
-    // toward zero, which is `lround`'s rule - round half away from zero.
+    // toward zero, which is `lround`'s rule - round half away from zero (NaN/Inf-guarded).
     const float t = xi * inv;
-    const float r = t + (t >= 0.f ? 0.5f : -0.5f);
+    const float r = isfinite(t) ? (t + (t >= 0.f ? 0.5f : -0.5f)) : 0.f;
     int v = (int) r;
     v = v < -127 ? -127 : (v > 127 ? 127 : v);
     out[2 + i] = (uint8_t) (int8_t) v;
@@ -164,11 +204,12 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) dequant_q8_0_kernel(const uint8_
         float4* out4 = reinterpret_cast<float4*>(out);
 #pragma unroll 4
         for (int i = 0; i < QK8_0 / 4; ++i) {
-            const int base = 2 + i * 4;
-            out4[i] = make_float4((float) (int8_t) blk[base + 0] * d,
-                                  (float) (int8_t) blk[base + 1] * d,
-                                  (float) (int8_t) blk[base + 2] * d,
-                                  (float) (int8_t) blk[base + 3] * d);
+            uint32_t w;
+            memcpy(&w, blk + 2 + i * 4, 4);
+            out4[i] = make_float4((float) (int8_t) (w & 0xFFu) * d,
+                                  (float) (int8_t) ((w >> 8) & 0xFFu) * d,
+                                  (float) (int8_t) ((w >> 16) & 0xFFu) * d,
+                                  (float) (int8_t) (w >> 24) * d);
         }
         return;
     }
@@ -208,11 +249,12 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) dequant_q8_K_kernel(const uint8_t
         float4* out4 = reinterpret_cast<float4*>(out);
 #pragma unroll 4
         for (int i = 0; i < QK_K / 4; ++i) {
-            const int base = i * 4;
-            out4[i] = make_float4((float) qs[base + 0] * d,
-                                  (float) qs[base + 1] * d,
-                                  (float) qs[base + 2] * d,
-                                  (float) qs[base + 3] * d);
+            uint32_t w;
+            memcpy(&w, qs + i * 4, 4);
+            out4[i] = make_float4((float) (int8_t) (w & 0xFFu) * d,
+                                  (float) (int8_t) ((w >> 8) & 0xFFu) * d,
+                                  (float) (int8_t) ((w >> 16) & 0xFFu) * d,
+                                  (float) (int8_t) (w >> 24) * d);
         }
         return;
     }
@@ -265,7 +307,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
             out[1] = (uint8_t) (d16bits >> 8);
         }
         const float t = v * inv;
-        const float r = t + (t >= 0.f ? 0.5f : -0.5f);
+        const float r = isfinite(t) ? (t + (t >= 0.f ? 0.5f : -0.5f)) : 0.f;
         int q = (int) r;
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
         out[2 + lane] = (uint8_t) (int8_t) q;
@@ -288,7 +330,7 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(128, 4) swilu_quantize_q8_0_kernel(const
         double q = rint((double) v / (double) d32);
         if (q > 127.0) q = 127.0;
         if (q < -128.0) q = -128.0;
-        out[2 + lane] = (uint8_t) (int8_t) q;
+        out[2 + lane] = (uint8_t) (int8_t) (isfinite(q) ? q : 0.0);
     }
 #else
     __shared__ float p[4][Q8_0_BLOCK];                     // one row per warp (4 warps per block)
@@ -350,6 +392,21 @@ __global__ void STRATA_QA_LAUNCH_BOUNDS(64, 4) swilu_quantize_q8_K_kernel(const 
 #endif
 }
 
+void check_launch(const char* what, void* stream) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "%s launch: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "%s sync: %s\n", what, cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
+}
+
 template <int KIND>
 void swilu_quantize_q8_0_launch(const float* gate, const float* up, float* gate_out, int64_t n, uint8_t* blocks,
                                 float* scales, void* stream) {
@@ -362,12 +419,7 @@ void swilu_quantize_q8_0_launch(const float* gate, const float* up, float* gate_
     else
         swilu_quantize_q8_0_kernel<KIND, false><<<grid, threads, 0, (cudaStream_t) stream>>>(
             gate, up, gate_out, blocks, nullptr, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "swilu_quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("swilu_quantize_q8_0", stream);
 }
 
 // ===================== every activation image of x in ONE pass =====================
@@ -442,12 +494,7 @@ void swilu_quantize_q8_K(const float* gate, const float* up, float* gate_out, in
         case 1: swilu_quantize_q8_K_kernel<1><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
         default: swilu_quantize_q8_K_kernel<2><<<grid, threads, 0, (cudaStream_t) stream>>>(gate, up, gate_out, blocks, nb); break;
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "swilu_quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("swilu_quantize_q8_K", stream);
 }
 
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -458,14 +505,13 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
+#if STRATA_QA_WARP_Q8_0
+    const unsigned grid = (unsigned) ((nb + 3) / 4);
+#else
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
+#endif
     quantize_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("quantize_q8_0", stream);
 }
 
 /// See `quantize_q8_0_scaled_kernel`.  Writes the same 34-byte `block_q8_0` layout as `quantize_q8_0`, plus
@@ -492,26 +538,20 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
         const unsigned grid = (unsigned) ((nb + threads / 32 - 1) / (threads / 32));   // a warp a block
         quantize_q8_0_scaled_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0_scaled launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("quantize_q8_0_scaled", stream);
 }
 
 void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     if (n <= 0) return;
+    if (n % QK8_0 != 0) {
+        std::fprintf(stderr, "dequant_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
+        std::exit(1);
+    }
     const long long nb = n / QK8_0;
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
     dequant_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("dequant_q8_0", stream);
 }
 
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -524,26 +564,20 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const int threads = 64;                       // one block per thread, and a block is 256 elements
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
     quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("quantize_q8_K", stream);
 }
 
 void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
     if (n <= 0) return;
+    if (n % QK_K != 0) {
+        std::fprintf(stderr, "dequant_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
+        std::exit(1);
+    }
     const long long nb = n / QK_K;
     const int threads = 64;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
     dequant_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("dequant_q8_K", stream);
 }
 
 void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_t* q8_K_blocks,
@@ -559,12 +593,7 @@ void quantize_act_images(const float* x, int64_t n, uint8_t* q8_0_blocks, uint8_
     const int threads = 128;
     const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
     quantize_images_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8_0_blocks, q8_K_blocks, bf16, n);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_act_images launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    check_launch("quantize_act_images", stream);
 }
 
 }  // namespace strata::kernels

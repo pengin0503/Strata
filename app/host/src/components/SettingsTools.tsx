@@ -90,6 +90,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const mounted = useRef(true);
   const loadCtrl = useRef<AbortController | null>(null);
   const loadSeq = useRef(0);
+  const busySeq = useRef(0);
 
   useEffect(() => {
     mounted.current = true;
@@ -100,7 +101,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
   }, []);
 
   const guardImeKey = (e: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229) {
+    if (ime.owns(e) || e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') {
       if (e.key === 'Enter' || e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -132,6 +133,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     if (preview) return false;
     loadCtrl.current?.abort();
     const seq = ++loadSeq.current;
+    const op = ++busySeq.current;
     setBusy(true);
     try {
       const next = await api.put<ToolsState>('/api/agent/tools', change);
@@ -146,7 +148,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
       void load();
       return false;
     }
-    finally { if (mounted.current && seq === loadSeq.current) setBusy(false); }
+    finally { if (mounted.current && op === busySeq.current) setBusy(false); }
   }
   const toggle = (id: string, on: boolean) => {
     setState(s => s && { ...s, groups: (s.groups ?? []).map(g => g.id === id ? { ...g, enabled: on } : g) });
@@ -161,7 +163,9 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
     if (draft.kind === 'command' && !draft.command.trim()) { setFormError('Enter the command to run.'); return; }
     if (draft.kind === 'server' && !draft.address.trim()) { setFormError('Enter the tool server’s web address, or the program that starts it.'); return; }
     const activeDraft = draft;
+    loadCtrl.current?.abort();
     const seq = ++loadSeq.current;
+    const op = ++busySeq.current;
     setBusy(true);
     try {
       const body = { name: activeDraft.name.trim(), about: activeDraft.about.trim(), kind: activeDraft.kind, instructions: activeDraft.instructions, command: activeDraft.command.trim(), address: activeDraft.address.trim(), args: activeDraft.args.split('\n').map(a => a.trim()).filter(Boolean) };
@@ -170,7 +174,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
       setState(next);
       setDraft(null); setFormError('');
     } catch (e) { if (mounted.current) setFormError(e instanceof Error ? e.message : 'The tool could not be saved.'); }
-    finally { if (mounted.current && seq === loadSeq.current) setBusy(false); }
+    finally { if (mounted.current && op === busySeq.current) setBusy(false); }
   }
 
   if (!state) return <div className="stack stack--lg settings-models">{error ? <ErrorNotice message={tr(error)} onRetry={() => void load()} /> : <p className="small muted">{tr('Loading the tool list…')}</p>}</div>;
@@ -184,7 +188,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const isWindowsPath = state.runAsAdmin?.available === true;
   const blockedText = blockedDraft.trim().replace(/^"(.*)"$/, '$1');
   const blockedOk = isWindowsPath ? /^([A-Za-z]:([\\/].*)?|\\\\[^\\]+\\[^\\]+.*)$/.test(blockedText) : blockedText.startsWith('/');
-  const addBlocked = async () => { const ok = await save({ blockedFolders: { add: blockedText } }); if (ok && mounted.current) setBlockedDraft(''); };
+  const addBlocked = async () => { if (!blockedOk || busy) return; const ok = await save({ blockedFolders: { add: blockedText } }); if (ok && mounted.current) setBlockedDraft(''); };
 
   return <div className="stack stack--lg settings-tools">
     <div><h2 className="h3">{tr('Tools')}</h2><p className="small muted settings-models__intro">{tr('Choose what the assistant may use in your chats. A change applies from your next message. In Manual mode, anything that changes your computer still asks you first.')}</p></div>
@@ -268,22 +272,22 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
 
     <Dialog open={draft !== null} title={tr(draft?.id ? 'Edit tool' : 'Add a tool')} compact onClose={() => setDraft(null)} actions={<><Btn onClick={() => setDraft(null)}>{tr('Cancel')}</Btn><Btn variant="primary" disabled={busy} onClick={() => void submit()}>{tr('Save tool')}</Btn></>}>
       {draft ? <div className="stack">
-        <label className="input-field"><span>{tr('Name')}</span><input className="st-input" aria-label={tr('Name')} value={draft.name} placeholder={tr('For example: Release notes')} spellCheck={false} onChange={e => setDraft({ ...draft, name: e.target.value })} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
-        <label className="input-field"><span>{tr('What it does')}</span><input className="st-input" aria-label={tr('What it does')} value={draft.about} placeholder={tr('One sentence. The assistant reads it to decide when to use the tool.')} onChange={e => setDraft({ ...draft, about: e.target.value })} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
-        <div className="input-field"><span>{tr('How it works')}</span><Select ariaLabel={tr('How it works')} value={draft.kind} options={KIND_CHOICES} onChange={value => setDraft({ ...draft, kind: value as Draft['kind'] })} /></div>
-        {draft.kind === 'instructions' ? <label className="input-field"><span>{tr('Instructions')}</span><textarea className="st-input" rows={6} aria-label={tr('Instructions')} value={draft.instructions} placeholder={tr('Write what the assistant should do when it uses this tool.')} onChange={e => setDraft({ ...draft, instructions: e.target.value })} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label> : null}
+        <label className="input-field"><span>{tr('Name')}</span><input className="st-input" aria-label={tr('Name')} value={draft.name} placeholder={tr('For example: Release notes')} spellCheck={false} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, name: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
+        <label className="input-field"><span>{tr('What it does')}</span><input className="st-input" aria-label={tr('What it does')} value={draft.about} placeholder={tr('One sentence. The assistant reads it to decide when to use the tool.')} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, about: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
+        <div className="input-field"><span>{tr('How it works')}</span><Select ariaLabel={tr('How it works')} value={draft.kind} options={KIND_CHOICES} onChange={value => setDraft(d => d ? { ...d, kind: value as Draft['kind'] } : d)} /></div>
+        {draft.kind === 'instructions' ? <label className="input-field"><span>{tr('Instructions')}</span><textarea className="st-input" rows={6} aria-label={tr('Instructions')} value={draft.instructions} placeholder={tr('Write what the assistant should do when it uses this tool.')} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, instructions: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label> : null}
         {draft.kind === 'command' ? <>
-          <label className="input-field"><span>{tr('Command to run')}</span><input className="st-input" aria-label={tr('Command to run')} value={draft.command} placeholder={tr('For example: curl -I https://example.com')} spellCheck={false} onChange={e => setDraft({ ...draft, command: e.target.value })} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
+          <label className="input-field"><span>{tr('Command to run')}</span><input className="st-input" aria-label={tr('Command to run')} value={draft.command} placeholder={tr('For example: curl -I https://example.com')} spellCheck={false} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, command: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
           <p className="small muted">{tr('The assistant can pass text to the command. The command reads it from the STRATA_INPUT setting. Its printed output goes back to the assistant.')}</p>
         </> : null}
         {draft.kind === 'server' ? <>
-          <label className="input-field"><span>{tr('Web address or program')}</span><input className="st-input" aria-label={tr('Web address or program')} value={draft.address} placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => setDraft({ ...draft, address: e.target.value })} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
-          <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span><textarea className="st-input" rows={3} aria-label={tr('Extra settings for the program')} value={draft.args} spellCheck={false} onChange={e => setDraft({ ...draft, args: e.target.value })} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
+          <label className="input-field"><span>{tr('Web address or program')}</span><input className="st-input" aria-label={tr('Web address or program')} value={draft.address} placeholder={tr('https://… or the program that starts the server')} spellCheck={false} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, address: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
+          <label className="input-field"><span>{tr('Extra settings for the program ')}<span className="muted">{tr('(optional, one per line)')}</span></span><textarea className="st-input" rows={3} aria-label={tr('Extra settings for the program')} value={draft.args} spellCheck={false} onChange={e => { const v = e.target.value; setDraft(d => d ? { ...d, args: v } : d); }} {...ime.events} onKeyDown={e => { guardImeKey(e); }} /></label>
         </> : null}
         {formError ? <p className="small inline-error" role="alert">{tr(formError)}</p> : null}
       </div> : null}
     </Dialog>
-    <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => setRemove(null)} actions={<><Btn onClick={() => setRemove(null)}>{tr('Keep it')}</Btn><Btn variant="danger" disabled={busy} onClick={() => { if (!remove) return; const id = remove.id; setRemove(null); const seq = ++loadSeq.current; setBusy(true); void (async () => { try { const next = await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(id)}`); if (mounted.current && seq === loadSeq.current) setState(next); } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : 'The tool could not be removed.'); } finally { if (mounted.current && seq === loadSeq.current) setBusy(false); } })(); }}>{tr('Remove')}</Btn></>}>
+    <Dialog open={remove !== null} title={tr('Remove this tool?')} compact onClose={() => setRemove(null)} actions={<><Btn onClick={() => setRemove(null)}>{tr('Keep it')}</Btn><Btn variant="danger" disabled={busy} onClick={() => { if (!remove) return; const id = remove.id; setRemove(null); loadCtrl.current?.abort(); const seq = ++loadSeq.current; const op = ++busySeq.current; setBusy(true); void (async () => { try { const next = await api.del<ToolsState>(`/api/agent/tools/custom/${encodeURIComponent(id)}`); if (mounted.current && seq === loadSeq.current) setState(next); } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : 'The tool could not be removed.'); } finally { if (mounted.current && op === busySeq.current) setBusy(false); } })(); }}>{tr('Remove')}</Btn></>}>
       <p>{remove ? tr('“{0}” will no longer be available to the assistant.', [remove.name]) : null}</p>
     </Dialog>
   </div>;

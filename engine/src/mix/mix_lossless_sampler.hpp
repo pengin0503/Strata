@@ -10,6 +10,13 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace strata {
 namespace mix {
 
@@ -92,6 +99,18 @@ struct SpeculativeResult {
     bool all_accepted = false;
     int rejected_index = -1;
 };
+
+namespace detail {
+inline unsigned ctz32(unsigned mask) noexcept {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, mask);
+    return static_cast<unsigned>(idx);
+#else
+    return static_cast<unsigned>(__builtin_ctz(mask));
+#endif
+}
+}  // namespace detail
 
 class LosslessSampler {
 public:
@@ -316,9 +335,47 @@ public:
         if (std::isnan(config.temperature) || config.temperature <= 0.0f) {
             int32_t best_id = 0;
             float best_logit = clean_logit(logits_ptr[0]);
-            // IEEE-754: (NaN > best_logit) is always false when best_logit is non-NaN,
-            // so zero per-element isnan() checks are needed across the 248K vocab scan.
-            for (size_t i = 1; i < vocab_size; ++i) {
+            size_t i = 1;
+            // IEEE-754: (NaN > best_logit) is always false when best_logit is non-NaN (_CMP_GT_OQ),
+            // so SIMD scans 16 (AVX-512F) or 8 (AVX2) logits/iter with exact lowest-index tie-break.
+#if defined(__AVX512F__)
+            __m512 vbest = _mm512_set1_ps(best_logit);
+            for (; i + 16 <= vocab_size; i += 16) {
+                const __m512 v = _mm512_loadu_ps(logits_ptr + i);
+                unsigned m = static_cast<unsigned>(_mm512_cmp_ps_mask(v, vbest, _CMP_GT_OQ));
+                if (m != 0u) {
+                    do {
+                        const unsigned bit = detail::ctz32(m);
+                        m &= m - 1u;
+                        const float val = logits_ptr[i + bit];
+                        if (val > best_logit) {
+                            best_logit = val;
+                            best_id = static_cast<int32_t>(i + bit);
+                        }
+                    } while (m != 0u);
+                    vbest = _mm512_set1_ps(best_logit);
+                }
+            }
+#elif defined(__AVX2__)
+            __m256 vbest = _mm256_set1_ps(best_logit);
+            for (; i + 8 <= vocab_size; i += 8) {
+                const __m256 v = _mm256_loadu_ps(logits_ptr + i);
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, vbest, _CMP_GT_OQ)));
+                if (m != 0u) {
+                    do {
+                        const unsigned bit = detail::ctz32(m);
+                        m &= m - 1u;
+                        const float val = logits_ptr[i + bit];
+                        if (val > best_logit) {
+                            best_logit = val;
+                            best_id = static_cast<int32_t>(i + bit);
+                        }
+                    } while (m != 0u);
+                    vbest = _mm256_set1_ps(best_logit);
+                }
+            }
+#endif
+            for (; i < vocab_size; ++i) {
                 const float v = logits_ptr[i];
                 if (v > best_logit) {
                     best_logit = v;
@@ -348,8 +405,50 @@ public:
             }
             std::make_heap(candidates.begin(), candidates.end(), cmp_desc);
             // IEEE-754: initial k elements are sanitized above, so worst.logit is never NaN;
-            // (NaN > worst.logit) is always false in hardware without per-element isnan().
-            for (size_t i = k; i < vocab_size; ++i) {
+            // (NaN > worst.logit) is always false in hardware (_CMP_GT_OQ) without per-element isnan().
+            size_t i = k;
+#if defined(__AVX512F__)
+            __m512 vthresh = _mm512_set1_ps(candidates.front().logit);
+            for (; i + 16 <= vocab_size; i += 16) {
+                const __m512 v = _mm512_loadu_ps(logits_ptr + i);
+                unsigned m = static_cast<unsigned>(_mm512_cmp_ps_mask(v, vthresh, _CMP_GT_OQ));
+                if (m != 0u) {
+                    do {
+                        const unsigned bit = detail::ctz32(m);
+                        m &= m - 1u;
+                        const size_t idx = i + bit;
+                        const float val = logits_ptr[idx];
+                        if (val > candidates.front().logit) {
+                            std::pop_heap(candidates.begin(), candidates.end(), cmp_desc);
+                            candidates.back() = TokenCandidate{static_cast<int32_t>(idx), val, 0.0f};
+                            std::push_heap(candidates.begin(), candidates.end(), cmp_desc);
+                        }
+                    } while (m != 0u);
+                    vthresh = _mm512_set1_ps(candidates.front().logit);
+                }
+            }
+#elif defined(__AVX2__)
+            __m256 vthresh = _mm256_set1_ps(candidates.front().logit);
+            for (; i + 8 <= vocab_size; i += 8) {
+                const __m256 v = _mm256_loadu_ps(logits_ptr + i);
+                unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_GT_OQ)));
+                if (m != 0u) {
+                    do {
+                        const unsigned bit = detail::ctz32(m);
+                        m &= m - 1u;
+                        const size_t idx = i + bit;
+                        const float val = logits_ptr[idx];
+                        if (val > candidates.front().logit) {
+                            std::pop_heap(candidates.begin(), candidates.end(), cmp_desc);
+                            candidates.back() = TokenCandidate{static_cast<int32_t>(idx), val, 0.0f};
+                            std::push_heap(candidates.begin(), candidates.end(), cmp_desc);
+                        }
+                    } while (m != 0u);
+                    vthresh = _mm256_set1_ps(candidates.front().logit);
+                }
+            }
+#endif
+            for (; i < vocab_size; ++i) {
                 const float v = logits_ptr[i];
                 if (v > candidates.front().logit) {
                     std::pop_heap(candidates.begin(), candidates.end(), cmp_desc);
@@ -454,6 +553,9 @@ public:
                     for (double& p : probs_d) {
                         p /= norm;
                     }
+                } else {
+                    candidates.resize(1);
+                    probs_d.assign(1, 1.0);
                 }
             }
         }
@@ -480,6 +582,9 @@ public:
                     for (double& p : probs_d) {
                         p /= norm;
                     }
+                } else {
+                    candidates.resize(1);
+                    probs_d.assign(1, 1.0);
                 }
             }
         }
@@ -601,19 +706,19 @@ public:
         if (target_p.size() != draft_q.size() || target_p.empty()) {
             throw std::invalid_argument("target_p and draft_q must have equal non-zero size");
         }
-        thread_local std::vector<double> residual;
-        residual.assign(target_p.size(), 0.0);
+        const size_t n = target_p.size();
+        const float* tp_ptr = target_p.data();
+        const float* dq_ptr = draft_q.data();
         double sum = 0.0;
-        for (size_t i = 0; i < target_p.size(); ++i) {
-            const double tp = (std::isfinite(target_p[i]) && target_p[i] > 0.0f)
-                                  ? static_cast<double>(target_p[i])
+        for (size_t i = 0; i < n; ++i) {
+            const double tp = (std::isfinite(tp_ptr[i]) && tp_ptr[i] > 0.0f)
+                                  ? static_cast<double>(tp_ptr[i])
                                   : 0.0;
-            const double dq = (std::isfinite(draft_q[i]) && draft_q[i] > 0.0f)
-                                  ? static_cast<double>(draft_q[i])
+            const double dq = (std::isfinite(dq_ptr[i]) && dq_ptr[i] > 0.0f)
+                                  ? static_cast<double>(dq_ptr[i])
                                   : 0.0;
             const double diff = tp - dq;
             if (diff > 0.0) {
-                residual[i] = diff;
                 sum += diff;
             }
         }
@@ -624,10 +729,17 @@ public:
         const double u = uni(rng) * sum;
         double cumsum = 0.0;
         int32_t last_positive = 0;
-        for (size_t i = 0; i < residual.size(); ++i) {
-            if (residual[i] > 0.0) {
+        for (size_t i = 0; i < n; ++i) {
+            const double tp = (std::isfinite(tp_ptr[i]) && tp_ptr[i] > 0.0f)
+                                  ? static_cast<double>(tp_ptr[i])
+                                  : 0.0;
+            const double dq = (std::isfinite(dq_ptr[i]) && dq_ptr[i] > 0.0f)
+                                  ? static_cast<double>(dq_ptr[i])
+                                  : 0.0;
+            const double diff = tp - dq;
+            if (diff > 0.0) {
                 last_positive = static_cast<int32_t>(i);
-                cumsum += residual[i];
+                cumsum += diff;
                 if (u < cumsum) {
                     return static_cast<int32_t>(i);
                 }

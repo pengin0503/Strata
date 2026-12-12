@@ -31,10 +31,11 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
-// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
+#if defined(__HIPCC__)
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
 #include "moe_p1a.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -70,6 +71,10 @@ namespace {
 #include "moe_fused_iq_common.cuh"
 #include "moe_fused_iq_decode.cuh"
 #if !defined(STRATA_FUSED_DECODE_ONLY)
+#include "moe_fused_iq_cuda.cuh"
+#include "moe_fused_iq_cuda_ws.cuh"
+
+#if defined(__HIPCC__)
 #if defined(__AMDGCN_WAVEFRONT_SIZE)
 static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fused_iq requires Wave32 (gfx1101)");
 #endif
@@ -89,9 +94,13 @@ static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fused_iq requires Wave32 (gfx1
 // 8 hi .. 8 hi + 7 of them, so a 16-value k-step is still one WMMA (the K16 scales stay per WMMA).  NW_DROW is the
 // D row of a lane's element i; on gfx12 a lane's 8 rows are consecutive, so a feature's gate (even local row) and up
 // (odd) sit in one lane (elements 2j, 2j + 1) and the SwiGLU needs no cross-lane exchange.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define STRATA_NAT_W11 1
+#else
+#define STRATA_NAT_W11 0
+#endif
 #define STRATA_NAT_W12 0
-#define STRATA_NAT_WMMA 1
+#define STRATA_NAT_WMMA STRATA_NAT_W11
 #define NW_DROW(i, hi) (2 * (i) + (hi))
 // The VGPR cap of the occupancy variant (amdgpu_waves_per_eu).  8 was measured against a clang before 22; clang 22
 // (ROCm 7.10) computes wrong results with it (#1180: gfx1100, every run), so from clang 22 the cap is off - except for
@@ -121,7 +130,6 @@ constexpr bool nw_capped(int wt) {
 #endif
 }
 typedef int nw_i4 __attribute__((ext_vector_type(4)));
-typedef int nw_i2 __attribute__((ext_vector_type(2)));
 typedef int nw_i8 __attribute__((ext_vector_type(8)));
 constexpr int NW_ROWS = 128;
 constexpr int NW_THREADS = 256;
@@ -132,13 +140,23 @@ typedef nw_i4 nw_ab;
 __device__ __forceinline__ nw_ab nw_v(uint4 v) { return nw_ab{(int) v.x, (int) v.y, (int) v.z, (int) v.w}; }
 // WGP-safe lgkmcnt(0)-only LDS barrier for gfx1101 (prevents llvm/llvm-project#220357 barrier hazard without vmcnt stall).
 __device__ __forceinline__ void nw_barrier() {
+#if STRATA_NAT_W11
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
 }
 __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
+#if STRATA_NAT_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
 }
 
 // W (X1): ALIAS = the H tile lives on the weight buffers (one extra barrier); LB > 0 = amdgpu_waves_per_eu(LB) (VGPR cap)
@@ -518,6 +536,7 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     __builtin_trap();
 #endif
 }
+#endif  // __HIPCC__
 #include "moe_fused_iq_devinfo.cuh"
 #include "moe_fused_iq_dispatch.cuh"
 #endif

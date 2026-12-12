@@ -63,22 +63,16 @@ enum class WeightFormat : int {
 
 /// Opt-in gate (default OFF -> Delta-KLD = 0.0 when unset or "0").
 inline bool universal_wmma_prefill_enabled() noexcept {
-    static const bool enabled = []() {
-        const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_PREFILL");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return enabled;
+    const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_PREFILL");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 /// Optional deterministic Split-K upper bound (default 4; 1 disables Split-K).
 inline int universal_wmma_splitk_max() noexcept {
-    static const int cap = []() {
-        const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_SPLITK_MAX");
-        if (v == nullptr || v[0] == '\0') return 4;
-        const int n = std::atoi(v);
-        return n < 1 ? 1 : (n > 8 ? 8 : n);
-    }();
-    return cap;
+    const char* v = std::getenv("STRATA_GFX1101_UNIVERSAL_WMMA_SPLITK_MAX");
+    if (v == nullptr || v[0] == '\0') return 4;
+    const int n = std::atoi(v);
+    return n < 1 ? 1 : (n > 8 ? 8 : n);
 }
 
 /// Respects STRATA_PF_VRAM_CAP_MIB (default 2048 MiB ceiling when Split-K needs partials).
@@ -91,7 +85,8 @@ inline std::size_t universal_wmma_splitk_budget_bytes() noexcept {
     const long long mib = std::atoll(v);
     if (mib <= 0) return 64ull << 20;
     // Allow at most 1/16 of STRATA_PF_VRAM_CAP_MIB (e.g. 128 MiB at 2048 MiB) for Split-K partials.
-    const std::size_t budget = (static_cast<std::size_t>(mib) << 20) / 16u;
+    const std::size_t clamped_mib = static_cast<std::size_t>(mib > (1LL << 30) ? (1LL << 30) : mib);
+    const std::size_t budget = clamped_mib * 65536ull;
     return budget < (16ull << 20) ? (16ull << 20) : budget;
 }
 
@@ -105,8 +100,8 @@ inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
         hipDeviceProp_t prop{};
         bool ok = false;
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
-            ok = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0) ||
-                 (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
+            // Only gfx11 WMMA (16-half Wave32 fragment) is instantiated in this kernel.
+            ok = (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0);
         }
         c = ok ? 2 : 1;
         cache[dev].store(c, std::memory_order_release);
@@ -164,8 +159,7 @@ __device__ __forceinline__ int wmma_d_row(int elem_i, int hi) {
 /// Loads a 16-element gfx1101 Wave32 FP16 WMMA fragment from swizzled LDS.
 /// k16_idx in {0, 1} selects k = 0..15 or k = 16..31 within BK = 32.
 __device__ __forceinline__ f16_frag_t load_swizzled_frag(const uint4 (&lds)[kTileM][4],
-                                                         int row, int k16_idx, int hi) {
-    (void) hi;
+                                                         int row, int k16_idx) {
     const int q0 = swz_q(row, k16_idx * 2 + 0);
     const int q1 = swz_q(row, k16_idx * 2 + 1);
     const uint4 v0 = lds[row][q0];
@@ -478,7 +472,12 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
     for (int p = 0; p < 2; ++p) {
         const int t_idx = m0 + p * 32 + ld_r;
         if (t_idx < T) {
-            tok_in[p] = pairs ? (pairs[t_idx] / row_div) : t_idx;
+            if (pairs) {
+                const int pr = pairs[t_idx];
+                tok_in[p] = pr >= 0 ? (pr / row_div) : -1;
+            } else {
+                tok_in[p] = t_idx;
+            }
         } else {
             tok_in[p] = -1;
         }
@@ -534,13 +533,13 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
 
 #pragma unroll
         for (int k16 = 0; k16 < 2; ++k16) {
-            const f16_frag_t a0 = load_swizzled_frag(sA[buf], ar0 + 0,  k16, hi);
-            const f16_frag_t a1 = load_swizzled_frag(sA[buf], ar0 + 16, k16, hi);
-            const f16_frag_t b0 = load_swizzled_frag(sB[buf], br0 + 0,  k16, hi);
+            const f16_frag_t a0 = load_swizzled_frag(sA[buf], ar0 + 0,  k16);
+            const f16_frag_t a1 = load_swizzled_frag(sA[buf], ar0 + 16, k16);
+            const f16_frag_t b0 = load_swizzled_frag(sB[buf], br0 + 0,  k16);
             acc[0][0] = wmma_f16_f32(a0, b0, acc[0][0]);
             acc[1][0] = wmma_f16_f32(a1, b0, acc[1][0]);
 
-            const f16_frag_t b1 = load_swizzled_frag(sB[buf], br0 + 16, k16, hi);
+            const f16_frag_t b1 = load_swizzled_frag(sB[buf], br0 + 16, k16);
             acc[0][1] = wmma_f16_f32(a0, b1, acc[0][1]);
             acc[1][1] = wmma_f16_f32(a1, b1, acc[1][1]);
         }
@@ -568,6 +567,7 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
                 const int t_idx = m0 + wm * 32 + i * 16 + wmma_d_row(e, hi);
                 if (t_idx < T) {
                     const int out_row = (pairs && zstride == 0u) ? pairs[t_idx] : t_idx;
+                    if (out_row < 0) continue;
                     float* dst = dst_base + static_cast<int64_t>(out_row) * ldy + out_n;
                     const float val = acc[i][j][e] * scale;
                     *dst = apply_beta ? fmaf(beta, *dst, val) : val;
@@ -605,6 +605,7 @@ __global__ void __launch_bounds__(256, 4) splitk_reduce_kernel(
     }
 
     const int out_row = pairs ? pairs[t] : t;
+    if (out_row < 0) return;
     float* dst = out + static_cast<int64_t>(out_row) * ldy + n;
     *dst = (beta == 0.0f) ? sum : fmaf(beta, *dst, sum);
 }
@@ -649,8 +650,9 @@ inline bool launch_typed(const UniversalPrefillArgs& a, ActLoader al, WeightLoad
     if ((a.K % k_align) != 0 || (a.K % kTileK) != 0) return false;
     const int num_m = (a.T + kTileM - 1) / kTileM;
     const int num_n = (a.N + kTileN - 1) / kTileN;
-    const int base_blocks = num_m * num_n;
-    if (base_blocks <= 0) return false;
+    const int64_t base_blocks_64 = static_cast<int64_t>(num_m) * static_cast<int64_t>(num_n);
+    if (base_blocks_64 <= 0 || base_blocks_64 > INT32_MAX) return false;
+    const int base_blocks = static_cast<int>(base_blocks_64);
 
     // Choose Split-K factor targeting 120 blocks (2 blocks/CU across 60 CUs) within VRAM budget
     int nz = 1;
@@ -659,12 +661,14 @@ inline bool launch_typed(const UniversalPrefillArgs& a, ActLoader al, WeightLoad
     const std::size_t slice_elems = static_cast<std::size_t>(a.T) * static_cast<std::size_t>(a.N);
     const int k_chunks = a.K / std::max(k_align, kTileK);
 
-    if (a.splitk_scratch != nullptr && max_z > 1 && base_blocks < kGfx1101TargetBlocks) {
+    const std::size_t rblocks_64 = (slice_elems + 255u) / 256u;
+    if (a.splitk_scratch != nullptr && max_z > 1 && base_blocks < kGfx1101TargetBlocks &&
+        rblocks_64 > 0u && rblocks_64 <= static_cast<std::size_t>(UINT32_MAX)) {
         while (nz * 2 <= max_z &&
                base_blocks * nz < kGfx1101TargetBlocks &&
                (k_chunks % (nz * 2)) == 0 &&
                (k_chunks / (nz * 2)) >= 2 &&
-               static_cast<std::size_t>(nz * 2) * slice_elems * sizeof(float) <= budget) {
+               slice_elems <= budget / (static_cast<std::size_t>(nz * 2) * sizeof(float))) {
             nz *= 2;
         }
     }
@@ -677,7 +681,8 @@ inline bool launch_typed(const UniversalPrefillArgs& a, ActLoader al, WeightLoad
         dev::universal_wmma_prefill_kernel<<<grid, kThreads, 0, a.stream>>>(
             al, wl, a.splitk_scratch, a.T, a.N, a.K, static_cast<int64_t>(a.N),
             a.scale, 0.0f, a.pairs, a.row_div, slice_elems);
-        const unsigned rblocks = static_cast<unsigned>((slice_elems + 255u) / 256u);
+        if (hipGetLastError() != hipSuccess) return false;
+        const unsigned rblocks = static_cast<unsigned>(rblocks_64);
         dev::splitk_reduce_kernel<<<rblocks, 256u, 0, a.stream>>>(
             a.splitk_scratch, nz, slice_elems, a.T, a.N, a.Y, a.ldy, a.beta, a.pairs);
     }
@@ -717,6 +722,7 @@ inline bool dispatch_by_weight(const UniversalPrefillArgs& a, ActLoader al) {
 inline bool launch_universal_wmma_prefill(UniversalPrefillArgs a) {
     if (!universal_wmma_prefill_enabled()) return false;
     if (!a.W || !a.X || !a.Y || a.T <= 0 || a.N <= 0 || a.K <= 0) return false;
+    if (a.pairs != nullptr && a.row_div <= 0) return false;
 
     int dev_id = 0;
     if (hipGetDevice(&dev_id) != hipSuccess || !device_is_gfx11_or_gfx12(dev_id)) return false;
