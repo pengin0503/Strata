@@ -48,14 +48,17 @@ export function FloatingMenu({ anchor, title, onClose, children, width = 232, si
         };
     }, [anchor, width, side]);
     return createPortal(<div className="menu" role="menu" aria-label={tr(title)} ref={ref} style={{ ...placed, zIndex: anchor?.closest('[role="dialog"]') ? 'var(--layer-dialog-popover)' : 'var(--layer-popover)', width, maxWidth: placed.maxWidth ?? 'calc(100dvw - 24px)', maxHeight: placed.maxHeight ?? 'calc(100dvh - 24px)', overflowY: 'auto' }} onKeyDown={e => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             const nodes = Array.from(ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)') ?? []);
             const at = nodes.indexOf(document.activeElement as HTMLElement);
             if (['Escape', 'Tab'].includes(e.key)) {
                 e.preventDefault();
                 e.stopPropagation();
                 onClose();
+                return;
             }
             if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+                if (!nodes.length) return;
                 e.preventDefault();
                 nodes[e.key === 'Home' ? 0 : e.key === 'End' ? nodes.length - 1 : (at + (e.key === 'ArrowDown' ? 1 : -1) + nodes.length) % nodes.length]?.focus();
             }

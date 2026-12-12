@@ -286,7 +286,7 @@ def validate_inputs(model_key: str, os_key: str, ctx: int, quant: str, kv_fmt: s
         raise InvariantViolationError(f"Unsupported model: {model_key}")
     if os_key not in OS_PROFILES:
         raise InvariantViolationError(f"Unsupported OS profile: {os_key}")
-    if not (CTX_MIN <= ctx <= CTX_MAX):
+    if isinstance(ctx, bool) or not isinstance(ctx, int) or not (CTX_MIN <= ctx <= CTX_MAX):
         raise InvariantViolationError(f"--ctx {ctx} out of range [{CTX_MIN}, {CTX_MAX}]")
     if "IQ2" in quant.upper():
         raise InvariantViolationError(
@@ -317,10 +317,18 @@ def semigroup_lse_combine(
     """
     ma, la, oa = state_a
     mb, lb, ob = state_b
+    if not (math.isfinite(la) and math.isfinite(lb)) or la < 0.0 or lb < 0.0:
+        raise ValueError(f"semigroup_lse_combine requires finite non-negative weights, got la={la!r}, lb={lb!r}")
     if la == 0.0:
+        if lb > 0.0 and not (math.isfinite(mb) and math.isfinite(ob)):
+            raise ValueError("semigroup_lse_combine received non-finite active state_b")
         return state_b
     if lb == 0.0:
+        if not (math.isfinite(ma) and math.isfinite(oa)):
+            raise ValueError("semigroup_lse_combine received non-finite active state_a")
         return state_a
+    if not (math.isfinite(ma) and math.isfinite(oa) and math.isfinite(mb) and math.isfinite(ob)):
+        raise ValueError("semigroup_lse_combine requires finite values for active states")
     m = max(ma, mb)
     wa = math.exp(ma - m)
     wb = math.exp(mb - m)
@@ -335,6 +343,8 @@ def compute_kv_footprint_gib(
     kv_fmt: str,
     photon_kv: bool = False,
 ) -> Dict[str, object]:
+    if isinstance(ctx_tokens, bool) or not isinstance(ctx_tokens, int) or ctx_tokens < 0:
+        raise ValueError(f"ctx_tokens must be a non-negative integer, got {ctx_tokens!r}")
     b_d256 = KV_BYTES_PER_TOK_HEAD_D256[kv_fmt]
     g_bytes_per_tok = (
         b_d256
@@ -448,13 +458,18 @@ def build_env_map(
 
 def verify_plan_invariants(plan: Dict[str, object]) -> None:
     env = plan["env"]
-    assert isinstance(env, dict)
+    if not isinstance(env, dict):
+        raise InvariantViolationError("plan['env'] must be a dict")
     for forbidden in FORBIDDEN_UNSET_ENV_VARS:
         if forbidden in env:
             raise InvariantViolationError(f"{forbidden} must be strictly unset!")
     if plan["os"] == "win11_wddm" and env.get("STRATA_HIP_GRAPH") != "0":
         raise InvariantViolationError("Win11 WDDM requires STRATA_HIP_GRAPH=0!")
-    if float(plan["swap_used_gib"]) != 0.0:
+    for metric_key in ("vram_used_gib", "ram_used_gib", "swap_used_gib"):
+        metric_val = float(plan[metric_key])  # type: ignore[arg-type]
+        if not math.isfinite(metric_val) or metric_val < 0.0:
+            raise InvariantViolationError(f"{metric_key} must be finite and non-negative, got {metric_val!r}")
+    if float(plan["swap_used_gib"]) != 0.0:  # type: ignore[arg-type]
         raise InvariantViolationError("SwapUsed must be strictly 0.0 GiB!")
     if "IQ2" in str(plan["quant"]).upper():
         raise InvariantViolationError("IQ2 quantization is strictly forbidden!")
@@ -558,13 +573,15 @@ def format_export_env(plan: Dict[str, object]) -> str:
         for u in FORBIDDEN_UNSET_ENV_VARS:
             lines.append(f"unset {u}")
         for k, v in env.items():
-            lines.append(f'export {k}="{v}"')
+            safe_v = str(v).replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+            lines.append(f'export {k}="{safe_v}"')
     else:
         lines.append(f"# Strata RX 7800 XT Autotune ({plan['model']} / {plan['os']} / ctx={plan['ctx_tokens']})")
         for u in FORBIDDEN_UNSET_ENV_VARS:
             lines.append(f"Remove-Item Env:{u} -ErrorAction SilentlyContinue")
         for k, v in env.items():
-            lines.append(f"$env:{k} = '{v}'")
+            safe_v = str(v).replace("'", "''")
+            lines.append(f"$env:{k} = '{safe_v}'")
     return "\n".join(lines)
 
 
@@ -725,7 +742,7 @@ def main() -> int:
     if args.export_env:
         print(format_export_env(plan))
     elif args.json:
-        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        print(json.dumps(plan, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(
             f"[{plan['model']}] os={plan['os']} ctx={plan['ctx_tokens']} "

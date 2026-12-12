@@ -103,6 +103,7 @@ int reference_cut(const std::vector<float>& l, const strata::kernels::SamplerPar
 
 int run(const char* name, const std::vector<float>& logits, int n_tokens, const strata::kernels::SamplerParams& p,
         const std::vector<int>& want, const std::vector<int>& hist = {}, int hist_len = 0) {
+    if (n_tokens <= 0 || logits.empty()) return 1;
     float* d_l = nullptr;
     int* d_o = nullptr;
     check(cudaMalloc(&d_l, logits.size() * sizeof(float)), "malloc logits");
@@ -554,11 +555,10 @@ int main(int argc, char** argv) {
             l[(size_t) t * NV + 0] = 3.0f;
             for (int v = 1; v < 8; ++v) l[(size_t) t * NV + v] = 2.6f - 0.05f * (float) v;
         }
-        std::vector<int> want((size_t) NT), other((size_t) NT);
+        std::vector<int> want((size_t) NT);
         for (int t = 0; t < NT; ++t) {
             const std::vector<float> row(l.begin() + (size_t) t * NV, l.begin() + (size_t) (t + 1) * NV);
             want[(size_t) t] = reference_pick(row, p, false);      // the SPECIFIED order
-            other[(size_t) t] = reference_pick(row, p, true);      // temperature first
         }
         // If the two orders agree on this fixture the test cannot see the order, and saying "the kernel
         // matches the spec" would be vacuous.
@@ -1269,7 +1269,7 @@ int main(int argc, char** argv) {
                             }
             }
         }
-        cudaStreamDestroy(cs);
+        check(cudaStreamDestroy(cs), "fixture 17 stream destroy");
         std::printf("  %-34s %s (%d of %d draws differ; %d picks tie with another kept token)\n",
                     "sampled draws under ties", wrong || !tied ? "*** WRONG ***" : "matches", wrong, draws, tied);
         bad += wrong + (tied == 0);
@@ -1332,10 +1332,10 @@ int main(int argc, char** argv) {
                 check(cudaMemcpy(got.data(), rows.o, got.size() * sizeof(int), cudaMemcpyDeviceToHost), "back");
                 compare("captured graph", got, lists, k, p);
             }
-            cudaGraphExecDestroy(exec);
-            cudaGraphDestroy(graph);
+            check(cudaGraphExecDestroy(exec), "graph exec destroy");
+            check(cudaGraphDestroy(graph), "graph destroy");
             compare("same stream, uncaptured", rows.sample(p, cs), lists, k, p);
-            cudaStreamDestroy(cs);
+            check(cudaStreamDestroy(cs), "fixture 18 stream destroy");
         }
         for (int T : {64, 70}) {
             const int nv = 512;
@@ -1403,7 +1403,7 @@ int main(int argc, char** argv) {
         for (float v : row) z += std::exp((double) v);
         for (int i = 0; i < nv2; ++i) tv += std::fabs(freq[(size_t) i] / (R * launches) - std::exp((double) row[(size_t) i]) / z);
         tv *= 0.5;
-        const bool freq_bad = tv > 0.02;                     // 10,240 draws: total variation ~0.01 by chance
+        const bool freq_bad = !(tv <= 0.02);                 // 10,240 draws: total variation ~0.01 by chance (NaN-safe)
         std::printf("  %-34s %s (total variation %.4f over %d draws)\n", "gumbel: frequencies = softmax",
                     freq_bad ? "*** WRONG ***" : "matches", tv, R * launches);
         bad += freq_bad;

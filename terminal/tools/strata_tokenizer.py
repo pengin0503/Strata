@@ -22,8 +22,8 @@ if sys.platform == "win32":
 
 import bisect
 import json
+import os
 import pathlib
-import sys
 import threading
 
 import regex
@@ -257,7 +257,9 @@ class Tokenizer:
     # -------------------------------------------------------------- constructors
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        tools_dir = str(pathlib.Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
         from gguf_reader import GGUFFile
         md = GGUFFile(pathlib.Path(path)).metadata
         need = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"]
@@ -288,6 +290,10 @@ class Tokenizer:
         for a in t.get("added_tokens", []):
             ids[a["content"]] = a["id"]
             types[a["id"]] = 3 if a.get("special") else 4
+        if not ids:
+            raise ValueError("tokenizer.json has an empty vocabulary")
+        if min(ids.values()) < 0:
+            raise ValueError("tokenizer.json contains a negative token id")
         n = max(ids.values()) + 1
         tokens: list[str | None] = [None] * n
         for tok, i in ids.items():
@@ -556,7 +562,7 @@ class PromptEncoder:
     """
 
     def __init__(self, tok, keep: int = 4):
-        self.tok, self.keep = tok, keep
+        self.tok, self.keep = tok, max(1, int(keep))
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self.lock = threading.Lock()
@@ -566,7 +572,7 @@ class PromptEncoder:
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
-        margin = self.tok.max_special_len - 1
+        margin = max(0, self.tok.max_special_len - 1)
         src, cut_k = None, -1
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
@@ -601,6 +607,16 @@ class PromptEncoder:
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
+def _atomic_write_text(path: pathlib.Path, text: str, newline: str | None = None) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline=newline)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def extract(gguf_path, out_dir) -> dict:
     """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
     out = pathlib.Path(out_dir) / "tokenizer"
@@ -620,17 +636,19 @@ def extract(gguf_path, out_dir) -> dict:
         "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
         "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     }
-    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
-                                              sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
-    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    _atomic_write_text(out / "vocab.json", json.dumps(tk.ids, ensure_ascii=False))
+    _atomic_write_text(out / "merges.txt", "\n".join("%s %s" % k for k, _ in
+                                                      sorted(tk.ranks.items(), key=lambda kv: kv[1])))
+    _atomic_write_text(out / "token_type.json", json.dumps(tk.token_types))
+    _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, ensure_ascii=False, indent=1))
     # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)
-    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    tools_dir = str(pathlib.Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
     from gguf_reader import GGUFFile
     tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")
     if tpl:
-        (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
+        _atomic_write_text(out / "chat_template.jinja", tpl, newline="\n")
     return cfg
 
 
@@ -652,14 +670,14 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
         "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
         "pre_pattern_source": "%s/tokenizer.json pre_tokenizer" % src.name,
     }
-    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
-                                              sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
-    (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
-    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    _atomic_write_text(out / "vocab.json", json.dumps(tk.ids, ensure_ascii=False))
+    _atomic_write_text(out / "merges.txt", "\n".join("%s %s" % k for k, _ in
+                                                      sorted(tk.ranks.items(), key=lambda kv: kv[1])))
+    _atomic_write_text(out / "token_type.json", json.dumps(tk.token_types))
+    _atomic_write_text(out / "tokenizer.json", json.dumps(cfg, ensure_ascii=False, indent=1))
     if (src / "chat_template.jinja").exists():
-        (out / "chat_template.jinja").write_text((src / "chat_template.jinja").read_text(encoding="utf-8"),
-                                                 encoding="utf-8", newline="\n")
+        _atomic_write_text(out / "chat_template.jinja", (src / "chat_template.jinja").read_text(encoding="utf-8"),
+                           newline="\n")
     return cfg
 
 

@@ -432,7 +432,7 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
-STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
+STREAM_WRITE_TIMEOUT_S = _timeout_env("STRATA_STREAM_WRITE_TIMEOUT_S", 60.0) or 0.0
 # Reads that had no timeout (#1317).  A blocking read of the image encoder's pipe or of the engine's READY line that
 # never returned held the request turn for good: the engine then sat idle in its command loop, so no watchdog could
 # fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
@@ -848,7 +848,8 @@ class StrataEngine:
         self.last_err = None
         self._last_exit_code = None
         try:                            # a ready-made engine's BUILD.json says its version
-            self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
+            build_info = json.loads((Path(exe).parent / "BUILD.json").read_text(encoding="utf-8"))
+            self.info["version"] = build_info.get("version") if isinstance(build_info, dict) else None
         except (OSError, ValueError):
             self.info["version"] = None
         if lazy:
@@ -927,17 +928,36 @@ class StrataEngine:
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
                 try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
                     proc.kill()
                 except OSError:
                     pass
-            try:                                        # its pipes and our handle on its log (the log stays)
-                proc.wait(timeout=5)
-                proc.stdin.close()
-                proc.stdout.close()
-                if log:
-                    self.log.close()
-            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
                 pass
+            for handle in (getattr(proc, "stdin", None), getattr(proc, "stdout", None),
+                           self.log if log and self.log not in (None, subprocess.DEVNULL) else None):
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except (OSError, ValueError):
+                        pass
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, proc.returncode):
                 wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
@@ -1446,25 +1466,28 @@ class StrataEngine:
         if raw is not None:
             reuse, ignore = raw
             keys += f" temperature=0 cache_prompt={int(reuse)} ignore_eos={int(ignore)}"
+        def _finite_float(val):
+            return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
         t = sampling.get("temperature")
-        if isinstance(t, (int, float)) and float(t) > 0.0:
+        if _finite_float(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
         tp = sampling.get("top_p")
-        if isinstance(tp, (int, float)) and float(tp) < 1.0:
+        if _finite_float(tp) and 0.0 < float(tp) < 1.0:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+        if _finite_float(mp) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
         rp = sampling.get("repetition_penalty")
-        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
+        rp_on = _finite_float(rp) and float(rp) != 1.0
         pf = sampling.get("frequency_penalty")
-        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
+        pf_on = _finite_float(pf) and float(pf) != 0.0
         pp = sampling.get("presence_penalty")
-        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
+        pp_on = _finite_float(pp) and float(pp) != 0.0
         if rp_on:
             keys += f" penalty_repeat={float(rp)!r}"
         if pf_on:
@@ -1481,7 +1504,7 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
             keys += f" seed={seed}"
-        elif seed is None and float(sampling.get("temperature", 0.0) or 0.0) > 0.0:
+        elif seed is None and _finite_float(t) and float(t) > 0.0:
             keys += f" seed={random.SystemRandom().randrange(1, 2**31)}"
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
@@ -2083,7 +2106,7 @@ class StrataEngine:
     # with every slot stopped), and the request that arrives next stops the solo one to put it back in a slot.  A slot
     # that decodes alone is slower than the solo path, though (one group's windows, no overlap between the cards),
     # so the time is short: once the other conversations have been quiet that long, the next turn is the solo path's.
-    PARALLEL_STICKY_S = float(os.environ.get("STRATA_PARALLEL_STICKY_S", "20") or 0)
+    PARALLEL_STICKY_S = _timeout_env("STRATA_PARALLEL_STICKY_S", 20.0) or 0.0
 
     @property
     def slot_read(self) -> bool:
@@ -2121,7 +2144,7 @@ class StrataEngine:
 
     # A chat in slot 0 is only worth keeping from a request that continues nothing while it is alive: one that was used within this many seconds
     # (STRATA_INKLING_KEEP_IDLE_S, default 600).  A lone client that starts a new conversation after a longer pause takes slot 0 again, with the drafter, as before.
-    KEEP_IDLE_S = float(os.environ.get("STRATA_INKLING_KEEP_IDLE_S", "600") or 600)
+    KEEP_IDLE_S = _timeout_env("STRATA_INKLING_KEEP_IDLE_S", 600.0) or 600.0
 
     def _keeps_slot0_chat(self) -> bool:
         """#7226: slot 0 holds a chat of SIDE_REQUEST_MIN tokens or more that was used lately, and the switch is on."""
@@ -2876,11 +2899,19 @@ class StrataEngine:
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
-                        self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        try:
+                            ms = float(f[3]) if len(f) >= 4 else 0.0
+                            self.progress_ms = ms if math.isfinite(ms) else 0.0
+                        except ValueError:
+                            self.progress_ms = 0.0
+                        try:
+                            pm = float(f[4]) if len(f) >= 5 else None
+                            self.prefill_tok_s_mean = pm if (pm is not None and math.isfinite(pm)) else None
+                        except ValueError:
+                            self.prefill_tok_s_mean = None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
-                        if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                        if silence > 0 and math.isfinite(rate) and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
@@ -3156,13 +3187,13 @@ class StrataEngine:
                 self._last_exit_code = self.proc.returncode
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
-                try:
-                    self.proc.stdin.close()             # buffered data may flush again after the engine has exited
-                except OSError:
-                    pass
-                self.proc.stdout.close()
-                if self.log not in (None, subprocess.DEVNULL):
-                    self.log.close()
+                for handle in (getattr(self.proc, "stdin", None), getattr(self.proc, "stdout", None),
+                               self.log if self.log not in (None, subprocess.DEVNULL) else None):
+                    if handle is not None:
+                        try:
+                            handle.close()              # buffered data may flush again after the engine has exited
+                        except (OSError, ValueError):
+                            pass
                 self.proc = None
                 self.ended = True
                 self.progress, self.last = None, {}
@@ -3384,11 +3415,7 @@ class Vision:
             proc, self.proc = self.proc, None
             self.stopped = True
             code = proc.poll() if hasattr(proc, "poll") else None   # an encoder that died by itself has its status already
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            self._reap_proc(proc)
             if code is None:
                 code = getattr(proc, "returncode", None)
             message = vision_start_error(line, log, code, strays=strays, since=since)
@@ -3433,10 +3460,7 @@ class Vision:
         while True:
             now = time.monotonic()
             if deadline is not None and now >= deadline:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+                self._reap_proc(proc)
                 raise RuntimeError(f"the vision encoder did not start: it said nothing for {timeout:.0f} s")
             try:
                 line = got.get(timeout=0.25 if deadline is None else max(0.01, min(0.25, deadline - now)))
@@ -3473,10 +3497,7 @@ class Vision:
         try:
             return got.get(timeout=timeout)
         except queue.Empty:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            self._reap_proc(proc)
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
     def alive(self) -> bool:
@@ -3500,14 +3521,32 @@ class Vision:
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
+    @staticmethod
+    def _reap_proc(proc) -> None:
+        if proc is None:
+            return
+        try:
+            if hasattr(proc, "poll") and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            if hasattr(proc, "wait"):
+                proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+
     def restart(self):
         """Start the encoder again after an unload (or if it died); the cache of encoded images is kept."""
-        if self.proc is not None:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
-        self.proc = None
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            self._reap_proc(proc)
         self.stopped = True
         self._start()
 
@@ -3693,16 +3732,23 @@ class Vision:
             proc.wait(timeout=10)
         except Exception:
             try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        for pipe in (proc.stdin, proc.stdout):
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
             if pipe is not None:
-                pipe.close()
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
         self.stopped = True
 
     def shutdown(self):
@@ -4061,7 +4107,7 @@ def hip_gpu_archs(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, 
     out: dict[int, str] = {}
     for n in nodes:
         try:
-            with open(os.path.join(root, str(n), "properties")) as fh:
+            with open(os.path.join(root, str(n), "properties"), encoding="utf-8", errors="replace") as fh:
                 props = dict(line.split() for line in fh if len(line.split()) == 2)
             ver, simd = int(props.get("gfx_target_version", 0)), int(props.get("simd_count", 0))
         except (OSError, ValueError):
@@ -4168,9 +4214,10 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     if problem:
         raise SystemExit(problem)
     if visible:
-        d = next(x for x in devices if x["index"] == visible[0])
-        print(f"[strata] automatic GPU choice: GPU {d['index']} ({d['name']}, {d['arch']}); the engine skips cards it has no code for and "
-              f"integrated chips while a card of its own can run", flush=True)
+        d = next((x for x in devices if x["index"] == visible[0]), None)
+        if d is not None:
+            print(f"[strata] automatic GPU choice: GPU {d['index']} ({d['name']}, {d['arch']}); the engine skips cards it has no code for and "
+                  f"integrated chips while a card of its own can run", flush=True)
     return visible
 
 
@@ -4208,6 +4255,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
+        env["ROCR_VISIBLE_DEVICES"] = ""
         if cfg.get("backend") == "sycl":
             env["ZE_AFFINITY_MASK"] = ""
             env["ONEAPI_DEVICE_SELECTOR"] = ""
@@ -4216,8 +4264,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
-    elif hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
-        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
+    elif cfg.get("backend") == "hip":                # AMD: numbered as HIP numbers them (hip_visible)
+        hv = hip_visible(cfg)
+        if hv:
+            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hv)
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
@@ -4249,6 +4299,12 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if sys.platform.startswith("linux"):
+        rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip() or "/opt/rocm"
+        rocm_dirs = [d for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")) if os.path.isdir(d)]
+        if rocm_dirs:
+            existing = [p for p in env.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(existing + [d for d in rocm_dirs if d not in existing])
     if cfg.get("backend") == "hip":
         hip_env_guard(env, cfg)
         note = sh_stream_warning(env, cfg)
@@ -4345,7 +4401,12 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
         return env
     env = dict(env)
     if dev is not None:
-        if cfg.get("backend") == "hip":
+        vis_backend = str(vision.get("backend") or "").lower()
+        vis_exe_low = Path(str(vision.get("exe") or "")).name.lower()
+        is_hip_vis = (vis_backend == "hip") if vis_backend else (
+            cfg.get("backend") == "hip" and "cuda" not in vis_exe_low
+        )
+        if is_hip_vis:
             env["HIP_VISIBLE_DEVICES"] = str(dev)
         else:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
@@ -5405,7 +5466,13 @@ class Service:
         if self.shared_path:
             try:
                 if self.shared:
-                    Path(self.shared_path).write_text(json.dumps(self.shared, indent=1), encoding="utf-8")
+                    target = Path(self.shared_path)
+                    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+                    try:
+                        tmp.write_text(json.dumps(self.shared, indent=1), encoding="utf-8")
+                        os.replace(tmp, target)
+                    finally:
+                        tmp.unlink(missing_ok=True)
                 else:
                     Path(self.shared_path).unlink(missing_ok=True)
             except OSError as e:
@@ -5674,7 +5741,9 @@ class Service:
         hw, static = tel.get("now") or {}, tel.get("static") or {}
 
         def scaled(v, unit, digits=0):
-            return round(v / unit, digits) if isinstance(v, (int, float)) else None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not unit:
+                return None
+            return round(v / unit, digits)
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
@@ -7642,7 +7711,11 @@ def make_handler(svc: Service):
             self._cors()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                if getattr(self, "record", None) is not None:
+                    self._note(outcome="disconnected")
 
         def _authorized(self) -> bool:
             self.key_id = None                             # #5004: which configured key this request came with (None = keyless)
@@ -7862,7 +7935,7 @@ def make_handler(svc: Service):
                                                                   sample["observed_monotonic"]))
                             replica_batches.append(row)
                         snapshot["work"]["replica_batches"] = replica_batches
-                    if batch_sample:
+                    if batch_sample and (batch_sample.get("windows") or 0) > 0:
                         windows = batch_sample["windows"]
                         snapshot["work"].update(effective_rows_window=batch_sample["processed_rows"] / windows,
                                                 batch_active_rows_window=batch_sample["active_rows"] / windows,
@@ -9027,7 +9100,6 @@ def make_handler(svc: Service):
 
 def lan_addresses() -> list[str]:
     """This PC's IPv4 addresses on its networks (what another device types in), without loopback/link-local."""
-    import socket
     first, ips = None, set()
     try:                                                # the address of the default route; sends nothing (UDP)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -9560,7 +9632,13 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 env = quiet_crash_env(dict(os.environ))
                 var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
                 dirs = [str(exe.resolve().parent)] + [str(d) for d in (resolved.get("lib_dirs") or []) if Path(d).is_dir()]
-                env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+                if sys.platform.startswith("linux"):
+                    rocm_root = (env.get("ROCM_PATH") or os.environ.get("ROCM_PATH") or "").strip() or "/opt/rocm"
+                    for d in (os.path.join(rocm_root, "lib"), os.path.join(rocm_root, "lib64")):
+                        if os.path.isdir(d) and d not in dirs:
+                            dirs.append(d)
+                existing = [p for p in env.get(var, "").split(os.pathsep) if p]
+                env[var] = os.pathsep.join(dirs + [p for p in existing if p not in dirs])
                 done = subprocess.run([str(exe), "--export-tokenizer", str(model_path), str(raw)],
                                       capture_output=True, text=True, errors="replace", timeout=60, env=env)
                 if done.returncode == 0 and (raw / "tokenizer.hf.json").is_file() and (raw / "chat_template.jinja").is_file():
@@ -9810,7 +9888,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         for t, i in vocab.items():
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
+        types = json.loads((tpath / "token_type.json").read_text(encoding="utf-8"))
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -10150,7 +10228,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
         svc.gpu_indices = [c for g in groups for c in g]
-        svc.gpu_index = svc.gpu_indices[0]
+        if svc.gpu_indices:
+            svc.gpu_index = svc.gpu_indices[0]
         svc.replica_gpu_groups = groups
     if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
         svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
@@ -10164,8 +10243,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 roles[card] = role
         if len(base) > len(svc.gpu_indices or []):
             svc.gpu_indices = base
+            numbering = "as HIP/ROCm numbers them" if cfg.get("backend") == "hip" else "as nvidia-smi numbers them"
             print("[strata] Monitor: watching " + ", ".join(
-                f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
+                f"GPU {c} ({roles.get(c, 'main')})" for c in base) + f" ({numbering})", flush=True)
     svc.terminal_visibility_order = visible_device_order(env, cfg.get("backend")) if a.engine == "strata" else []
     svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split

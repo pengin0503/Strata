@@ -7,7 +7,11 @@
 namespace strata::core {
 namespace {
 
-constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL << 20;  // 14.50 GiB Safe HIP Cap
+#if defined(_WIN32)
+constexpr uint64_t kRx7800XtSafeHipCapBytes = 14848ULL << 20;  // 14.50 GiB Safe HIP Cap (Win11 WDDM)
+#else
+constexpr uint64_t kRx7800XtSafeHipCapBytes = 15872ULL << 20;  // 15.50 GiB Safe HIP Cap (Linux ROCm KFD)
+#endif
 
 enum class Family : uint8_t { All = 0, Qsa = 1, Gdn = 2 };
 
@@ -101,6 +105,10 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
     };
     for (const Want2& w : want2) {
         if (!family_matches(w.family, qsa)) continue;
+        if (w.ne0 <= 0 || w.ne1 <= 0) {
+            err = "layer " + std::to_string(layer) + ": invalid required shape for " + v.name(w.suffix);
+            return false;
+        }
         const WeightRef* r = require_tensor(v, w.suffix, err);
         if (r == nullptr) return false;
         if (r->ne0 != w.ne0) return fail(err, v, w.suffix, "ne0", r->ne0, w.ne0);
@@ -145,6 +153,15 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
             err = buf;
             return false;
         }
+        if (r->bytes != 0 && r->bytes < want_bytes) {
+            char buf[512];
+            std::snprintf(buf, sizeof buf,
+                          "layer %lld: %s is truncated (%llu B < %llu B required)",
+                          (long long) layer, v.name(w.suffix).c_str(),
+                          (unsigned long long) r->bytes, (unsigned long long) want_bytes);
+            err = buf;
+            return false;
+        }
     }
     return true;
 }
@@ -152,7 +169,11 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
 }  // namespace
 
 std::string LayerView::name(const char* suffix) const {
-    return "blk." + std::to_string(layer_) + "." + (suffix ? suffix : "");
+    const char* sfx = suffix ? suffix : "";
+    char buf[128];
+    const int n = std::snprintf(buf, sizeof buf, "blk.%lld.%s", (long long) layer_, sfx);
+    if (n > 0 && (size_t) n < sizeof buf) return std::string(buf, (size_t) n);
+    return "blk." + std::to_string(layer_) + "." + sfx;
 }
 
 bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err) {

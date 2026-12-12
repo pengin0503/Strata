@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,13 +20,16 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 namespace strata::core {
 namespace {
 
-constexpr uint64_t CHUNK = 8ull << 20;                    // 8 MiB of SOURCE per staging round (24 MiB total pinned)
+// Double-buffered pinned staging: 2 slots x (4 MiB in + 8 MiB out) = 24 MiB total pinned (0-SSD-wear bounded).
+// Overlaps NVMe/page-cache fread + Zen 5 conversion with async PCIe H2D DMA to RX 7800 XT VRAM.
+constexpr uint64_t CHUNK = 4ull << 20;
 constexpr uint64_t kDefaultPrefaultWindow = 64ull << 20;  // 64 MiB bounded lookahead to prevent page-cache/SSD thrash
 
 /// Compute bounded zero-SSD-wear read-ahead window for POSIX prefaulting.
@@ -49,6 +53,14 @@ uint64_t prefault_window_bytes() {
         if (eighth > 0 && cap > eighth) cap = eighth;
     }
     return cap;
+}
+
+inline void advise_sequential(std::FILE* f) {
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+    if (f != nullptr) (void) ::posix_fadvise(::fileno(f), 0, 0, POSIX_FADV_SEQUENTIAL);
+#else
+    (void) f;
+#endif
 }
 
 struct FileGuard {
@@ -85,10 +97,58 @@ struct DevGuard {
     }
 };
 
+struct StreamGuard {
+    cudaStream_t s = nullptr;
+    StreamGuard() {
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s = nullptr;
+        }
+    }
+    ~StreamGuard() {
+        if (s != nullptr) (void) cudaStreamDestroy(s);
+    }
+    cudaError_t sync() const {
+        return cudaStreamSynchronize(s);
+    }
+};
+
+struct EventPairGuard {
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+    bool init() {
+        return cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) == cudaSuccess &&
+               cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) == cudaSuccess;
+    }
+    ~EventPairGuard() {
+        for (cudaEvent_t e : ev) if (e != nullptr) (void) cudaEventDestroy(e);
+    }
+};
+
 bool add_overflow_u64(uint64_t a, uint64_t b, uint64_t& out) {
     if (a > (std::numeric_limits<uint64_t>::max)() - b) return true;
     out = a + b;
     return false;
+}
+
+bool mul_overflow_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > (std::numeric_limits<uint64_t>::max)() / a) return true;
+    out = a * b;
+    return false;
+}
+
+bool align_up_u64(uint64_t v, uint64_t align, uint64_t& out) {
+    if (align <= 1) { out = v; return false; }
+    const uint64_t rem = v % align;
+    if (rem == 0) { out = v; return false; }
+    return add_overflow_u64(v, align - rem, out);
+}
+
+inline void prefetch_nta_read(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 0);
+#else
+    (void) p;
+#endif
 }
 
 double now_ms() {
@@ -118,10 +178,6 @@ enum class Conv : int {
 };
 
 /// One contiguous run of a tensor's source span with a single destination range and one transform.
-///
-/// THE SEGMENT LIST IS WHY THIS LOADER CAN CHANGE WIDTHS PLANE BY PLANE.  A quantized tensor used to be one
-/// verbatim span, which is only correct when every plane is already in engine form - and for 90 of the 303
-/// quantized tensors the scale plane is fp16 in the pack and must be f32 in the arena.
 struct Seg {
     uint64_t src_off = 0;   ///< relative to the row's src_off
     uint64_t src_bytes = 0;
@@ -140,9 +196,6 @@ const char* file_name(int id) {
     }
 }
 
-/// UTF-16 path for CreateFile-free portability: the loader uses `std::fopen`, which on Windows takes an ANSI
-/// path.  The pack lives beside the executable in practice, but a pack under a user directory with a
-/// non-ASCII name would silently fail to open, so the caller gets the errno rather than a null pointer.
 bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, const char* what) {
     if (f == nullptr || (n > 0 && dst == nullptr)) {
         err = std::string(what) + ": invalid read arguments";
@@ -162,7 +215,20 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     }
     if (fseeko(f, (off_t) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
 #endif
-    if (std::fread(dst, 1, n, f) != n) { err = std::string(what) + ": short read"; return false; }
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < n) {
+        errno = 0;
+        const size_t got = std::fread(out + done, 1, n - done, f);
+        done += got;
+        if (done == n) break;
+        if (std::ferror(f) && errno == EINTR) {
+            std::clearerr(f);
+            continue;
+        }
+        err = std::string(what) + ": short read";
+        return false;
+    }
     return true;
 }
 
@@ -193,8 +259,8 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
             continue;
         if (skip->count(name)) continue;
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
-        const uint64_t aligned = ((uint64_t) dst_bytes / a + ((uint64_t) dst_bytes % a != 0 ? 1ull : 0ull)) * a;
-        if (add_overflow_u64(compact, aligned, compact)) {
+        uint64_t aligned = 0;
+        if (align_up_u64((uint64_t) dst_bytes, a, aligned) || add_overflow_u64(compact, aligned, compact)) {
             err = "index.txt: compacted pool size overflow in " + path;
             return false;
         }
@@ -235,11 +301,18 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
     if (fn == nullptr || r.kind != WeightKind::Bf16InF32) { err = name + ": not a bf16 row of a pack file"; return false; }
     if (r.elements < 0) { err = name + ": negative element count"; return false; }
     const uint64_t elems = (uint64_t) r.elements;
-    const bool raw16 = r.src_bytes == elems * 2;
-    if (!raw16 && r.src_bytes != elems * 4) { err = name + ": unexpected source size"; return false; }
+    uint64_t bytes2 = 0, bytes4 = 0;
+    if (elems > (std::numeric_limits<size_t>::max)() / 4 ||
+        mul_overflow_u64(elems, 2, bytes2) || mul_overflow_u64(elems, 4, bytes4)) {
+        err = name + ": element count overflow";
+        return false;
+    }
+    const bool raw16 = r.src_bytes == bytes2;
+    if (!raw16 && r.src_bytes != bytes4) { err = name + ": unexpected source size"; return false; }
     FileGuard f;
     f.reset(std::fopen((pack_dir_ + "/" + fn).c_str(), "rb"));
     if (!f.f) { err = "cannot open " + pack_dir_ + "/" + fn; return false; }
+    advise_sequential(f.f);
     out.resize((size_t) elems);
     bool ok = true;
     if (raw16) {
@@ -248,7 +321,12 @@ bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>&
         std::vector<uint32_t> tmp((size_t) std::min<uint64_t>(elems, 1u << 22));
         for (uint64_t done = 0; ok && done < elems;) {
             const uint64_t n = std::min<uint64_t>(tmp.size(), elems - done);
-            ok = read_at(f.f, r.src_off + done * 4, tmp.data(), (size_t) (n * 4), err, name.c_str());
+            uint64_t off_at = 0;
+            if (add_overflow_u64(r.src_off, done * 4, off_at)) {
+                err = name + ": source offset overflow";
+                return false;
+            }
+            ok = read_at(f.f, off_at, tmp.data(), (size_t) (n * 4), err, name.c_str());
             for (uint64_t i = 0; ok && i < n; ++i) out[(size_t) (done + i)] = (uint16_t) (tmp[(size_t) i] >> 16);
             done += n;
         }
@@ -270,6 +348,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     uint64_t pool = 0;
     int align = 0;
     std::vector<IndexRow> rows;
+    rows.reserve(512);
     char line[1024];
     while (std::fgets(line, sizeof line, idx.f)) {
         if (line[0] == '#') {
@@ -307,7 +386,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
         }
         r.kind = (WeightKind) kind;
-        rows.push_back(r);
+        rows.push_back(std::move(r));
     }
     idx.close();
 
@@ -321,8 +400,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         for (size_t i = 0; i < rows.size(); ++i) {
             if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
             rows[i].dst_off = at;
-            const uint64_t aligned = (rows[i].dst_bytes / a + (rows[i].dst_bytes % a != 0 ? 1ull : 0ull)) * a;
-            if (add_overflow_u64(at, aligned, at)) {
+            uint64_t aligned = 0;
+            if (align_up_u64(rows[i].dst_bytes, a, aligned) || add_overflow_u64(at, aligned, at)) {
                 err = "index.txt: compacted arena offset overflow";
                 return false;
             }
@@ -347,22 +426,32 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         }
     }
 
-    // Two pinned staging buffers, both reused (24 MiB total, bounded for 0-SSD-wear).
-    // Pinned because a 5 GB pageable upload spends its time in the driver copying through a bounce buffer,
-    // and bounded by CHUNK rather than by the largest tensor.
-    //
-    // STAGE_OUT IS NOT OPTIONAL.  The first version of this loop converted the values straight into the
-    // destination pointer - which is DEVICE memory - from host code.  Converted data goes to a host
-    // buffer and crosses the bus once.
-    //
+    // Single coalesced pinned arena for 2 double-buffered slots (2 x (CHUNK + 2*CHUNK) = 24 MiB total).
     // STAGE_OUT IS TWICE STAGE_IN because widening an fp16 scale plane to f32 doubles it.
-    PinnedGuard stage_in, stage_out;
-    if (cudaHostAlloc(&stage_in.p, CHUNK, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&stage_out.p, CHUNK * 2, cudaHostAllocDefault) != cudaSuccess) {
+    constexpr uint64_t kSlotStride = CHUNK + CHUNK * 2;
+    PinnedGuard stage_arena;
+    StreamGuard upload_stream;
+    EventPairGuard slot_ev;
+    if (cudaHostAlloc(&stage_arena.p, (size_t) (2 * kSlotStride), cudaHostAllocDefault) != cudaSuccess ||
+        !slot_ev.init()) {
         (void) cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        err = "hipHostMalloc for the staging buffers failed";
+#else
         err = "cudaHostAlloc for the staging buffers failed";
+#endif
         return false;
     }
+    uint8_t* stage_in[2] = {
+        static_cast<uint8_t*>(stage_arena.p),
+        static_cast<uint8_t*>(stage_arena.p) + kSlotStride
+    };
+    uint8_t* stage_out[2] = {
+        stage_in[0] + CHUNK,
+        stage_in[1] + CHUNK
+    };
+    bool slot_busy[2] = {false, false};
+    int cur_slot = 0;
 
     uint8_t* dst_base = (uint8_t*) arena_base;
     FileGuard cur;
@@ -418,6 +507,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             cur.reset(std::fopen(p.c_str(), "rb"));
             if (!cur.f) { err = "cannot open " + p; return false; }
             cur_file = r.file;
+            advise_sequential(cur.f);
 #if !defined(_WIN32)
             // Bounded read-ahead prefault window: overlap sequential reads without flooding RAM / causing SSD swap.
             if (prefault_budget > 0) {
@@ -451,9 +541,15 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                                      r.scales_fp16 ? Conv::WidenF16 : Conv::Copy};
             }
             if (r.offset_bytes) {
-                const uint64_t after = r.codes_bytes + (r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes);
-                segs[n_segs++] = Seg{after, r.offset_bytes, r.codes_bytes + r.scales_bytes, r.offset_bytes,
-                                     Conv::Copy};
+                uint64_t after = 0, dst_after = 0;
+                const uint64_t src_sc = r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes;
+                if (add_overflow_u64(r.codes_bytes, src_sc, after) ||
+                    add_overflow_u64(r.codes_bytes, r.scales_bytes, dst_after)) {
+                    err = r.name + ": quantized plane offset overflow";
+                    bad = true;
+                } else {
+                    segs[n_segs++] = Seg{after, r.offset_bytes, dst_after, r.offset_bytes, Conv::Copy};
+                }
             }
         } else {
             // Everything else is one run whose transform is the row's kind.  The two promoted types shrink
@@ -462,20 +558,30 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             if (r.raw16) c = Conv::Copy;
             else if (r.kind == WeightKind::Bf16InF32) c = Conv::Bf16High;
             else if (r.kind == WeightKind::F16InF32) c = Conv::ToF16;
-            const uint64_t elems = (uint64_t) r.ne0 * (uint64_t) (r.ne1 > 0 ? r.ne1 : 1);
-            if (c != Conv::Copy && (r.src_bytes != elems * 4 || r.dst_bytes != elems * 2)) {
+            uint64_t elems = 0, want_src = 0, want_dst = 0;
+            if (mul_overflow_u64((uint64_t) r.ne0, (uint64_t) (r.ne1 > 0 ? r.ne1 : 1), elems) ||
+                (c != Conv::Copy && (mul_overflow_u64(elems, 4, want_src) || mul_overflow_u64(elems, 2, want_dst)))) {
+                err = r.name + ": tensor element count overflow";
+                bad = true;
+            } else if (c != Conv::Copy && (r.src_bytes != want_src || r.dst_bytes != want_dst)) {
                 char buf[320];
                 std::snprintf(buf, sizeof buf,
                               "%s: a promoted tensor of %llu elements is %llu B in and %llu B out, not %llu/%llu",
                               r.name.c_str(), (unsigned long long) elems, (unsigned long long) r.src_bytes,
-                              (unsigned long long) r.dst_bytes, (unsigned long long) (elems * 4),
-                              (unsigned long long) (elems * 2));
+                              (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
+                              (unsigned long long) want_dst);
                 err = buf;
                 bad = true;
             }
             segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
         }
-        for (int i = 0; i < n_segs; ++i) { sum_src += segs[i].src_bytes; sum_dst += segs[i].dst_bytes; }
+        for (int i = 0; !bad && i < n_segs; ++i) {
+            if (add_overflow_u64(sum_src, segs[i].src_bytes, sum_src) ||
+                add_overflow_u64(sum_dst, segs[i].dst_bytes, sum_dst)) {
+                err = r.name + ": segment byte total overflow";
+                bad = true;
+            }
+        }
         // The segment list is this loop's own idea of the layout, and it is the ONLY thing standing between a
         // mis-sized plane and a wrong byte offset.  It is checked against both recorded totals, not trusted.
         if (!bad && (sum_src != r.src_bytes || sum_dst != r.dst_bytes)) {
@@ -488,12 +594,16 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = buf;
             bad = true;
         }
-        if (bad) return false;
+        if (bad) {
+            (void) upload_stream.sync();
+            return false;
+        }
 
         for (int si = 0; si < n_segs; ++si) {
             const Seg& s = segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
             if (widening && (s.src_bytes & 1ull)) {
+                (void) upload_stream.sync();
                 err = r.name + ": an fp16 plane with an odd source byte count";
                 return false;
             }
@@ -503,13 +613,43 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
                 // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
                 if (widening && (n & 1ull)) {
-                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; return false; }
+                    if (n == 1) {
+                        (void) upload_stream.sync();
+                        err = r.name + ": an fp16 plane ending on a half element";
+                        return false;
+                    }
                     n -= 1;
                 }
-                if (!read_at(cur.f, r.src_off + s.src_off + done, stage_in.p, (size_t) n, err, r.name.c_str())) {
+                if ((s.conv == Conv::Bf16High || s.conv == Conv::ToF16) && (n & 3ull)) {
+                    (void) upload_stream.sync();
+                    err = r.name + ": promoted float plane not 4-byte aligned";
                     return false;
                 }
-                const uint8_t* src = (const uint8_t*) stage_in.p;
+                if (slot_busy[cur_slot]) {
+                    const double u0 = now_ms();
+                    if (cudaEventSynchronize(slot_ev.ev[cur_slot]) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        (void) upload_stream.sync();
+                        err = "async upload sync failed for " + r.name;
+                        return false;
+                    }
+                    upload_ms += now_ms() - u0;
+                    slot_busy[cur_slot] = false;
+                }
+                uint8_t* const sin = stage_in[cur_slot];
+                uint8_t* const sout = stage_out[cur_slot];
+                uint64_t read_off = 0, read_off2 = 0;
+                if (add_overflow_u64(r.src_off, s.src_off, read_off) ||
+                    add_overflow_u64(read_off, done, read_off2)) {
+                    (void) upload_stream.sync();
+                    err = r.name + ": source read offset overflow";
+                    return false;
+                }
+                if (!read_at(cur.f, read_off2, sin, (size_t) n, err, r.name.c_str())) {
+                    (void) upload_stream.sync();
+                    return false;
+                }
+                const uint8_t* src = sin;
                 const void* host_src = src;
                 uint64_t out_bytes = n;
                 uint64_t out_at = s.dst_off + done;
@@ -520,41 +660,42 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                     case Conv::Bf16High: {
                         const uint64_t elems = n / 4;
                         out_bytes = elems * 2;
-                        uint8_t* o = (uint8_t*) stage_out.p;
+                        uint16_t* o = reinterpret_cast<uint16_t*>(sout);
                         for (uint64_t i = 0; i < elems; ++i) {
+                            if ((i & 15u) == 0 && (i + 64) < elems) prefetch_nta_read(src + (i + 64) * 4);
                             uint32_t v;
                             std::memcpy(&v, src + i * 4, 4);
-                            const uint16_t h = (uint16_t) (v >> 16);
-                            std::memcpy(o + i * 2, &h, 2);
+                            o[i] = (uint16_t) (v >> 16);
                         }
-                        host_src = stage_out.p;
+                        host_src = sout;
                         out_at = s.dst_off + done / 2;
                         break;
                     }
                     case Conv::ToF16: {
                         const uint64_t elems = n / 4;
                         out_bytes = elems * 2;
-                        uint8_t* o = (uint8_t*) stage_out.p;
+                        uint16_t* o = reinterpret_cast<uint16_t*>(sout);
                         for (uint64_t i = 0; i < elems; ++i) {
+                            if ((i & 15u) == 0 && (i + 64) < elems) prefetch_nta_read(src + (i + 64) * 4);
                             float v;
                             std::memcpy(&v, src + i * 4, 4);
-                            const uint16_t h = strata::kernels::f16_from_f32(v);
-                            std::memcpy(o + i * 2, &h, 2);
+                            o[i] = strata::kernels::f16_from_f32(v);
                         }
-                        host_src = stage_out.p;
+                        host_src = sout;
                         out_at = s.dst_off + done / 2;
                         break;
                     }
                     case Conv::WidenF16: {
                         const uint64_t elems = n / 2;
                         out_bytes = elems * 4;
-                        float* o = (float*) stage_out.p;
+                        float* o = reinterpret_cast<float*>(sout);
                         for (uint64_t i = 0; i < elems; ++i) {
+                            if ((i & 31u) == 0 && (i + 128) < elems) prefetch_nta_read(src + (i + 128) * 2);
                             uint16_t h;
                             std::memcpy(&h, src + i * 2, 2);
                             o[i] = strata::kernels::f32_from_f16(h);
                         }
-                        host_src = stage_out.p;
+                        host_src = sout;
                         out_at = s.dst_off + done * 2;
                         break;
                     }
@@ -564,18 +705,27 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 if (add_overflow_u64(r.dst_off, out_at, write_off) ||
                     add_overflow_u64(write_off, out_bytes, write_end) ||
                     write_end > arena_bytes) {
+                    (void) upload_stream.sync();
                     err = r.name + ": staging upload would exceed arena bounds";
                     return false;
                 }
 
                 const double u0 = now_ms();
-                if (cudaMemcpy(dst_base + write_off, host_src, (size_t) out_bytes, cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+                if (cudaMemcpyAsync(dst_base + write_off, host_src, (size_t) out_bytes, cudaMemcpyHostToDevice,
+                                    upload_stream.s) != cudaSuccess ||
+                    cudaEventRecord(slot_ev.ev[cur_slot], upload_stream.s) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    err = "cudaMemcpy failed for " + r.name;
+                    (void) upload_stream.sync();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+                    err = "hipMemcpyAsync failed for " + r.name;
+#else
+                    err = "cudaMemcpyAsync failed for " + r.name;
+#endif
                     return false;
                 }
                 upload_ms += now_ms() - u0;
+                slot_busy[cur_slot] = true;
+                cur_slot ^= 1;
                 done += n;
             }
         }
@@ -610,14 +760,21 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     }
     cur.close();
 
-    report_.arena_bytes = pool;
-    report_.read_ms = now_ms() - t_read0 - upload_ms;
-    report_.upload_ms = upload_ms;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
+    const double u_tail = now_ms();
+    if (upload_stream.sync() != cudaSuccess) {
         (void) cudaGetLastError();
-        err = "cudaDeviceSynchronize after the load failed";
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        err = "hipStreamSynchronize after the load failed";
+#else
+        err = "cudaStreamSynchronize after the load failed";
+#endif
         return false;
     }
+    upload_ms += now_ms() - u_tail;
+
+    report_.arena_bytes = pool;
+    report_.read_ms = std::max(0.0, now_ms() - t_read0 - upload_ms);
+    report_.upload_ms = upload_ms;
     return true;
 }
 
@@ -649,11 +806,13 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         todo.push_back(&w);
     }
     if (todo.empty()) return true;
-    auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t total = 0;
     for (const WeightRef* w : todo) {
-        const uint64_t step = al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
-        if (add_overflow_u64(total, step, total)) {
+        uint64_t q_bytes = 0, sc_bytes = 0, step = 0;
+        if (align_up_u64((uint64_t) w->elements, 256, q_bytes) ||
+            align_up_u64(((uint64_t) w->elements / 32) * 4, 256, sc_bytes) ||
+            add_overflow_u64(q_bytes, sc_bytes, step) ||
+            add_overflow_u64(total, step, total)) {
             err = "STRATA_HC_REQ8: allocation size overflow";
             return false;
         }
@@ -661,69 +820,100 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     DevGuard dev_guard;
     if (cudaMalloc((void**) &dev_guard.p, (size_t) total) != cudaSuccess || dev_guard.p == nullptr) {
         (void) cudaGetLastError();
+#if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        err = "STRATA_HC_REQ8: hipMalloc failed";
+#else
         err = "STRATA_HC_REQ8: cudaMalloc failed";
+#endif
         return false;
     }
     uint8_t* dev = dev_guard.p;
+    // Coalesce all quantized codes + scales into one host buffer and issue a single async H2D DMA.
+    std::vector<uint8_t> host_all((size_t) total, 0);
     std::vector<float> src;
-    std::vector<int8_t> q;
-    std::vector<float> sc;
+    std::vector<uint16_t> h_raw16;
+    struct PendingCommit { WeightRef* w; uint8_t* codes; float* scales; uint64_t bytes; };
+    std::vector<PendingCommit> pending;
+    pending.reserve(todo.size());
+    FileGuard cur;
+    int cur_file = -1;
     uint64_t at = 0;
     for (WeightRef* w : todo) {
-        const char* fn = file_name(w->file_id);
-        if (fn == nullptr) {
-            err = "STRATA_HC_REQ8: invalid pack file id";
-            return false;
+        if (w->file_id != cur_file) {
+            const char* fn = file_name(w->file_id);
+            if (fn == nullptr) {
+                err = "STRATA_HC_REQ8: invalid pack file id";
+                return false;
+            }
+            const std::string path = pack_dir + "/" + fn;
+            cur.reset(std::fopen(path.c_str(), "rb"));
+            if (!cur.f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
+            cur_file = w->file_id;
+            advise_sequential(cur.f);
         }
-        const std::string path = pack_dir + "/" + fn;
-        FileGuard f;
-        f.reset(std::fopen(path.c_str(), "rb"));
-        if (!f.f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
         src.resize((size_t) w->elements);
         const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
-#if defined(_WIN32)
-        bool ok = _fseeki64(f.f, (long long) w->src_off, SEEK_SET) == 0;
-#else
-        bool ok = fseeko(f.f, (off_t) w->src_off, SEEK_SET) == 0;   // 64-bit: a pack's dense file can pass 2 GiB
-#endif
-        if (ok && raw16) {
-            std::vector<uint16_t> h(src.size());
-            ok = std::fread(h.data(), 2, h.size(), f.f) == h.size();
-            for (size_t i = 0; ok && i < h.size(); ++i) {
-                const uint32_t b = (uint32_t) h[i] << 16;   // bf16 -> f32 is exact
+        bool ok = false;
+        if (raw16) {
+            h_raw16.resize(src.size());
+            ok = read_at(cur.f, w->src_off, h_raw16.data(), h_raw16.size() * 2, err, "STRATA_HC_REQ8");
+            for (size_t i = 0; ok && i < h_raw16.size(); ++i) {
+                const uint32_t b = (uint32_t) h_raw16[i] << 16;   // bf16 -> f32 is exact
                 std::memcpy(&src[i], &b, 4);
             }
-        } else if (ok) {
-            ok = std::fread(src.data(), 4, src.size(), f.f) == src.size();
+        } else {
+            ok = read_at(cur.f, w->src_off, src.data(), src.size() * 4, err, "STRATA_HC_REQ8");
         }
-        f.close();
-        if (!ok) { err = "STRATA_HC_REQ8: cannot read the source bytes"; return false; }
+        if (!ok) return false;
         const size_t nb = src.size() / 32;
-        q.resize(src.size());
-        sc.resize(nb);
-        for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
-            float amax = 0.f;
-            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32 + j]));
-            const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
-            sc[b] = d;
-            for (int j = 0; j < 32; ++j) q[b * 32 + j] = (int8_t) std::nearbyint(src[b * 32 + j] * id);
-        }
         uint8_t* codes = dev + at;
-        at += al(q.size());
-        float* scales = (float*) (dev + at);
-        at += al(sc.size() * 4);
-        if (cudaMemcpy(codes, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "STRATA_HC_REQ8: upload failed";
-            return false;
+        int8_t* h_q = reinterpret_cast<int8_t*>(host_all.data() + at);
+        uint64_t q_al = 0, sc_al = 0;
+        (void) align_up_u64(src.size(), 256, q_al);
+        at += q_al;
+        float* scales = reinterpret_cast<float*>(dev + at);
+        float* h_sc = reinterpret_cast<float*>(host_all.data() + at);
+        (void) align_up_u64(nb * 4, 256, sc_al);
+        at += sc_al;
+        for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
+            if (b + 2 < nb) prefetch_nta_read(src.data() + (b + 2) * 32);
+            float amax = 0.f;
+            bool non_finite = false;
+            for (int j = 0; j < 32; ++j) {
+                const float a = std::fabs(src[b * 32 + j]);
+                if (!std::isfinite(a)) { non_finite = true; break; }
+                if (a > amax) amax = a;
+            }
+            const float d = non_finite ? 0.f : (amax / 127.f);
+            const float id = (d > 0.f && std::isfinite(1.f / d)) ? (1.f / d) : 0.f;
+            h_sc[b] = d;
+            if (id == 0.f) {
+                std::memset(h_q + b * 32, 0, 32);
+                continue;
+            }
+            for (int j = 0; j < 32; ++j) {
+                const float scaled = src[b * 32 + j] * id;
+                const float qf = std::isfinite(scaled) ? std::clamp(std::nearbyint(scaled), -127.f, 127.f) : 0.f;
+                h_q[b * 32 + j] = (int8_t) qf;
+            }
         }
-        w->data = codes;
-        w->q8_scale = scales;
-        w->resident = true;
-        w->bytes = q.size() + sc.size() * 4;
+        pending.push_back(PendingCommit{w, codes, scales, src.size() + nb * 4});
+    }
+    cur.close();
+    StreamGuard upload_stream;
+    if (cudaMemcpyAsync(dev, host_all.data(), (size_t) total, cudaMemcpyHostToDevice, upload_stream.s) != cudaSuccess ||
+        upload_stream.sync() != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "STRATA_HC_REQ8: upload failed";
+        return false;
     }
     (void) dev_guard.release();
+    for (const PendingCommit& pc : pending) {
+        pc.w->data = pc.codes;
+        pc.w->q8_scale = pc.scales;
+        pc.w->resident = true;
+        pc.w->bytes = pc.bytes;
+    }
     bytes = total;
     return true;
 }

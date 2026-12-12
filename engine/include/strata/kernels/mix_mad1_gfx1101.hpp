@@ -142,16 +142,6 @@ void mix_gdn_ab_gates_batch_f32(
     int K,
     void* stream);
 
-/// Add gated shared expert output into routed MoE output:
-/// y[i] = routed[i] + sigmoid(sg[0]) * shared[i].
-void mix_moe_add_shared_f32(
-    const float* d_routed,
-    const float* d_shared,
-    const float* d_sg,
-    float* d_y,
-    int n,
-    void* stream);
-
 /// Fused routed + gated shared expert merge directly into HC residual streams:
 /// h[c*D + d] += (routed[d] + sigmoid(sg[0]) * shared[d]) * 2 * sigmoid(raw[c] / hc).
 void mix_moe_add_shared_hc_inject_f32(
@@ -380,22 +370,6 @@ void mix_gdn_gates_f32(
     int T,
     void* stream);
 
-/// Dequantize a MIX1 v1 mix.mad1 matrix [N, K] (u2/u3/u4/u5) into row-major BF16 [N, K] for WMMA GEMM prefill.
-void mix_mad1_dequant_to_bf16_f32(
-    const uint8_t* d_codes,
-    const void* d_scale,
-    uint16_t* d_w_bf16,
-    int N,
-    int K,
-    int bits,
-    bool group_bf16_scale,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream);
-
-/// Convert float32 buffer [n] to BF16 [n] (round-to-nearest-even).
-void mix_f32_to_bf16_f32(const float* d_in, uint16_t* d_out, int n, void* stream);
-
 /// Dequantize a MIX1 v1 mix.mad1 matrix [N, K] (u2/u3/u4/u5) into row-major FP16 [N, K] for RDNA3 WMMA GEMM.
 void mix_mad1_dequant_to_f16_f32(
     const uint8_t* d_codes,
@@ -433,19 +407,6 @@ struct alignas(8) Mix1PrefillTask {
     int32_t offset;    // start slot in gathered [M_slots, dim]
 };
 
-/// Single-launch load-balanced grouped MoE projection for batched prefill.
-void mix_mad1_moe_prefill_tasks_f32(
-    const Mix1ExpertDesc* d_table,
-    const Mix1PrefillTask* d_tasks,
-    int n_tasks,
-    const float* d_in,
-    float* d_out,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b,
-    void* stream);
-
 /// Gather rows from src[*, dim] into dst[count, dim] using device indices d_idx[count].
 void mix_gather_rows_f32(const float* d_src, const int32_t* d_idx, float* d_dst, int count, int dim, void* stream);
 
@@ -457,20 +418,6 @@ void mix_scatter_add_weighted_f32(
     float* d_dst,
     int count,
     int dim,
-    void* stream);
-
-/// Single-launch grouped MoE projection for batched prefill (replaces 256 serial GEMM launches/layer).
-/// d_exp_off[n_exp + 1] gives the contiguous range [eo, eo+cnt) in d_in[M_slots, K] -> d_out[M_slots, N_out].
-void mix_mad1_moe_prefill_grouped_f32(
-    const Mix1ExpertDesc* d_table,
-    const int32_t* d_exp_off,
-    const float* d_in,
-    float* d_out,
-    int n_exp,
-    int N_out,
-    int K,
-    uint32_t mad_a,
-    uint32_t mad_b,
     void* stream);
 
 /// Fused SwiGLU + FWHT128 on [count, 2*n_ff] -> [count, n_ff] (for batched prefill MoE).
@@ -883,6 +830,52 @@ void mix_moe_lora_down_general_add_q8_0_f32(
     int D,
     int R,
     float scale,
+    void* stream);
+
+/// Wave 16: GPU-side prefill MoE router plan builder (zero CPU sync, zero D2H/H2D DMA).
+/// d_plan_buf must hold at least (4 * E + 3) int32 elements; d_plan_buf[0] receives total n_tasks.
+void mix_pf_router_build_plan_gpu(
+    const int32_t* d_ridx,
+    const float* d_rw,
+    int32_t* d_plan_buf,
+    int32_t* d_gather,
+    int32_t* d_tok_slots,
+    float* d_scatter_w,
+    int32_t* d_slot_eid,
+    Mix1PrefillTask* d_tasks,
+    int M_slots,
+    int E,
+    int top_k,
+    int moe_tile,
+    void* stream);
+
+/// Device-task-count variant of mix_mad1_moe_prefill_wmma_f32 (launched with upper-bound max_tasks;
+/// blocks with blockIdx.y >= d_n_tasks[0] early-exit cleanly).
+void mix_mad1_moe_prefill_wmma_dev_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int max_tasks,
+    const int32_t* d_n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
+    void* stream);
+
+/// Device-task-count variant of mix_mad1_moe_prefill_wmma_bm64_f32 (honors STRATA_MIX_BM64_TEMPLATE_SPLIT=1).
+void mix_mad1_moe_prefill_wmma_bm64_dev_f32(
+    const Mix1ExpertDesc* d_table,
+    const Mix1PrefillTask* d_tasks,
+    int max_tasks,
+    const int32_t* d_n_tasks,
+    const uint16_t* d_x_f16,
+    float* d_out_f32,
+    int N_out,
+    int K,
+    uint32_t mad_a,
+    uint32_t mad_b,
     void* stream);
 
 }  // namespace strata::kernels
