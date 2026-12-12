@@ -151,7 +151,16 @@ struct MixRuntime {
     static constexpr int kHcRank = 256;
     static constexpr int kNExp = 256;
     static constexpr int kTopK = 8;
-    static int runtime_top_k() noexcept {
+    static int runtime_top_k(int layer_idx) noexcept {
+        // MoDES / ProSE boundary-protected Top-K (STRATA_MIX_TOPK_MID=4..7):
+        // preserves full top_k=8 on sensitive boundary layers (0..5, 36..39) while pruning middle layers (6..35).
+        const char* vm = std::getenv("STRATA_MIX_TOPK_MID");
+        if (vm && vm[0]) {
+            const int km = std::atoi(vm);
+            if (km >= 2 && km <= kTopK) {
+                return (layer_idx >= 6 && layer_idx <= 35) ? km : kTopK;
+            }
+        }
         const char* v = std::getenv("STRATA_MIX_TOPK_CAP");
         if (!v || !v[0]) return kTopK;
         const int k = std::atoi(v);
@@ -1413,7 +1422,7 @@ struct MixRuntime {
             }
             (void)hipEventRecord(ev_join, stream2);
 
-            const int eff_top_k = runtime_top_k();
+            const int eff_top_k = runtime_top_k(il);
             strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
                                               kNExp, kD, eff_top_k, /*norm_topk=*/true, N,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
@@ -1648,7 +1657,7 @@ struct MixRuntime {
             }
             (void)hipEventRecord(ev_join, stream2);
 
-            const int eff_top_k = runtime_top_k();
+            const int eff_top_k = runtime_top_k(il);
             strata::q4lite::gpu::router_fused(L.moe.gate, d_x, L.moe.sh_gate_w,
                                               kNExp, kD, eff_top_k, /*norm_topk=*/true, 1,
                                               d_rlog, d_sg, d_ridx, d_rw, d_rctr, stream);
