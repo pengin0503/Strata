@@ -49,6 +49,8 @@ PREFILL_CHUNK_LADDER: Tuple[int, ...] = (2048, 1536, 1024, 512, 256)
 # LoRA VRAM estimation bounds & filename heuristics (MiB).
 LORA_VRAM_FILE_CAP_MIB: float = 2048.0
 LORA_VRAM_DEFAULT_MIB: float = 64.0
+# Exact Q8_0 quantization block byte ratio: 34 bytes per 32 weights vs 64 bytes FP16.
+Q8_0_BYTES_RATIO: float = 34.0 / 64.0
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,36 @@ LORA_ALPHA_STACK_PRESETS: Dict[str, Dict[str, object]] = {
             LoraAdapterSpec("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.4),
             LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 0.35),
         ),
+    },
+    "ja_lite_omp_antislop": {
+        "id": "ja_lite_omp_antislop",
+        "estimated_vram_mib": 110.0,
+        "estimated_q8_0_vram_mib": round(110.0 * Q8_0_BYTES_RATIO, 2),
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8),
+            LoraAdapterSpec("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5),
+            LoraAdapterSpec("qwen4_cot_compress_rft.gguf", 0.8),
+        ),
+    },
+}
+
+# High-value vetted Qwen4-35B-A3B LoRA adapters with measured FP16 / Q8_0 VRAM footprints.
+VETTED_LORA_ADAPTERS: Dict[str, Dict[str, object]] = {
+    "japanese_fix_lite": {
+        "id": "japanese_fix_lite",
+        "filename": "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 32.0,
+        "estimated_q8_0_vram_mib": round(32.0 * Q8_0_BYTES_RATIO, 2),
+    },
+    "antislop_v2": {
+        "id": "antislop_v2",
+        "filename": "Qwen4-35B-A3B-AntiSlop-v2.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 26.0,
+        "estimated_q8_0_vram_mib": round(26.0 * Q8_0_BYTES_RATIO, 2),
     },
 }
 
@@ -210,9 +242,13 @@ def estimate_lora_vram_mib(loras: object) -> float:
             mib = min(max(0.0, size_mib), LORA_VRAM_FILE_CAP_MIB)
         else:
             fname = os.path.basename(spec.path).lower()
-            if "japanese-fix" in fname or "heretic" in fname:
+            if "heretic" in fname:
                 mib = 240.0
-            elif "omp-v3" in fname:
+            elif "japanese-fix" in fname or "japanese_fix" in fname:
+                mib = 32.0
+            elif "antislop" in fname or "anti-slop" in fname or "anti_slop" in fname:
+                mib = 26.0
+            elif "omp-v3" in fname or "omp_v3" in fname:
                 mib = 48.0
             elif "swiftfly" in fname:
                 mib = 43.0
@@ -614,6 +650,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "vision": {
         "japanese_fix": 1.0,
         "omp_v3": 0.6,
+        "antislop_v2": 0.7,
         "swiftfly": 0.5,
         "stem_rft_v4": 0.0,
         "cot_compress": 0.3,
@@ -623,6 +660,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "coding": {
         "japanese_fix": 1.0,
         "omp_v3": 0.7,
+        "antislop_v2": 0.8,
         "swiftfly": 0.6,
         "stem_rft_v4": 0.5,
         "cot_compress": 0.5,
@@ -632,6 +670,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "math_stem": {
         "japanese_fix": 1.0,
         "omp_v3": 0.7,
+        "antislop_v2": 0.6,
         "swiftfly": 0.7,
         "stem_rft_v4": 1.0,
         "cot_compress": 0.6,
@@ -641,6 +680,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "japanese_chat": {
         "japanese_fix": 1.0,
         "omp_v3": 0.8,
+        "antislop_v2": 1.0,
         "swiftfly": 0.5,
         "stem_rft_v4": 0.2,
         "cot_compress": 0.4,
@@ -650,6 +690,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "uncensored_creative": {
         "japanese_fix": 1.0,
         "omp_v3": 0.6,
+        "antislop_v2": 1.0,
         "swiftfly": 0.4,
         "stem_rft_v4": 0.0,
         "cot_compress": 0.2,
@@ -659,6 +700,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "fast_reasoning": {
         "japanese_fix": 1.0,
         "omp_v3": 0.7,
+        "antislop_v2": 0.9,
         "swiftfly": 0.8,
         "stem_rft_v4": 0.6,
         "cot_compress": 1.0,
@@ -668,6 +710,7 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
     "full_synergy": {
         "japanese_fix": 1.0,
         "omp_v3": 0.6,
+        "antislop_v2": 1.0,
         "swiftfly": 0.5,
         "stem_rft_v4": 0.5,
         "cot_compress": 0.5,
@@ -709,6 +752,8 @@ def _identify_lora_role(path: str) -> Optional[str]:
     fname = os.path.basename(path).lower()
     if "japanese-fix" in fname or "japanese_fix" in fname or "heretic" in fname:
         return "japanese_fix"
+    if "antislop" in fname or "anti-slop" in fname or "anti_slop" in fname:
+        return "antislop_v2"
     if "omp-v3" in fname or "omp_v3" in fname:
         return "omp_v3"
     if "swiftfly" in fname:
@@ -834,19 +879,86 @@ def compute_lora_synergy_metrics(
     loras: object,
     os_profile: str = "win11-wddm",
 ) -> Dict[str, object]:
-    """Compute LoRA stack VRAM footprint, Q8_0 savings, fused-kernel gain, and synergy index."""
+    """Compute LoRA stack engineering metrics: VRAM, Q8_0 savings, headroom, interference risk, and recommendations."""
     specs = normalize_lora_specs(loras)
     canonical_os = normalize_os_profile(os_profile)
     safe_cap = get_safe_cap_mib(canonical_os)
 
-    vram_mib = estimate_lora_vram_mib(specs)
-    q8_0_vram_mib = round(vram_mib * 0.54, 2) if vram_mib > 0.0 else 0.0
-    q8_0_savings_mib = round(vram_mib - q8_0_vram_mib, 2)
-    q8_0_savings_pct = round((q8_0_savings_mib / vram_mib) * 100.0, 2) if vram_mib > 0.0 else 0.0
+    lora_vram_mib = estimate_lora_vram_mib(specs)
+    q8_0_vram_mib = round(lora_vram_mib * Q8_0_BYTES_RATIO, 2) if lora_vram_mib > 0.0 else 0.0
+    q8_0_savings_mib = round(lora_vram_mib - q8_0_vram_mib, 2)
+    q8_0_savings_pct = round((q8_0_savings_mib / lora_vram_mib) * 100.0, 2) if lora_vram_mib > 0.0 else 0.0
 
     active_specs = [sp for sp in specs if sp.scale > 0.0]
     active_count = len(active_specs)
+    scale_sum = round(sum(abs(float(sp.scale)) for sp in active_specs), 4)
 
+    base_resident = MIX_S_BASE_WEIGHTS_MIB + MIX_S_RUNTIME_FIXED_MIB + lora_vram_mib
+    vram_headroom_mib = round(float(safe_cap) - base_resident, 2)
+    fits_vram = vram_headroom_mib >= PEAK_VRAM_SAFETY_MARGIN_MIB
+
+    ja_fix_count = sum(1 for sp in active_specs if _identify_lora_role(sp.path) == "japanese_fix")
+    has_heretic = any("heretic" in os.path.basename(sp.path).lower() for sp in active_specs)
+    has_standalone_uncensored = any(_identify_lora_role(sp.path) == "uncensored" for sp in active_specs)
+
+    if active_count <= 1:
+        interference_risk = "none"
+    elif (
+        ja_fix_count > 1
+        or (has_heretic and has_standalone_uncensored)
+        or active_count >= 6
+        or scale_sum > 4.0
+    ):
+        interference_risk = "high"
+    elif active_count >= 4 or scale_sum > 2.5:
+        interference_risk = "medium"
+    else:
+        interference_risk = "low"
+
+    recommended_method = (
+        "orthogonal"
+        if (interference_risk in ("medium", "high") or active_count >= 3)
+        else "linear"
+    )
+    recommended_out_dtype = (
+        "q8_0"
+        if (
+            not fits_vram
+            or lora_vram_mib >= 128.0
+            or (lora_vram_mib > 0.0 and vram_headroom_mib < PEAK_VRAM_SAFETY_MARGIN_MIB + 512.0)
+        )
+        else "f16"
+    )
+
+    warnings: List[str] = []
+    if not fits_vram:
+        warnings.append(
+            f"Estimated LoRA stack ({lora_vram_mib:.1f} MiB) exceeds safe VRAM headroom margin "
+            f"({PEAK_VRAM_SAFETY_MARGIN_MIB:.0f} MiB) on {canonical_os}; use --out-dtype q8_0 "
+            f"({q8_0_vram_mib:.1f} MiB) or reduce active adapters."
+        )
+    if ja_fix_count > 1:
+        warnings.append(
+            "Multiple Japanese-Fix LoRAs are active simultaneously; use either japanese_fix_lite "
+            "(32 MiB) or Heretic Japanese-Fix (240 MiB), not both."
+        )
+    if has_heretic and has_standalone_uncensored:
+        warnings.append(
+            "Heretic Japanese-Fix and standalone Uncensored LoRA overlap in refusal-ablation "
+            "subspace; consider dropping the standalone uncensored adapter."
+        )
+    if interference_risk == "high" and not (ja_fix_count > 1 or (has_heretic and has_standalone_uncensored)):
+        warnings.append(
+            f"High cross-adapter interference risk ({active_count} active adapters, scale sum "
+            f"{scale_sum:.2f}); merge with --method orthogonal or reduce adapter scales."
+        )
+    if recommended_out_dtype == "q8_0" and fits_vram:
+        warnings.append(
+            f"Q8_0 LoRA quantization recommended: saves {q8_0_savings_mib:.1f} MiB "
+            f"({q8_0_savings_pct:.1f}%) VRAM ({lora_vram_mib:.1f} -> {q8_0_vram_mib:.1f} MiB)."
+        )
+
+    # Backward-compatible derived fields for existing callers/tests.
     fused_kernel_gain = (
         round(1.0 + 0.08 * (active_count - 1), 4)
         if active_count > 1
@@ -862,20 +974,23 @@ def compute_lora_synergy_metrics(
         mult *= 1.0 + 0.05 * max(0, active_count - 1)
         synergy_index = round(mult, 4)
 
-    base_resident = MIX_S_BASE_WEIGHTS_MIB + MIX_S_RUNTIME_FIXED_MIB + vram_mib
-    vram_headroom_mib = round(float(safe_cap) - base_resident, 2)
-
     return {
+        "lora_vram_mib": lora_vram_mib,
+        "q8_0_vram_mib": q8_0_vram_mib,
+        "q8_0_savings_mib": q8_0_savings_mib,
+        "q8_0_savings_pct": q8_0_savings_pct,
+        "vram_headroom_mib": vram_headroom_mib,
+        "interference_risk": interference_risk,
+        "recommended_method": recommended_method,
+        "recommended_out_dtype": recommended_out_dtype,
+        "fits_vram": fits_vram,
+        "warnings": warnings,
         "os_profile": canonical_os,
         "safe_cap_mib": safe_cap,
         "total_adapters": len(specs),
         "active_adapters": active_count,
-        "vram_mib": vram_mib,
-        "q8_0_vram_mib": q8_0_vram_mib,
-        "q8_0_savings_mib": q8_0_savings_mib,
-        "q8_0_savings_pct": q8_0_savings_pct,
+        "vram_mib": lora_vram_mib,
         "fused_kernel_gain": fused_kernel_gain,
         "multiplicative_synergy_index": synergy_index,
-        "vram_headroom_mib": vram_headroom_mib,
-        "fits_with_margin": vram_headroom_mib >= PEAK_VRAM_SAFETY_MARGIN_MIB,
+        "fits_with_margin": fits_vram,
     }

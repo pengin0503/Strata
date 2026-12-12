@@ -1474,6 +1474,7 @@ _ROUTE_SCALE_PROFILES: dict[str, dict[str, float]] = {
     "general": {
         "japanese_fix": 1.0,
         "omp_v3": 0.8,
+        "antislop_v2": 1.0,
         "swiftfly_2_0": 0.7,
         "stem_rft_v4": 0.5,
         "cot_compress_rft": 0.8,
@@ -1483,6 +1484,7 @@ _ROUTE_SCALE_PROFILES: dict[str, dict[str, float]] = {
     "coding": {
         "japanese_fix": 0.95,
         "omp_v3": 0.65,
+        "antislop_v2": 0.8,
         "swiftfly_2_0": 0.55,
         "stem_rft_v4": 0.55,
         "cot_compress_rft": 0.85,
@@ -1492,6 +1494,7 @@ _ROUTE_SCALE_PROFILES: dict[str, dict[str, float]] = {
     "stem": {
         "japanese_fix": 0.95,
         "omp_v3": 0.85,
+        "antislop_v2": 0.6,
         "swiftfly_2_0": 0.5,
         "stem_rft_v4": 0.75,
         "cot_compress_rft": 0.7,
@@ -1501,6 +1504,7 @@ _ROUTE_SCALE_PROFILES: dict[str, dict[str, float]] = {
     "vision": {
         "japanese_fix": 1.0,
         "omp_v3": 0.6,
+        "antislop_v2": 0.7,
         "swiftfly_2_0": 0.6,
         "stem_rft_v4": 0.0,
         "cot_compress_rft": 0.7,
@@ -1510,6 +1514,7 @@ _ROUTE_SCALE_PROFILES: dict[str, dict[str, float]] = {
     "creative": {
         "japanese_fix": 1.0,
         "omp_v3": 0.6,
+        "antislop_v2": 1.0,
         "swiftfly_2_0": 0.75,
         "stem_rft_v4": 0.25,
         "cot_compress_rft": 0.5,
@@ -1591,8 +1596,10 @@ def classify_lora_task_intent(
 
 def _identify_lora_role(path: str) -> str | None:
     low = os.path.basename(str(path)).lower()
-    if "japanese-fix" in low or "ja-fix" in low or "os-ja" in low:
+    if "japanese-fix" in low or "japanese_fix" in low or "ja-fix" in low or "os-ja" in low or "heretic" in low:
         return "japanese_fix"
+    if "antislop" in low or "anti-slop" in low or "anti_slop" in low:
+        return "antislop_v2"
     if "omp-v3" in low or "omp_v3" in low:
         return "omp_v3"
     if "swiftfly" in low:
@@ -1787,14 +1794,16 @@ class MixServeLoraSession:
             return dict(self._last_route) if self._last_route is not None else None
 
     def get_lora_telemetry(self) -> dict:
-        """Return runtime LoRA routing, cache-hit, and layer-mask telemetry."""
+        """Return runtime LoRA routing, cache-hit, layer-mask, and VRAM engineering telemetry."""
         with self._lock:
             items = [dict(item) for item in self._loras]
             est = round(
                 sum(float(item.get("estimated_vram_mib", 0.0)) for item in items),
                 2,
             )
+            metrics = _compute_lora_telemetry_metrics(items)
             return {
+                **metrics,
                 "adapter_count": len(items),
                 "estimated_vram_mib": est,
                 "total_route_calls": self._total_route_calls,
@@ -2048,10 +2057,43 @@ def engine_set_lora_scale(
     if session is not None:
         return session.set_lora_scale(idx, scale_f, timeout=timeout)
     raise NotImplementedError("active engine does not support runtime LoRA scaling")
+def _compute_lora_telemetry_metrics(items: list[dict] | None) -> dict:
+    """Compute primary engineering metrics for ``/v1/loras/telemetry`` via ``mix_serve_adapter``."""
+    from serve import mix_serve_adapter
+
+    os_profile = "win11-wddm" if sys.platform == "win32" else "linux-display"
+    specs: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        spec_dict: dict = {
+            "path": str(item["path"]),
+            "scale": float(item.get("scale", 1.0)),
+        }
+        est = item.get("estimated_vram_mib")
+        if isinstance(est, (int, float)) and not isinstance(est, bool) and est > 0:
+            spec_dict["vram_mib"] = float(est)
+        specs.append(spec_dict)
+    m = mix_serve_adapter.compute_lora_synergy_metrics(specs, os_profile=os_profile)
+    return {
+        "lora_vram_mib": m["lora_vram_mib"],
+        "q8_0_vram_mib": m["q8_0_vram_mib"],
+        "q8_0_savings_mib": m["q8_0_savings_mib"],
+        "q8_0_savings_pct": m["q8_0_savings_pct"],
+        "vram_headroom_mib": m["vram_headroom_mib"],
+        "interference_risk": m["interference_risk"],
+        "recommended_method": m["recommended_method"],
+        "recommended_out_dtype": m["recommended_out_dtype"],
+        "fits_vram": m["fits_vram"],
+        "warnings": list(m["warnings"]),
+    }
+
+
 def engine_lora_telemetry(engine) -> dict:
     """Return runtime LoRA telemetry for the active engine."""
     if engine is None:
         return {
+            **_compute_lora_telemetry_metrics([]),
             "adapter_count": 0,
             "estimated_vram_mib": 0.0,
             "total_route_calls": 0,
@@ -2064,12 +2106,19 @@ def engine_lora_telemetry(engine) -> dict:
             "loras": [],
         }
     if hasattr(engine, "get_lora_telemetry") and callable(engine.get_lora_telemetry):
-        return engine.get_lora_telemetry()
+        raw = dict(engine.get_lora_telemetry())
+        if "lora_vram_mib" not in raw or "interference_risk" not in raw:
+            metrics = _compute_lora_telemetry_metrics(raw.get("loras"))
+            for k, v in metrics.items():
+                raw.setdefault(k, v)
+        return raw
     session = get_mix_serve_lora_session(engine)
     if session is not None:
         return session.get_lora_telemetry()
     listed = engine_list_loras(engine)
+    data = listed.get("data", [])
     return {
+        **_compute_lora_telemetry_metrics(data),
         "adapter_count": listed.get("count", 0),
         "estimated_vram_mib": listed.get("estimated_vram_mib", 0.0),
         "total_route_calls": 0,
@@ -2079,7 +2128,7 @@ def engine_lora_telemetry(engine) -> dict:
         "route_counts": {},
         "last_route": None,
         "layer_masks": {},
-        "loras": listed.get("data", []),
+        "loras": data,
     }
 
 

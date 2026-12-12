@@ -115,10 +115,10 @@ class TestCommandAndEnvGeneration(unittest.TestCase):
         self.assertIn("--dump-logits", plan.argv)
         self.assertEqual(plan.argv[plan.argv.index("--dump-logits") + 1], "/tmp/stacked.logits.bin")
 
-        # Verify estimate_lora_vram_mib reuse (240 + 48 + 64 = 352 MiB heuristic)
+        # Verify estimate_lora_vram_mib reuse (32 + 48 + 64 = 144 MiB heuristic)
         expected_lora_mib = estimate_lora_vram_mib(case.loras)
         self.assertEqual(plan.budget.lora_vram_mib, expected_lora_mib)
-        self.assertAlmostEqual(expected_lora_mib, 352.0, places=2)
+        self.assertAlmostEqual(expected_lora_mib, 144.0, places=2)
 
     def test_build_case_list_always_prepends_base(self) -> None:
         cases = bml.build_case_list(
@@ -317,6 +317,8 @@ Spec    : K=auto(k1=10,k2=15,k3=10,k4=5), rounds=40, avg_tok/round=3.20, accept=
         md = bml.render_markdown_report(report)
         self.assertIn("| `base` |", md)
         self.assertIn("| `dual` |", md)
+        self.assertIn("Q8_0 Savings (MiB)", md)
+        self.assertIn("0-SSD", md)
         self.assertIn("(-5.00%)", md)
         self.assertIn("0.012345", md)
         self.assertIn("MATCH", md)
@@ -441,6 +443,7 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
     EXPECTED_PROFILES = (
         "base",
         "ja_fix_omp",
+        "ja_lite_omp_antislop",
         "ja_fix_omp_swiftfly_stem",
         "ja_fix_omp_coding_max",
         "ja_fix_omp_all_alpha",
@@ -456,9 +459,10 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
         self.assertEqual(len(cases[0].loras), 0)
         self.assertEqual(len(cases[1].loras), 2)
         self.assertEqual(len(cases[2].loras), 5)
-        self.assertEqual(len(cases[3].loras), 4)
-        self.assertEqual(len(cases[4].loras), 7)
+        self.assertEqual(len(cases[3].loras), 5)
+        self.assertEqual(len(cases[4].loras), 4)
         self.assertEqual(len(cases[5].loras), 7)
+        self.assertEqual(len(cases[6].loras), 7)
 
         for case in cases[1:]:
             for spec in case.loras:
@@ -609,6 +613,7 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
             vram_by_name = {c["name"]: c["budget"]["lora_vram_mib"] for c in cases}
             self.assertEqual(vram_by_name["base"], 0.0)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp"], 288.0, places=2)
+            self.assertAlmostEqual(vram_by_name["ja_lite_omp_antislop"], 109.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_swiftfly_stem"], 334.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_coding_max"], 338.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_all_alpha"], 520.0, places=2)
@@ -884,7 +889,9 @@ class TestAlphaCompounding1000xAndReport(unittest.TestCase):
             max_kld=0.15,
         )
         md = bml.render_compounding_report(report, pareto=pareto)
-        self.assertIn("1000x Compounding LoRA Benchmark Report", md)
+        self.assertIn("# RX 7800 XT Multi-LoRA Stack Benchmark Report", md)
+        self.assertIn("Q8_0 Savings (MiB)", md)
+        self.assertIn("0-SSD", md)
         self.assertIn("`0-SSD (unset STRATA_DRIVE_TEMP)`", md)
         self.assertIn("`STRATA_HC_Q8=0`", md)
         self.assertIn("`STRATA_KV_FP8=0`", md)
@@ -922,9 +929,11 @@ class TestAlphaCompounding1000xAndReport(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             md_text = md_out.read_text(encoding="utf-8")
-            self.assertIn("1000x Compounding LoRA Benchmark Report", md_text)
+            self.assertIn("# RX 7800 XT Multi-LoRA Stack Benchmark Report", md_text)
             self.assertIn("`alpha-compounding-1000x`", md_text)
             self.assertIn("`quantization=Q8_0`", md_text)
+            self.assertIn("ENFORCED", md_text)
+            self.assertIn("(active)", md_text)
 
 
 if __name__ == "__main__":

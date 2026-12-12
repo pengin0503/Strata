@@ -8,7 +8,9 @@ export type DesktopKvRequest = "auto" | DesktopKvFormat;
 export type DesktopMixPresetId = "chat" | "code" | "deep" | "longctx";
 export type DesktopLoraPresetId =
   | "japanese_fix"
+  | "japanese_fix_lite"
   | "omp_v3"
+  | "antislop_v2"
   | "swiftfly_2_0"
   | "stem_rft_v4"
   | "cot_compress_rft"
@@ -16,6 +18,7 @@ export type DesktopLoraPresetId =
   | "uncensored_r2";
 export type DesktopLoraStackPresetId =
   | "ja_fix_plus_omp_v3"
+  | "ja_lite_omp_antislop"
   | "ja_fix_omp_swiftfly_stem"
   | "ja_fix_omp_coding_max"
   | "ja_fix_omp_all_alpha";
@@ -25,6 +28,7 @@ export type DesktopLoraOutDtype = "f16" | "q8_0";
 export type DesktopLoraRoleId =
   | "japanese_fix"
   | "omp_v3"
+  | "antislop_v2"
   | "swiftfly"
   | "stem_rft_v4"
   | "cot_compress"

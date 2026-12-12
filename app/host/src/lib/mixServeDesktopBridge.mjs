@@ -52,12 +52,26 @@ export const DESKTOP_LORA_PRESETS = Object.freeze({
     scale: 1.0,
     estimatedVramMib: 240,
   }),
+  japanese_fix_lite: Object.freeze({
+    id: "japanese_fix_lite",
+    labelJa: "日本語Fix 軽量版 LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf",
+    scale: 1.0,
+    estimatedVramMib: 32,
+  }),
   omp_v3: Object.freeze({
     id: "omp_v3",
     labelJa: "omp-v3 LoRA",
     defaultFilename: "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
     scale: 1.0,
     estimatedVramMib: 48,
+  }),
+  antislop_v2: Object.freeze({
+    id: "antislop_v2",
+    labelJa: "AntiSlop v2 LoRA",
+    defaultFilename: "Qwen4-35B-A3B-AntiSlop-v2.gguf",
+    scale: 1.0,
+    estimatedVramMib: 26,
   }),
   swiftfly_2_0: Object.freeze({
     id: "swiftfly_2_0",
@@ -96,10 +110,10 @@ export const DESKTOP_LORA_PRESETS = Object.freeze({
   }),
 });
 
-function makeLoraStackEntry(preset) {
+function makeLoraStackEntry(preset, scaleOverride) {
   return Object.freeze({
     path: preset.defaultFilename,
-    scale: preset.scale,
+    scale: scaleOverride !== undefined ? scaleOverride : preset.scale,
     enabled: true,
     label: preset.labelJa,
     estimatedVramMib: preset.estimatedVramMib,
@@ -116,6 +130,20 @@ export const DESKTOP_LORA_STACK_PRESETS = Object.freeze({
     entries: Object.freeze([
       makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix),
       makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3),
+    ]),
+  }),
+  ja_lite_omp_antislop: Object.freeze({
+    id: "ja_lite_omp_antislop",
+    labelJa: "軽量日本語Fix + omp-v3 + AntiSlop + STEM/CoT（省VRAM 5段）",
+    descriptionJa:
+      "軽量版日本語Fix・omp-v3・AntiSlop v2・STEM RFT v4・CoT圧縮を組み合わせた省VRAM5段構成（約110 MiB）",
+    estimatedVramMib: 110,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix_lite, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3, 0.8),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.antislop_v2, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4, 0.5),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.cot_compress_rft, 0.8),
     ]),
   }),
   ja_fix_omp_swiftfly_stem: Object.freeze({
@@ -179,6 +207,7 @@ function makeTaskRoute(id, labelJa, labelEn, descriptionJa, recommendedMethod, r
   const roleToPreset = {
     japanese_fix: DESKTOP_LORA_PRESETS.japanese_fix,
     omp_v3: DESKTOP_LORA_PRESETS.omp_v3,
+    antislop_v2: DESKTOP_LORA_PRESETS.antislop_v2,
     swiftfly: DESKTOP_LORA_PRESETS.swiftfly_2_0,
     stem_rft_v4: DESKTOP_LORA_PRESETS.stem_rft_v4,
     cot_compress: DESKTOP_LORA_PRESETS.cot_compress_rft,
@@ -221,6 +250,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.6,
+      antislop_v2: 0.7,
       swiftfly: 0.5,
       stem_rft_v4: 0.0,
       cot_compress: 0.3,
@@ -237,6 +267,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.7,
+      antislop_v2: 0.8,
       swiftfly: 0.6,
       stem_rft_v4: 0.5,
       cot_compress: 0.5,
@@ -253,6 +284,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.7,
+      antislop_v2: 0.6,
       swiftfly: 0.7,
       stem_rft_v4: 1.0,
       cot_compress: 0.6,
@@ -269,6 +301,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.8,
+      antislop_v2: 1.0,
       swiftfly: 0.5,
       stem_rft_v4: 0.2,
       cot_compress: 0.4,
@@ -285,6 +318,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.6,
+      antislop_v2: 1.0,
       swiftfly: 0.4,
       stem_rft_v4: 0.0,
       cot_compress: 0.2,
@@ -301,6 +335,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.7,
+      antislop_v2: 0.9,
       swiftfly: 0.8,
       stem_rft_v4: 0.6,
       cot_compress: 1.0,
@@ -317,6 +352,7 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
     {
       japanese_fix: 1.0,
       omp_v3: 0.6,
+      antislop_v2: 1.0,
       swiftfly: 0.5,
       stem_rft_v4: 0.5,
       cot_compress: 0.5,
@@ -469,8 +505,12 @@ export function estimateDesktopLorasVramMib(loras) {
     }
 
     const filename = (path.split(/[\\/]/).filter(Boolean).pop() || path).toLowerCase();
-    if (filename.includes("japanese-fix") || filename.includes("heretic")) {
+    if (filename.includes("heretic")) {
       total += 240;
+    } else if (filename.includes("japanese-fix") || filename.includes("japanese_fix")) {
+      total += 32;
+    } else if (filename.includes("antislop")) {
+      total += 26;
     } else if (filename.includes("omp-v3")) {
       total += 48;
     } else if (filename.includes("swiftfly")) {
@@ -577,7 +617,9 @@ function shellQuoteArg(arg) {
 
 function classifyLoraRole(path) {
   const lower = String(path || "").toLowerCase();
-  if (lower.includes("japanese-fix") || lower.includes("heretic")) return "japanese_fix";
+  if (lower.includes("heretic")) return "japanese_fix";
+  if (lower.includes("japanese-fix") || lower.includes("japanese_fix")) return "japanese_fix_lite";
+  if (lower.includes("antislop")) return "antislop_v2";
   if (lower.includes("uncensored-lora") || lower.includes("uncensored_lora")) return "uncensored_r2";
   if (lower.includes("omp-v3")) return "omp_v3";
   if (lower.includes("swiftfly")) return "swiftfly_2_0";
@@ -601,7 +643,7 @@ export function computeDesktopLoraSynergyScore(loras, osProfile = "ubuntu_2404_d
   const activeCount = active.length;
 
   const loraVramMib = estimateDesktopLorasVramMib(active);
-  const q8_0VramMib = loraVramMib > 0 ? Number((loraVramMib * 0.54).toFixed(2)) : 0;
+  const q8_0VramMib = loraVramMib > 0 ? Number((loraVramMib * (34.0 / 64.0)).toFixed(2)) : 0;
   const q8_0SavingsMib = Number((loraVramMib - q8_0VramMib).toFixed(2));
   const q8_0SavingsPct = loraVramMib > 0 ? Number(((q8_0SavingsMib / loraVramMib) * 100.0).toFixed(2)) : 0;
 

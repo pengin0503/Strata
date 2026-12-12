@@ -418,6 +418,7 @@ class MixServeAdapterTests(unittest.TestCase):
             "ja_fix_omp_swiftfly_stem": (4, 333.0),
             "ja_fix_omp_coding_max": (5, 381.0),
             "ja_fix_omp_all_alpha": (7, 521.0),
+            "ja_lite_omp_antislop": (5, 110.0),
         }
         self.assertEqual(set(LORA_ALPHA_STACK_PRESETS.keys()), set(expected_presets.keys()))
 
@@ -588,7 +589,7 @@ class Track7DynamicLoraRoutingTests(unittest.TestCase):
         self.assertEqual(metrics["active_adapters"], 7)
         self.assertAlmostEqual(float(metrics["vram_mib"]), 521.0, places=2)
         self.assertGreater(float(metrics["q8_0_savings_mib"]), 200.0)
-        self.assertAlmostEqual(float(metrics["q8_0_savings_pct"]), 46.0, places=1)
+        self.assertAlmostEqual(float(metrics["q8_0_savings_pct"]), 46.88, places=1)
         self.assertGreater(float(metrics["fused_kernel_gain"]), 1.4)
         self.assertGreater(float(metrics["multiplicative_synergy_index"]), 2.0)
         self.assertTrue(metrics["fits_with_margin"])

@@ -56,6 +56,8 @@ DEFAULT_KLD_WARN_THRESHOLD = 0.15  # nats
 DEFAULT_MAX_KLD = DEFAULT_KLD_WARN_THRESHOLD  # nats
 DEFAULT_SWEEP_GRID: Tuple[float, ...] = (0.0, 0.5, 1.0)
 DEFAULT_MAX_SWEEP_COMBINATIONS = 512
+# Q8_0 block storage ratio vs FP16: 34 bytes per 32-element block vs 64 bytes in FP16.
+Q8_0_VRAM_RATIO = 34.0 / 64.0  # 0.53125
 
 # Built-in +α multi-LoRA stacking benchmark suite profiles for RX 7800 XT strata-mix.
 # Each adapter entry is (filename, scale, estimated_vram_mib).
@@ -69,6 +71,16 @@ STACK_BENCH_PROFILES: Dict[str, Dict[str, object]] = {
         "adapters": (
             ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0, 240.0),
             ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+        ),
+    },
+    "ja_lite_omp_antislop": {
+        "description": "Japanese-Fix Lite + omp-v3 + AntiSlop v2 + STEM RFT + CoT-Compress compact 5-LoRA stack (~109 MiB FP16 / ~58 MiB Q8_0)",
+        "adapters": (
+            ("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+            ("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0, 26.0),
+            ("qwen4_stem_rft_v4.gguf", 0.5, 1.0),
+            ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
         ),
     },
     "ja_fix_omp_swiftfly_stem": {
@@ -104,8 +116,8 @@ STACK_BENCH_PROFILES: Dict[str, Dict[str, object]] = {
     },
     "alpha-compounding-1000x": {
         "description": (
-            "1000x compounding full 7-LoRA stack with orthogonalized projection, "
-            "Q8_0 adapter storage, and fused multi-LoRA kernel dispatch"
+            "Full 7-LoRA stack with orthogonalized projection, "
+            "native Q8_0 adapter storage, and fused multi-LoRA kernel dispatch"
         ),
         "adapters": (
             ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0, 128.0),
@@ -1233,12 +1245,73 @@ def _pareto_result_to_dict(pareto: ParetoFrontierResult) -> Dict[str, object]:
     }
 
 
+def _format_q8_savings_cell(entry: Mapping[str, object]) -> str:
+    """Format native Q8_0 VRAM savings (MiB) for a benchmark case."""
+    budget = entry.get("budget")
+    metrics = entry.get("metrics")
+    lora_mib: Optional[float] = None
+    if isinstance(metrics, Mapping) and metrics.get("lora_vram_mib") is not None:
+        lora_mib = float(metrics["lora_vram_mib"])  # type: ignore[arg-type]
+    elif isinstance(budget, Mapping) and budget.get("lora_vram_mib") is not None:
+        lora_mib = float(budget["lora_vram_mib"])  # type: ignore[arg-type]
+    else:
+        loras = entry.get("loras") or []
+        if isinstance(loras, Sequence) and loras:
+            vram_vals = [
+                float(item["vram_mib"])  # type: ignore[arg-type]
+                for item in loras
+                if isinstance(item, Mapping) and item.get("vram_mib") is not None
+            ]
+            if vram_vals:
+                lora_mib = sum(vram_vals)
+
+    if lora_mib is None or lora_mib <= 0.0:
+        return "0.0"
+
+    ps = entry.get("profile_settings")
+    env_ov = entry.get("env_overrides")
+    is_q8_active = (
+        isinstance(ps, Mapping) and str(ps.get("quantization", "")).upper() == "Q8_0"
+    ) or (
+        isinstance(env_ov, Mapping) and str(env_ov.get("STRATA_LORA_Q8_0", "")) == "1"
+    )
+    if is_q8_active:
+        fp16_equiv = lora_mib / Q8_0_VRAM_RATIO
+        saved = fp16_equiv - lora_mib
+        return f"-{saved:.1f} (active)"
+    saved = lora_mib * (1.0 - Q8_0_VRAM_RATIO)
+    return f"-{saved:.1f} (proj.)"
+
+
+def _format_zero_ssd_cell(entry: Mapping[str, object]) -> str:
+    """Format 0-SSD invariant status from measured swap deltas or env enforcement."""
+    metrics = entry.get("metrics")
+    if isinstance(metrics, Mapping):
+        pin = metrics.get("pswpin_delta")
+        pout = metrics.get("pswpout_delta")
+        if pin is not None and pout is not None:
+            pin_i = int(pin)  # type: ignore[arg-type]
+            pout_i = int(pout)  # type: ignore[arg-type]
+            if pin_i == 0 and pout_i == 0:
+                return "PASS (0/0)"
+            return f"WARN ({pin_i}/{pout_i})"
+    unset_vars = entry.get("unset_env") or []
+    env_ov = entry.get("env_overrides") or {}
+    if (
+        isinstance(unset_vars, Sequence)
+        and "STRATA_DRIVE_TEMP" in unset_vars
+        and (not isinstance(env_ov, Mapping) or "STRATA_DRIVE_TEMP" not in env_ov)
+    ):
+        return "ENFORCED"
+    return "N/A"
+
+
 def render_compounding_report(
     report: Mapping[str, object],
     *,
     pareto: Optional[ParetoFrontierResult] = None,
 ) -> str:
-    """Render a 1000x compounding Markdown report highlighting throughput, VRAM headroom, and ΔKLD."""
+    """Render a grounded multi-LoRA Markdown report highlighting tok/s, peak VRAM, Q8_0 savings, ΔKLD, and 0-SSD status."""
     meta = report.get("meta", {})
     assert isinstance(meta, Mapping)
     cases = report.get("cases", [])
@@ -1249,7 +1322,7 @@ def render_compounding_report(
     kld_limit = float(meta.get("kld_warn_threshold", DEFAULT_MAX_KLD))  # type: ignore[arg-type]
 
     lines: List[str] = [
-        "# RX 7800 XT 1000x Compounding LoRA Benchmark Report",
+        "# RX 7800 XT Multi-LoRA Stack Benchmark Report",
         "",
         (
             f"- **OS Profile**: `{meta.get('os_profile')}` "
@@ -1263,25 +1336,25 @@ def render_compounding_report(
         "- **Hard Invariants**: `0-SSD (unset STRATA_DRIVE_TEMP)`, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`",
     ]
 
-    # Surface compounding stack settings if present in any case
+    # Surface stack profile settings if present in any case
     for entry in cases:
         if not isinstance(entry, Mapping):
             continue
         ps = entry.get("profile_settings")
         if isinstance(ps, Mapping) and ps:
             settings_desc = ", ".join(f"`{k}={v}`" for k, v in ps.items())
-            lines.append(f"- **Compounding Stack (`{entry.get('name')}`)**: {settings_desc}")
+            lines.append(f"- **Stack Profile (`{entry.get('name')}`)**: {settings_desc}")
 
     lines.extend(
         [
             "",
-            "## Throughput, VRAM Headroom & ΔKLD Summary",
+            "## Measured Throughput, Peak VRAM, Q8_0 Savings, ΔKLD & 0-SSD Summary",
             "",
             (
                 "| Case | Adapters | PP tok/s (Δ%) | TG tok/s (Δ%) | "
-                "Peak VRAM (MiB) | VRAM Headroom (MiB) | Margin | ΔKLD (nats) | KLD Status |"
+                "Peak VRAM (MiB) | VRAM Headroom (MiB) | Q8_0 Savings (MiB) | Margin | ΔKLD (nats) | KLD Status | 0-SSD |"
             ),
-            "|---|---:|---:|---:|---:|---:|:---:|---:|:---:|",
+            "|---|---:|---:|---:|---:|---:|---:|:---:|---:|:---:|:---:|",
         ]
     )
 
@@ -1326,6 +1399,9 @@ def render_compounding_report(
             headroom_cell = "-"
             margin_cell = "N/A"
 
+        q8_savings_cell = _format_q8_savings_cell(entry)
+        zero_ssd_cell = _format_zero_ssd_cell(entry)
+
         lc = entry.get("logits_comparison")
         if isinstance(lc, Mapping) and lc.get("kld") is not None:
             kld_val = float(lc["kld"])  # type: ignore[arg-type]
@@ -1340,7 +1416,8 @@ def render_compounding_report(
 
         lines.append(
             f"| `{name}` | {adapter_cnt} | {pp_cell} | {tg_cell} | "
-            f"{peak_cell} | {headroom_cell} | {margin_cell} | {kld_cell} | {kld_status} |"
+            f"{peak_cell} | {headroom_cell} | {q8_savings_cell} | {margin_cell} | "
+            f"{kld_cell} | {kld_status} | {zero_ssd_cell} |"
         )
 
     pareto_dict: Optional[Mapping[str, object]] = None
@@ -1424,15 +1501,15 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
             f"`n_gen={meta.get('n_gen')}`, `dry_run={meta.get('dry_run')}`"
         ),
         (
-            "- **Invariants**: `unset STRATA_DRIVE_TEMP`, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`"
+            "- **Invariants**: `0-SSD (unset STRATA_DRIVE_TEMP)`, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`"
         ),
         "",
         (
-            "| Case | LoRAs | Est. Peak VRAM (MiB) | Fits | "
+            "| Case | LoRAs | Est. Peak VRAM (MiB) | Q8_0 Savings (MiB) | Fits | "
             "PP tok/s (Δ%) | TG tok/s (Δ%) | Peak VRAM MiB (Δ%) | "
-            "MTP Accept (Δ%) | ΔKLD | Top-1 | Max |Δlogit| |"
+            "MTP Accept (Δ%) | ΔKLD | Top-1 | Max |Δlogit| | 0-SSD |"
         ),
-        "|---|---|---:|:---:|---:|---:|---:|---:|---:|:---:|---:|",
+        "|---|---|---:|---:|:---:|---:|---:|---:|---:|---:|:---:|---:|:---:|",
     ]
 
     for entry in cases:
@@ -1488,10 +1565,12 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
             top1_cell = "-"
             max_diff_cell = "-"
 
+        q8_savings_cell = _format_q8_savings_cell(entry)
+        zero_ssd_cell = _format_zero_ssd_cell(entry)
         lines.append(
-            f"| `{name}` | `{lora_desc}` | {est_peak} | {fits} | "
+            f"| `{name}` | `{lora_desc}` | {est_peak} | {q8_savings_cell} | {fits} | "
             f"{pp_cell} | {tg_cell} | {vram_cell} | {mtp_cell} | "
-            f"{kld_cell} | {top1_cell} | {max_diff_cell} |"
+            f"{kld_cell} | {top1_cell} | {max_diff_cell} | {zero_ssd_cell} |"
         )
 
     has_interference = any(
@@ -1840,7 +1919,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--compounding-report",
         action="store_true",
-        help="Render Markdown output using render_compounding_report() (throughput, VRAM headroom, ΔKLD).",
+        help="Render Markdown output using render_compounding_report() (tok/s, peak VRAM, Q8_0 savings, ΔKLD, 0-SSD status).",
     )
     parser.add_argument(
         "--os-profile",

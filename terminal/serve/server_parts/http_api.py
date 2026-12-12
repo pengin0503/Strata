@@ -986,9 +986,17 @@ def handle_post_lora_scale(engine, payload) -> tuple[int, dict]:
 
 def handle_get_lora_telemetry(engine) -> tuple[int, dict]:
     """Handle ``GET /v1/loras/telemetry`` for the active engine."""
-    from serve.server_parts.engines import engine_lora_telemetry
+    from serve.server_parts.engines import (
+        _compute_lora_telemetry_metrics,
+        engine_lora_telemetry,
+    )
 
-    return 200, engine_lora_telemetry(engine)
+    telemetry = dict(engine_lora_telemetry(engine))
+    if "lora_vram_mib" not in telemetry or "interference_risk" not in telemetry:
+        metrics = _compute_lora_telemetry_metrics(telemetry.get("loras"))
+        for key, value in metrics.items():
+            telemetry.setdefault(key, value)
+    return 200, telemetry
 
 
 def handle_post_lora_route(engine, payload) -> tuple[int, dict]:

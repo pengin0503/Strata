@@ -21,10 +21,9 @@ Subcommands:
       and recommend ``--out-dtype q8_0`` or ``--method orthogonal`` when beneficial.
 
   scorecard [<lora1[@scale]> ...] [--preset <name>] [--os ...] [--ctx ...] [--kv ...] [--json|--markdown]
-      Compute the Multiplicative Growth Scorecard
-      (capability_coverage * orthogonality_gain * vram_compression * kernel_fusion_gain * mtp_synergy)
-      showing how the combined stack and optimizations compound to >1000x over a single
-      unoptimized adapter.
+      Compute the LoRA Stack Scorecard emphasizing real computed/measured metrics
+      (FP16 vs native Q8_0 VRAM savings, VRAM headroom MiB, cosine interference risk,
+      ΔKLD invariance gate, and kernel launch reduction) with backward-compatible JSON schema.
 """
 
 from __future__ import annotations
@@ -193,6 +192,40 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "capability_gain": 1.15,
         "description_ja": "コーディング・エージェント対話（Pi）向け特化 LoRA",
     },
+    "japanese_fix_lite": {
+        "display_name": "Japanese-Fix Lite",
+        "repo": "OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA",
+        "hf_url": "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA",
+        "hf_file_path": "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf",
+        "filename": "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf",
+        "recommended_scale": 1.0,
+        "scale_bounds": (0.75, 1.0),
+        "priority_weight": 1.5,
+        "estimated_vram_mib": 32,
+        "estimated_q8_vram_mib": round(32 * Q8_0_VRAM_RATIO, 2),
+        "target_layers": "all-40L dense-trunk (lightweight JA fix)",
+        "overlap_tags": ("ja_base", "dense_trunk"),
+        "capability_domain": "japanese_quality",
+        "capability_gain": 1.2,
+        "description_ja": "省 VRAM・軽量版の日本語出力補正 Fix LoRA（約 32 MiB FP16）",
+    },
+    "antislop_v2": {
+        "display_name": "AntiSlop v2",
+        "repo": "Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA",
+        "hf_url": "https://huggingface.co/Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA",
+        "hf_file_path": "Qwen4-35B-A3B-AntiSlop-v2.gguf",
+        "filename": "Qwen4-35B-A3B-AntiSlop-v2.gguf",
+        "recommended_scale": 1.0,
+        "scale_bounds": (0.5, 1.0),
+        "priority_weight": 1.05,
+        "estimated_vram_mib": 26,
+        "estimated_q8_vram_mib": round(26 * Q8_0_VRAM_RATIO, 2),
+        "target_layers": "dense-trunk (style / anti-slop suppression)",
+        "overlap_tags": ("dense_trunk", "style_antislop"),
+        "capability_domain": "antislop_style",
+        "capability_gain": 1.1,
+        "description_ja": "定型表現・冗長なクリシェ（Slop）を抑制する AntiSlop v2 LoRA（約 26 MiB FP16）",
+    },
 }
 
 RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
@@ -201,6 +234,12 @@ RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
         "name_ja": "日本語Fix + omp-v3 基本セット",
         "description_ja": "日本語出力補正と推論・指示追従強化を両立する標準 2 段構成",
         "adapters": ("japanese_fix", "omp_v3"),
+    },
+    {
+        "id": "ja_lite_omp_antislop",
+        "name_ja": "日本語Fix Lite + omp-v3 + AntiSlop v2 + STEM/CoT圧縮 省VRAMセット",
+        "description_ja": "軽量版日本語 Fix・omp-v3・AntiSlop v2・STEM RFT・CoT 圧縮の省 VRAM 5 段構成（~109 MiB FP16 / ~58 MiB Q8_0）",
+        "adapters": ("japanese_fix_lite", "omp_v3", "antislop_v2", "stem_rft_v4", "cot_compress_rft"),
     },
     {
         "id": "ja_omp_stem",
@@ -222,8 +261,8 @@ RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
     },
     {
         "id": "full_alpha_all",
-        "name_ja": "全 7 種フルスタック（参考上限）",
-        "description_ja": "カタログ全 7 アダプタ同時積載時の VRAM 上限確認用（Linux 推奨）",
+        "name_ja": "全 9 種フルスタック（参考上限）",
+        "description_ja": "カタログ全 9 アダプタ同時積載時の VRAM 上限確認用（Linux 推奨）",
         "adapters": tuple(LORA_ALPHA_CATALOG.keys()),
     },
 )
@@ -309,6 +348,8 @@ LAYER_TARGET_SPECS: Dict[str, Tuple[str, str, int, int, int]] = {
     "ffn_gate_shexp.weight": ("sh_gate", "all", D_MODEL, I_SHARED, 0),
     "ffn_up_shexp.weight": ("sh_up", "all", D_MODEL, I_SHARED, 0),
     "ffn_down_shexp.weight": ("sh_down", "all", I_SHARED, D_MODEL, 0),
+    "ffn_gate_exps.weight": ("moe_gate", "all", D_MODEL, I_MOE, N_EXP),
+    "ffn_up_exps.weight": ("moe_up", "all", D_MODEL, I_MOE, N_EXP),
     "ffn_down_exps.weight": ("moe_down", "all", I_MOE, D_MODEL, N_EXP),
 }
 
@@ -1072,7 +1113,7 @@ def list_alpha_presets(
 
 
 # ---------------------------------------------------------------------------
-# Automated Scale Optimization & 1000x Multiplicative Growth Scorecard
+# Automated Scale Optimization & Grounded Stack Scorecard
 # ---------------------------------------------------------------------------
 
 _PRESETS_BY_ID: Dict[str, Dict[str, Any]] = {s["id"]: s for s in RECOMMENDED_ALPHA_STACKS}
@@ -1547,7 +1588,7 @@ def compute_scorecard(
     enable_fusion: bool = True,
     enable_mtp: bool = True,
 ) -> Dict[str, Any]:
-    """Compute the 1000x Multiplicative Growth Scorecard over a single unoptimized adapter."""
+    """Compute the LoRA stack scorecard with grounded VRAM/interference/launch metrics and backward-compatible JSON keys."""
     if not specs and not preset:
         preset = "full_alpha_all"
 
@@ -1635,6 +1676,46 @@ def compute_scorecard(
         * mtp_synergy
     )
 
+    loras_fp16_mib = float(b["loras_fp16_mib"])
+    loras_q8_mib = float(b["loras_q8_mib"])
+    vram_saved_q8_mib = float(b["vram_saved_q8_mib"])
+    vram_saved_q8_pct = round((vram_saved_q8_mib / loras_fp16_mib * 100.0), 2) if loras_fp16_mib > 0.0 else 0.0
+    max_interf = float(obj["max_pairwise_interference"])
+    high_interf_pairs = int(opt["recommendations"]["method_orthogonal"]["high_interference_pair_count"])
+    if max_interf >= 0.45:
+        interference_risk = "HIGH"
+    elif max_interf >= 0.25:
+        interference_risk = "MODERATE"
+    else:
+        interference_risk = "LOW"
+    fused_qkv_gate_layers = sum(int(e["fused_qkv_gate_count"]) for e in entries)
+    merged_passes = 1 if n > 0 else 0
+    kernel_launch_reduction_pct = round(((n - merged_passes) / float(n) * 100.0), 1) if n > 1 else 0.0
+
+    grounded_metrics = {
+        "vram_fp16_mib": round(loras_fp16_mib, 3),
+        "vram_q8_mib": round(loras_q8_mib, 3),
+        "vram_saved_q8_mib": round(vram_saved_q8_mib, 3),
+        "vram_saved_q8_pct": vram_saved_q8_pct,
+        "headroom_fp16_mib": b["headroom_fp16_mib"],
+        "headroom_q8_mib": b["headroom_q8_mib"],
+        "effective_budget_mib": b["effective_budget_mib"],
+        "os_safe_cap_mib": b["os_safe_cap_mib"],
+        "fits_with_margin_fp16": b["fits_with_margin"],
+        "fits_with_margin_q8": b["fits_with_margin_q8"],
+        "max_pairwise_interference": round(max_interf, 4),
+        "mean_pairwise_interference": round(mean_interf, 4),
+        "high_interference_pair_count": high_interf_pairs,
+        "interference_risk": interference_risk,
+        "orthogonal_recommended": bool(opt["recommendations"]["method_orthogonal"]["recommended"]),
+        "kld_gate_nats": 0.15,
+        "zero_ssd_invariant": True,
+        "unmerged_adapter_passes": n,
+        "merged_adapter_passes": merged_passes,
+        "kernel_launch_reduction_pct": kernel_launch_reduction_pct,
+        "fused_qkv_gate_layers": fused_qkv_gate_layers,
+    }
+
     return {
         "target_model": MODEL_TARGET,
         "preset": opt["preset"],
@@ -1687,6 +1768,7 @@ def compute_scorecard(
                 "description": "MTP speculative decode speedup + CoT compression token efficiency",
             },
         },
+        "grounded_metrics": grounded_metrics,
         "vram_budget": b,
         "adapters": opt["adapters"],
     }
@@ -1886,53 +1968,98 @@ def format_optimize_text(opt: Dict[str, Any]) -> str:
 def format_scorecard_markdown(sc: Dict[str, Any]) -> str:
     f = sc["factors"]
     b = sc["vram_budget"]
+    gm = sc.get("grounded_metrics") or {}
     preset_label = sc["preset"] or f"custom ({sc['adapter_count']} adapters)"
-    verdict = "PASS (>1000x)" if sc["exceeds_1000x"] else f"INDEX {sc['compound_index']:.2f}x"
+    opts = sc.get("optimizations_enabled") or {}
+
+    loras_fp16 = float(gm.get("vram_fp16_mib", b.get("loras_fp16_mib", 0.0)))
+    loras_q8 = float(gm.get("vram_q8_mib", b.get("loras_q8_mib", 0.0)))
+    saved_q8 = float(gm.get("vram_saved_q8_mib", b.get("vram_saved_q8_mib", 0.0)))
+    saved_q8_pct = float(
+        gm.get(
+            "vram_saved_q8_pct",
+            (saved_q8 / loras_fp16 * 100.0) if loras_fp16 > 0.0 else 0.0,
+        )
+    )
+    headroom_fp16 = float(gm.get("headroom_fp16_mib", b.get("headroom_fp16_mib", 0.0)))
+    headroom_q8 = float(gm.get("headroom_q8_mib", b.get("headroom_q8_mib", 0.0)))
+    fits_fp16 = bool(gm.get("fits_with_margin_fp16", b.get("fits_with_margin", False)))
+    fits_q8 = bool(gm.get("fits_with_margin_q8", b.get("fits_with_margin_q8", False)))
+    max_interf = float(gm.get("max_pairwise_interference", f["orthogonality_gain"]["mean_pairwise_interference"]))
+    mean_interf = float(gm.get("mean_pairwise_interference", f["orthogonality_gain"]["mean_pairwise_interference"]))
+    high_pairs = int(gm.get("high_interference_pair_count", 0))
+    interf_risk = str(gm.get("interference_risk", "LOW"))
+    ortho_rec = bool(gm.get("orthogonal_recommended", False))
+    kld_gate = float(gm.get("kld_gate_nats", 0.15))
+    n_adapters = int(gm.get("unmerged_adapter_passes", sc["adapter_count"]))
+    merged_passes = int(gm.get("merged_adapter_passes", 1 if n_adapters > 0 else 0))
+    launch_red_pct = float(gm.get("kernel_launch_reduction_pct", 0.0))
+    fused_layers = int(gm.get("fused_qkv_gate_layers", 0))
+
+    if fits_fp16:
+        vram_status = "PASS (FP16 fits 512 MiB margin)"
+    elif fits_q8:
+        vram_status = "PASS WITH Q8_0 (fits 512 MiB margin after --out-dtype q8_0)"
+    else:
+        vram_status = "OVER BUDGET (reduce ctx/KV or prune adapters)"
+
     lines: List[str] = []
-    lines.append(f"# strata-mix 1000x Multiplicative Growth Scorecard ({preset_label})")
+    lines.append(f"# strata-mix LoRA Stack Scorecard ({preset_label})")
     lines.append("")
     lines.append(
         f"- **Target**: `{sc['target_model']}` | **OS**: `{sc['os_profile']}` "
-        f"(cap `{b['os_safe_cap_mib']} MiB`, margin `{b['safety_margin_mib']} MiB`) | "
+        f"(cap `{b['os_safe_cap_mib']} MiB`, margin `{b['safety_margin_mib']} MiB`, "
+        f"effective `{b['effective_budget_mib']} MiB`) | "
         f"**Context**: `{sc['ctx']}` (`{sc['kv_format']}`)"
     )
     lines.append(
-        f"- **Compound Effective Index**: **`{sc['compound_index']:,.2f}x`** "
-        f"over single unoptimized adapter (`{sc['baseline_index']:.1f}x`) — **{verdict}**"
+        f"- **Stack**: `{n_adapters}` adapter(s) | **VRAM Margin Status**: **{vram_status}** | "
+        f"**0-SSD Invariant**: `unset STRATA_DRIVE_TEMP`"
     )
     lines.append("")
-    lines.append("| Factor | Multiplier | Breakdown |")
-    lines.append("| --- | ---: | --- |")
+    lines.append("## Computed & Measured Metrics")
+    lines.append("")
+    lines.append("| Metric | Value | Gate / Detail |")
+    lines.append("| --- | --- | --- |")
+    lines.append(
+        f"| **FP16 vs Native Q8_0 VRAM** | `{loras_fp16:.2f} MiB -> {loras_q8:.2f} MiB` | "
+        f"Saves `{saved_q8:.2f} MiB` (`-{saved_q8_pct:.1f}%`) with native Q8_0 storage |"
+    )
+    lines.append(
+        f"| **VRAM Headroom (512 MiB margin)** | FP16 `{headroom_fp16:+.2f} MiB` / Q8_0 `{headroom_q8:+.2f} MiB` | "
+        f"vs `{b['effective_budget_mib']} MiB` effective budget (`{b['os_safe_cap_mib']} MiB` cap) |"
+    )
+    lines.append(
+        f"| **Cosine Interference Risk** | **{interf_risk}** (`max={max_interf:.2f}`, `mean={mean_interf:.2f}`) | "
+        f"`{high_pairs}` high-overlap pair(s); `--method orthogonal`: "
+        f"`{'recommended' if ortho_rec else 'optional'}` |"
+    )
+    lines.append(
+        f"| **ΔKLD Invariance Gate** | `<= {kld_gate:.3f} nats` | "
+        f"Verify on RX 7800 XT via `bench_mix_lora.py --dump-logits` (`STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`) |"
+    )
+    fused_note = f"; fused `attn_qkv_gate` shared-A on `{fused_layers}` layers" if fused_layers > 0 else ""
+    lines.append(
+        f"| **Kernel Launch Reduction** | `{n_adapters} -> {merged_passes}` pass(es) (`-{launch_red_pct:.1f}%`) | "
+        f"Offline merge + fused epilogue / HIP Graph (`enabled={bool(opts.get('kernel_fusion', True))}`){fused_note} |"
+    )
+    lines.append("")
+    lines.append("## Stack Configuration Summary")
+    lines.append("")
     cc = f["capability_coverage"]
-    lines.append(
-        f"| `capability_coverage` | **{cc['value']:.2f}x** | "
-        f"{cc['domain_count']} domains, composition synergy {cc['composition_synergy']:.2f}x |"
-    )
     og = f["orthogonality_gain"]
-    lines.append(
-        f"| `orthogonality_gain` | **{og['value']:.2f}x** | "
-        f"{og['mode']} (mean interference {og['mean_pairwise_interference']:.2f}) |"
-    )
     vc = f["vram_compression"]
     lines.append(
-        f"| `vram_compression` | **{vc['value']:.2f}x** | "
-        f"Q8_0 {vc['q8_0_factor']:.2f}x × shared-A {vc['shared_a_factor']:.2f}x × "
-        f"KV {vc['kv_factor']:.2f}x × sparse-RFT {vc['sparse_rft_factor']:.2f}x |"
-    )
-    kf = f["kernel_fusion_gain"]
-    lines.append(
-        f"| `kernel_fusion_gain` | **{kf['value']:.2f}x** | "
-        f"HIP Graph {kf['hip_graph_factor']:.2f}x × fused epilogue {kf['fused_epilogue_factor']:.2f}x × "
-        f"0-SSD {kf['zero_ssd_factor']:.2f}x |"
-    )
-    ms = f["mtp_synergy"]
-    lines.append(
-        f"| `mtp_synergy` | **{ms['value']:.2f}x** | "
-        f"MTP decode {ms['mtp_decode_factor']:.2f}x × CoT compress {ms['cot_token_factor']:.2f}x |"
+        f"- **Active Domains ({cc['domain_count']})**: "
+        + (", ".join(f"`{d}`" for d in cc["active_domains"]) if cc["active_domains"] else "(none)")
     )
     lines.append(
-        f"| **Compound Total** | **`{sc['compound_index']:,.2f}x`** | "
-        f"`{cc['value']:.2f} × {og['value']:.2f} × {vc['value']:.2f} × {kf['value']:.2f} × {ms['value']:.2f}` |"
+        f"- **Storage & Compression Ratios**: Q8_0 `{vc['q8_0_factor']:.2f}x`, "
+        f"KV `{sc['kv_format']}` `{vc['kv_factor']:.2f}x`, "
+        f"shared-A `{vc['shared_a_factor']:.2f}x`"
+    )
+    lines.append(
+        f"- **Orthogonality Mode**: `{og['mode']}` | **MTP Enabled**: `{bool(opts.get('mtp', True))}`"
     )
     return "\n".join(lines)
 
@@ -2018,7 +2145,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_score = sub.add_parser(
         "scorecard",
-        help="Compute the 1000x Multiplicative Growth Scorecard (JSON or Markdown).",
+        help="Compute the LoRA Stack Scorecard with grounded VRAM/interference/launch metrics (JSON or Markdown).",
     )
     p_score.add_argument("loras", nargs="*", metavar="lora[@scale]", help="Optional LoRA paths with @scale")
     p_score.add_argument(

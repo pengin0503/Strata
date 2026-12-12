@@ -114,7 +114,7 @@ class MixLoraToolTests(unittest.TestCase):
             ("output.weight.lora_b", [16, 248320], 1),
             # Unsupported / skipped tensors
             ("token_embd.weight.lora_a", [2048, 16], 1),
-            ("blk.0.ffn_gate_exps.weight.lora_a", [2048, 4, 256], 1),
+            ("blk.0.ffn_gate_inp.weight.lora_a", [2048, 4], 1),
             ("blk.40.attn_q.weight.lora_a", [2048, 8], 1),
             ("rope_freqs.weight", [64], 0),
         ]
@@ -172,7 +172,7 @@ class MixLoraToolTests(unittest.TestCase):
             set(info["skipped_tensors"]),
             {
                 "token_embd.weight.lora_a",
-                "blk.0.ffn_gate_exps.weight.lora_a",
+                "blk.0.ffn_gate_inp.weight.lora_a",
                 "blk.40.attn_q.weight.lora_a",
                 "rope_freqs.weight",
             },
@@ -214,6 +214,32 @@ class MixLoraToolTests(unittest.TestCase):
         expected_bytes = (512 + 2048) * 2 * 256 * 2  # 2,621,440 bytes = 2.5 MiB
         self.assertEqual(info["vram_fp16_bytes"], expected_bytes)
         self.assertAlmostEqual(info["vram_fp16_mib"], 2.5, places=4)
+
+    def test_inspect_gguf_moe_gate_and_up_exps(self) -> None:
+        gguf_path = self.tmp_dir / "adapter_moe_gate_up.gguf"
+        tensors = [
+            # 3D MoE gate expert LoRA: (2048 -> 512, n_exp=256, rank=4, F16=1)
+            ("blk.0.ffn_gate_exps.weight.lora_a", [2048, 4, 256], 1),
+            ("blk.0.ffn_gate_exps.weight.lora_b", [4, 512, 256], 1),
+            # 3D MoE up expert LoRA: (2048 -> 512, n_exp=256, rank=4, F16=1)
+            ("blk.3.ffn_up_exps.weight.lora_a", [2048, 4, 256], 1),
+            ("blk.3.ffn_up_exps.weight.lora_b", [4, 512, 256], 1),
+        ]
+        kv = [("adapter.lora.alpha", 6, 8.0)]
+        write_synthetic_gguf(gguf_path, version=3, kv_entries=kv, tensors=tensors)
+        info = tool.inspect_lora(str(gguf_path))
+
+        self.assertTrue(info["compatible"])
+        self.assertEqual(info["supported_pair_count"], 2)
+        self.assertEqual(info["effective_pair_count"], 2)
+        self.assertEqual(info["skipped_tensor_count"], 0)
+        self.assertEqual(info["slot_counts"], {"moe_gate": 1, "moe_up": 1})
+        self.assertEqual(info["layers_hit"]["gdn"], [0])
+        self.assertEqual(info["layers_hit"]["qsa"], [3])
+        # Each pair: (2048 + 512) * 4 * 256 * 2 = 5,242,880 bytes = 5.0 MiB -> total 10.0 MiB
+        expected_bytes = 2 * (2048 + 512) * 4 * 256 * 2
+        self.assertEqual(info["vram_fp16_bytes"], expected_bytes)
+        self.assertAlmostEqual(info["vram_fp16_mib"], 10.0, places=4)
 
     def test_inspect_lhl_v1(self) -> None:
         lhl_path = self.tmp_dir / "multilingual_fix.lhl"
@@ -438,6 +464,20 @@ class MixLoraToolTests(unittest.TestCase):
                 "AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
                 "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
             ),
+            "japanese_fix_lite": (
+                "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf",
+                32,
+                1.0,
+                "OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA",
+                "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Japanese-Fix-LoRA",
+            ),
+            "antislop_v2": (
+                "Qwen4-35B-A3B-AntiSlop-v2.gguf",
+                26,
+                1.0,
+                "Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA",
+                "https://huggingface.co/Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA",
+            ),
         }
         self.assertEqual(set(tool.LORA_ALPHA_CATALOG.keys()), set(expected_entries.keys()))
         for key, (filename, vram_mib, scale, repo, hf_url) in expected_entries.items():
@@ -461,9 +501,10 @@ class MixLoraToolTests(unittest.TestCase):
             presets["os_safe_caps_mib"],
             {"win11-wddm": 14848, "linux-display": 15360, "linux-headless": 15872},
         )
-        self.assertEqual(len(presets["catalog"]), 7)
+        self.assertEqual(len(presets["catalog"]), 9)
         stacks_by_id = {s["id"]: s for s in presets["recommended_stacks"]}
         self.assertIn("ja_omp_v3", stacks_by_id)
+        self.assertIn("ja_lite_omp_antislop", stacks_by_id)
         self.assertIn("full_alpha_all", stacks_by_id)
 
         ja_omp = stacks_by_id["ja_omp_v3"]
@@ -472,8 +513,18 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertTrue(ja_omp["os_budgets"]["linux-display"]["fits_with_margin"])
         self.assertTrue(ja_omp["os_budgets"]["linux-headless"]["fits_with_margin"])
 
+        ja_lite = stacks_by_id["ja_lite_omp_antislop"]
+        self.assertEqual(ja_lite["loras_total_mib"], 109)
+        self.assertEqual(
+            [a["id"] for a in ja_lite["adapters"]],
+            ["japanese_fix_lite", "omp_v3", "antislop_v2", "stem_rft_v4", "cot_compress_rft"],
+        )
+        self.assertTrue(ja_lite["os_budgets"]["win11-wddm"]["fits_with_margin"])
+        self.assertTrue(ja_lite["os_budgets"]["linux-display"]["fits_with_margin"])
+        self.assertTrue(ja_lite["os_budgets"]["linux-headless"]["fits_with_margin"])
+
         full_all = stacks_by_id["full_alpha_all"]
-        self.assertEqual(full_all["loras_total_mib"], 520)
+        self.assertEqual(full_all["loras_total_mib"], 578)
         self.assertFalse(full_all["os_budgets"]["win11-wddm"]["fits_with_margin"])
         self.assertTrue(full_all["os_budgets"]["win11-wddm"]["fits_hard_cap"])
         self.assertTrue(full_all["os_budgets"]["linux-display"]["fits_with_margin"])
@@ -490,7 +541,7 @@ class MixLoraToolTests(unittest.TestCase):
         data = json.loads(proc_json.stdout)
         self.assertEqual(data["ctx"], 65536)
         self.assertEqual(data["kv_format"], "int8")
-        self.assertEqual(len(data["catalog"]), 7)
+        self.assertEqual(len(data["catalog"]), 9)
         self.assertGreaterEqual(len(data["recommended_stacks"]), 3)
 
         proc_txt = subprocess.run(
@@ -518,7 +569,7 @@ class MixLoraToolTests(unittest.TestCase):
         opt_win = tool.optimize_loras(preset="full_alpha_all", os_profile="win11-wddm", ctx=32768, kv="auto")
         self.assertEqual(opt_win["os_profile"], "win11-wddm")
         self.assertEqual(opt_win["preset"], "full_alpha_all")
-        self.assertEqual(len(opt_win["optimal_scales"]), 7)
+        self.assertEqual(len(opt_win["optimal_scales"]), 9)
         self.assertGreater(opt_win["objective"]["after"], opt_win["objective"]["before"])
 
         b_win = opt_win["vram_budget"]
@@ -672,21 +723,31 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertTrue(sc_data["exceeds_1000x"])
         self.assertGreater(sc_data["compound_index"], 1000.0)
 
-        # CLI scorecard --markdown
+        # Verify grounded_metrics are populated alongside backward-compatible JSON keys
+        self.assertIn("grounded_metrics", sc_data)
+        gm = sc_data["grounded_metrics"]
+        self.assertAlmostEqual(gm["vram_fp16_mib"], 578.0, places=2)
+        self.assertGreater(gm["vram_saved_q8_mib"], 250.0)
+        self.assertEqual(gm["unmerged_adapter_passes"], 9)
+        self.assertEqual(gm["merged_adapter_passes"], 1)
+        self.assertGreater(gm["kernel_launch_reduction_pct"], 80.0)
+
+        # CLI scorecard --markdown (grounded metrics, no synthetic 1000x+ claims)
         proc_sc_md = subprocess.run(
-            [sys.executable, str(SCRIPT_PATH), "scorecard", "--preset", "full_alpha_all", "--markdown"],
+            [sys.executable, str(SCRIPT_PATH), "scorecard", "--preset", "ja_lite_omp_antislop", "--markdown"],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(proc_sc_md.returncode, 0, msg=proc_sc_md.stderr)
-        self.assertIn("# strata-mix 1000x Multiplicative Growth Scorecard", proc_sc_md.stdout)
-        self.assertIn("| `capability_coverage` |", proc_sc_md.stdout)
-        self.assertIn("| `orthogonality_gain` |", proc_sc_md.stdout)
-        self.assertIn("| `vram_compression` |", proc_sc_md.stdout)
-        self.assertIn("| `kernel_fusion_gain` |", proc_sc_md.stdout)
-        self.assertIn("| `mtp_synergy` |", proc_sc_md.stdout)
-        self.assertIn("PASS (>1000x)", proc_sc_md.stdout)
+        self.assertIn("# strata-mix LoRA Stack Scorecard (ja_lite_omp_antislop)", proc_sc_md.stdout)
+        self.assertIn("FP16 vs Native Q8_0 VRAM", proc_sc_md.stdout)
+        self.assertIn("VRAM Headroom (512 MiB margin)", proc_sc_md.stdout)
+        self.assertIn("Cosine Interference Risk", proc_sc_md.stdout)
+        self.assertIn("ΔKLD Invariance Gate", proc_sc_md.stdout)
+        self.assertIn("Kernel Launch Reduction", proc_sc_md.stdout)
+        self.assertIn("109.00 MiB", proc_sc_md.stdout)
+        self.assertNotIn("1000x", proc_sc_md.stdout)
 
 
 if __name__ == "__main__":

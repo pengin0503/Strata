@@ -466,7 +466,7 @@ test("buildLoraScaleApiRequest validates index and clamps scale", () => {
   }
 });
 
-test("DESKTOP_LORA_PRESETS includes all 7 frozen LoRA presets with expected metadata", () => {
+test("DESKTOP_LORA_PRESETS includes all 9 frozen LoRA presets with expected metadata", () => {
   const expected = {
     japanese_fix: {
       id: "japanese_fix",
@@ -475,12 +475,26 @@ test("DESKTOP_LORA_PRESETS includes all 7 frozen LoRA presets with expected meta
       scale: 1.0,
       estimatedVramMib: 240,
     },
+    japanese_fix_lite: {
+      id: "japanese_fix_lite",
+      labelJa: "日本語Fix 軽量版 LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf",
+      scale: 1.0,
+      estimatedVramMib: 32,
+    },
     omp_v3: {
       id: "omp_v3",
       labelJa: "omp-v3 LoRA",
       defaultFilename: "Qwen4-35B-A3B-omp-v3-lora-f16.gguf",
       scale: 1.0,
       estimatedVramMib: 48,
+    },
+    antislop_v2: {
+      id: "antislop_v2",
+      labelJa: "AntiSlop v2 LoRA",
+      defaultFilename: "Qwen4-35B-A3B-AntiSlop-v2.gguf",
+      scale: 1.0,
+      estimatedVramMib: 26,
     },
     swiftfly_2_0: {
       id: "swiftfly_2_0",
@@ -531,13 +545,20 @@ test("DESKTOP_LORA_PRESETS includes all 7 frozen LoRA presets with expected meta
   }
 });
 
-test("DESKTOP_LORA_STACK_PRESETS exposes 4 frozen stacks with consistent VRAM sums", () => {
+test("DESKTOP_LORA_STACK_PRESETS exposes 5 frozen stacks with consistent VRAM sums", () => {
   const expectedStacks = [
     {
       id: "ja_fix_plus_omp_v3",
       labelJa: "日本語Fix + omp-v3 おすすめセット",
       estimatedVramMib: 288,
       presetKeys: ["japanese_fix", "omp_v3"],
+    },
+    {
+      id: "ja_lite_omp_antislop",
+      labelJa: "軽量日本語Fix + omp-v3 + AntiSlop + STEM/CoT（省VRAM 5段）",
+      estimatedVramMib: 110,
+      presetKeys: ["japanese_fix_lite", "omp_v3", "antislop_v2", "stem_rft_v4", "cot_compress_rft"],
+      scaleOverrides: { omp_v3: 0.8 },
     },
     {
       id: "ja_fix_omp_swiftfly_stem",
@@ -586,10 +607,15 @@ test("DESKTOP_LORA_STACK_PRESETS exposes 4 frozen stacks with consistent VRAM su
 
     stack.entries.forEach((entry, idx) => {
       assert.equal(Object.isFrozen(entry), true);
-      const preset = DESKTOP_LORA_PRESETS[spec.presetKeys[idx]];
+      const presetKey = spec.presetKeys[idx];
+      const preset = DESKTOP_LORA_PRESETS[presetKey];
+      const expectedScale =
+        spec.scaleOverrides && Object.prototype.hasOwnProperty.call(spec.scaleOverrides, presetKey)
+          ? spec.scaleOverrides[presetKey]
+          : preset.scale;
       assert.deepEqual(entry, {
         path: preset.defaultFilename,
-        scale: preset.scale,
+        scale: expectedScale,
         enabled: true,
         label: preset.labelJa,
         estimatedVramMib: preset.estimatedVramMib,
@@ -606,10 +632,15 @@ test("DESKTOP_LORA_STACK_PRESETS exposes 4 frozen stacks with consistent VRAM su
 
 test("estimateDesktopLorasVramMib filename heuristics match mix_serve_adapter.py rules and precedence", () => {
   const cases = [
-    // japanese-fix / heretic checked BEFORE uncensored-lora
+    // heretic checked BEFORE japanese-fix and uncensored-lora
     ["/models/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 240],
     ["/models/Qwen4-Heretic-Uncensored-LoRA.gguf", 240],
-    ["/models/custom-japanese-fix-uncensored_lora.gguf", 240],
+    // japanese-fix (without heretic) -> 32
+    ["/models/Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 32],
+    ["/models/custom-japanese-fix-uncensored_lora.gguf", 32],
+    // antislop -> 26
+    ["/models/Qwen4-35B-A3B-AntiSlop-v2.gguf", 26],
+    ["/models/custom-antislop.gguf", 26],
     // omp-v3
     ["/models/Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 48],
     // swiftfly
@@ -682,7 +713,7 @@ test("DESKTOP_LORA_TASK_ROUTES exposes frozen route profiles matching TASK_LORA_
   assert.equal(codeReq.body.recommended_method, "orthogonal");
   assert.equal(codeReq.body.scales.pi_lora, 0.8);
   assert.equal(codeReq.body.scales.japanese_fix, 1.0);
-  assert.ok(codeReq.body.loras.length === 7);
+  assert.ok(codeReq.body.loras.length === 8);
 
   // hasImages=true always routes to vision-safe profile
   const visionReq = buildLoraRouteApiRequest("coding", true);
@@ -711,8 +742,8 @@ test("computeDesktopLoraSynergyScore scores VRAM headroom, multiplicative index,
   );
   assert.equal(twoGood.activeCount, 2);
   assert.equal(twoGood.loraVramMib, 288);
-  assert.equal(twoGood.q8_0VramMib, 155.52);
-  assert.equal(twoGood.q8_0SavingsPct, 46);
+  assert.equal(twoGood.q8_0VramMib, 153);
+  assert.equal(twoGood.q8_0SavingsPct, 46.88);
   assert.equal(twoGood.fusedKernelGain, 1.08);
   // (1 + 0.15*1.0) * (1 + 0.15*1.0) * (1 + 0.05*1) = 1.15 * 1.15 * 1.05 = 1.388625 -> 1.3886
   assert.equal(twoGood.multiplicativeSynergyIndex, 1.3886);
@@ -731,6 +762,17 @@ test("computeDesktopLoraSynergyScore scores VRAM headroom, multiplicative index,
   assert.equal(fullStack.recommendedOutDtype, "q8_0");
   assert.ok(fullStack.warnings.length >= 2);
   assert.ok(fullStack.synergyScore < twoGood.synergyScore);
+
+  // Low-VRAM 5-stage stack (ja_lite_omp_antislop) stays at 110 MiB and recommends f16
+  const liteFive = computeDesktopLoraSynergyScore(
+    DESKTOP_LORA_STACK_PRESETS.ja_lite_omp_antislop.entries,
+    "ubuntu_2404_display"
+  );
+  assert.equal(liteFive.activeCount, 5);
+  assert.equal(liteFive.loraVramMib, 110);
+  assert.equal(liteFive.q8_0VramMib, 58.44);
+  assert.equal(liteFive.fitsVram, true);
+  assert.equal(liteFive.recommendedOutDtype, "f16");
 });
 
 test("buildLoraMergeCliCommand builds scripts/mix_lora_merge.py commands for ties, dare, orthogonal, and q8_0", () => {

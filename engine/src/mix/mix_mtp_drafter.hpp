@@ -510,6 +510,14 @@ struct MixMtpDrafter {
         add_lora(d_A, d_B, rank, eff_scale);
     }
 
+    void update_lora_scale(size_t idx, float eff_scale) {
+        if (idx >= lm_head_loras.size()) return;
+        lm_head_loras[idx].scale = eff_scale;
+        if (idx == 0) {
+            lora_eff_scale = eff_scale;
+        }
+    }
+
     void apply_loras(int rows, int K, bool use_frspec) {
         if (lm_head_loras.empty() || !d_lora_z) return;
         for (size_t i = 0; i < lm_head_loras.size(); ++i) {

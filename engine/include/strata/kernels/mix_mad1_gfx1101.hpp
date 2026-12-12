@@ -744,4 +744,95 @@ void launch_mix_lora_batch_3d_moe_f16(
     void* stream,
     bool broadcast_x = false);
 
+
+/// Native Q8_0 dense LoRA add (Wave32 DPP reduction, fast-path T=1..5 + fallback for T > 5):
+///   z[t, r] = dot(dequant_q8(A[r, :]), x[t, :])
+///   out[t, n] += scale * dot(dequant_q8(B[n, :]), z[t, :])
+/// Supports both R % 32 == 0 fast-path and arbitrary R (continuous linear Q8_0 block packing).
+void mix_dense_lora_add_q8_0_f32(
+    const uint8_t* d_A_q8,
+    const uint8_t* d_B_q8,
+    const float* d_x,
+    float* d_z,
+    float* d_out,
+    int T,
+    int N_out,
+    int R,
+    int K_in,
+    float scale,
+    void* stream);
+
+/// Paired native Q8_0 dense LoRA add sharing a single A projection (fast-path T=1..5 + fallback):
+///   z[t, r] = dot(dequant_q8(A[r, :]), x[t, :])       (computed ONCE)
+///   out1[t, n] += scale1 * dot(dequant_q8(B1[n, :]), z[t, :])
+///   out2[t, n] += scale2 * dot(dequant_q8(B2[n, :]), z[t, :])
+void mix_dense_lora_pair_shared_a_add_q8_0_f32(
+    const uint8_t* d_A_q8,
+    const uint8_t* d_B1_q8,
+    const uint8_t* d_B2_q8,
+    const float* d_x,
+    float* d_z,
+    float* d_out1,
+    float* d_out2,
+    int T,
+    int N1_out,
+    int N2_out,
+    int R,
+    int K_in,
+    float scale1,
+    float scale2,
+    void* stream);
+
+/// Fused MoE gate/up FP16 LoRA add (1 <= R <= 64):
+/// For each slot s in [0, T*top_k), token t = s / top_k, expert e = d_top_ids[s] (skipped if e < 0),
+/// adds scale * B[e] @ (A[e] @ x[t]) into d_gu[s, (is_up ? n_ff : 0) .. +n_ff-1].
+void mix_moe_lora_gate_up_add_f16_f32(
+    const uint16_t* d_A_exps_f16,
+    const uint16_t* d_B_exps_f16,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_gu,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    bool is_up,
+    void* stream);
+
+/// Fused MoE gate/up native Q8_0 LoRA add (1 <= R <= 64):
+/// For each slot s in [0, T*top_k), token t = s / top_k, expert e = d_top_ids[s] (skipped if e < 0),
+/// adds scale * dequant_q8(B[e]) @ (dequant_q8(A[e]) @ x[t]) into d_gu[s, (is_up ? n_ff : 0) .. +n_ff-1].
+void mix_moe_lora_gate_up_add_q8_0_f32(
+    const uint8_t* d_A_exps_q8,
+    const uint8_t* d_B_exps_q8,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_gu,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    bool is_up,
+    void* stream);
+
+/// General-rank (1 <= R <= 64) fused MoE native Q8_0 LoRA down add directly into d_down_tmp[T * top_k, D]:
+/// Computes silu(gate) * up tiled in LDS, then applies Q8_0 A[e] and B[e] for expert e = d_top_ids[s].
+void mix_moe_lora_down_general_add_q8_0_f32(
+    const uint8_t* d_A_exps_q8,
+    const uint8_t* d_B_exps_q8,
+    const float* d_gu,
+    const int32_t* d_top_ids,
+    float* d_down_tmp,
+    int T,
+    int top_k,
+    int n_ff,
+    int D,
+    int R,
+    float scale,
+    void* stream);
+
 }  // namespace strata::kernels

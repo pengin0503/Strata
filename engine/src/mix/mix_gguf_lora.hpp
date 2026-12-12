@@ -94,6 +94,8 @@ struct GgufLoraInspectReport {
     int sh_gate = 0;
     int sh_up = 0;
     int sh_down = 0;
+    int moe_gate = 0;
+    int moe_up = 0;
     int moe_down = 0;
 };
 
@@ -104,15 +106,44 @@ struct GgufLoraPairHost {
     int n_exp = 0;          // 0 for dense 2D, >0 for 3D MoE experts
     float alpha = 0.0f;     // resolved alpha (per-tensor override or adapter.lora.alpha)
     float eff_scale = 1.0f; // effective multiplier applied to B(A x)
+    bool is_q8_0 = false;
     std::vector<uint16_t> a_f16;
     std::vector<uint16_t> b_f16;
+    std::vector<uint8_t> a_q8;
+    std::vector<uint8_t> b_q8;
 
     bool valid() const {
-        return rank > 0 && k_in > 0 && n_out > 0 && !a_f16.empty() && !b_f16.empty();
+        return rank > 0 && k_in > 0 && n_out > 0 &&
+               ((!a_f16.empty() && !b_f16.empty()) || (is_q8_0 && !a_q8.empty() && !b_q8.empty()));
     }
 
     bool is_active() const {
         return valid() && eff_scale != 0.0f;
+    }
+
+    static void dequant_q8_0_to_f16(const std::vector<uint8_t>& q8,
+                                    size_t n_elems,
+                                    std::vector<uint16_t>& out_f16) {
+        out_f16.resize(n_elems);
+        if (n_elems == 0) return;
+        const size_t n_blocks = n_elems / size_t{32};
+        const size_t avail_blocks = q8.size() / size_t{34};
+        const size_t blocks = std::min(n_blocks, avail_blocks);
+        for (size_t b = 0; b < blocks; ++b) {
+            const uint8_t* blk = q8.data() + b * size_t{34};
+            uint16_t d_f16 = 0;
+            std::memcpy(&d_f16, blk, sizeof(uint16_t));
+            const float d = strata::kernels::lm_head_lora::f32_from_f16_bits(d_f16);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+            uint16_t* out_blk = out_f16.data() + b * size_t{32};
+            for (int k = 0; k < 32; ++k) {
+                out_blk[k] = strata::kernels::lm_head_lora::f16_bits_from_f32(d * static_cast<float>(qs[k]));
+            }
+        }
+        const size_t filled = blocks * size_t{32};
+        if (filled < n_elems) {
+            std::fill(out_f16.begin() + static_cast<std::ptrdiff_t>(filled), out_f16.end(), uint16_t{0});
+        }
     }
 };
 
@@ -126,6 +157,8 @@ struct GgufLoraLayerHost {
     GgufLoraPairHost sh_gate;    // blk.L.ffn_gate_shexp.weight (2048 -> 512)
     GgufLoraPairHost sh_up;      // blk.L.ffn_up_shexp.weight   (2048 -> 512)
     GgufLoraPairHost sh_down;    // blk.L.ffn_down_shexp.weight (512 -> 2048)
+    GgufLoraPairHost moe_gate;   // blk.L.ffn_gate_exps.weight  (2048 -> 512, n_exp=256)
+    GgufLoraPairHost moe_up;     // blk.L.ffn_up_exps.weight    (2048 -> 512, n_exp=256)
     GgufLoraPairHost moe_down;   // blk.L.ffn_down_exps.weight  (512 -> 2048, n_exp=256)
 };
 
@@ -149,6 +182,12 @@ struct GgufLoraHost {
         char magic[4] = {};
         f.read(magic, 4);
         return f.gcount() == 4 && std::memcmp(magic, "GGUF", 4) == 0;
+    }
+
+    static void dequant_q8_0_to_f16(const std::vector<uint8_t>& q8,
+                                    size_t n_elems,
+                                    std::vector<uint16_t>& out_f16) {
+        GgufLoraPairHost::dequant_q8_0_to_f16(q8, n_elems, out_f16);
     }
 
     static float compute_effective_scale(float alpha, int rank, float u_scale) {
@@ -201,6 +240,8 @@ private:
         ShGate,
         ShUp,
         ShDown,
+        MoeGate,
+        MoeUp,
         MoeDown,
     };
 
@@ -328,6 +369,14 @@ private:
             } else if (c.suffix == "ffn_down_shexp.weight") {
                 c.kind = TargetKind::ShDown;
                 c.canonical_target = "sh_down";
+            } else if (c.suffix == "ffn_gate_exps.weight") {
+                c.kind = TargetKind::MoeGate;
+                c.canonical_target = "moe_gate";
+                c.is_3d = true;
+            } else if (c.suffix == "ffn_up_exps.weight") {
+                c.kind = TargetKind::MoeUp;
+                c.canonical_target = "moe_up";
+                c.is_3d = true;
             } else if (c.suffix == "ffn_down_exps.weight") {
                 c.kind = TargetKind::MoeDown;
                 c.canonical_target = "moe_down";
@@ -473,6 +522,8 @@ public:
             PairMeta sh_gate;
             PairMeta sh_up;
             PairMeta sh_down;
+            PairMeta moe_gate;
+            PairMeta moe_up;
             PairMeta moe_down;
         };
 
@@ -505,6 +556,8 @@ public:
                 case TargetKind::ShGate:      slot = &layer_meta[c.layer_idx].sh_gate; break;
                 case TargetKind::ShUp:        slot = &layer_meta[c.layer_idx].sh_up; break;
                 case TargetKind::ShDown:      slot = &layer_meta[c.layer_idx].sh_down; break;
+                case TargetKind::MoeGate:     slot = &layer_meta[c.layer_idx].moe_gate; break;
+                case TargetKind::MoeUp:       slot = &layer_meta[c.layer_idx].moe_up; break;
                 case TargetKind::MoeDown:     slot = &layer_meta[c.layer_idx].moe_down; break;
                 case TargetKind::None:        break;
             }
@@ -609,6 +662,8 @@ public:
             tally_pair(L.sh_gate, out.sh_gate);
             tally_pair(L.sh_up, out.sh_up);
             tally_pair(L.sh_down, out.sh_down);
+            tally_pair(L.moe_gate, out.moe_gate);
+            tally_pair(L.moe_up, out.moe_up);
             tally_pair(L.moe_down, out.moe_down);
             if (layer_has_split[static_cast<size_t>(il)] || out.matched_pairs > pairs_before) {
                 ++out.active_layers;
@@ -621,7 +676,7 @@ public:
         return true;
     }
 
-    bool load_from_file(const std::string& path, int max_layers, std::string& err, float scale = 1.0f) {
+    bool load_from_file(const std::string& path, int max_layers, std::string& err, float scale = 1.0f, bool preserve_q8_0 = true) {
         alpha_default = 0.0f;
         user_scale = scale;
         lm_head = GgufLoraPairHost{};
@@ -654,6 +709,21 @@ public:
         // Pending fused blk.L.attn_qkv_gate.weight pairs (split into gdn_qkv [0..8192) + gdn_z [8192..12288))
         std::unordered_map<int, GgufLoraPairHost> pending_qkv_gate;
 
+        auto load_tensor_q8 = [&](const TensorInfo& ti, std::vector<uint8_t>& dst) -> bool {
+            uint64_t elems = 1;
+            for (uint32_t d = 0; d < ti.ndim && d < 4; ++d) elems *= ti.dims[d];
+            if ((elems % 32ULL) != 0ULL) {
+                err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
+                return false;
+            }
+            const uint64_t byte_size = (elems / 32ULL) * 34ULL;
+            f.seekg(static_cast<std::streamoff>(hdr.data_base + ti.offset), std::ios::beg);
+            dst.resize(static_cast<size_t>(byte_size));
+            f.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(byte_size));
+            if (!f.good()) { err = "truncated Q8_0 tensor " + ti.name; return false; }
+            return true;
+        };
+
         auto load_tensor_f16 = [&](const TensorInfo& ti, std::vector<uint16_t>& dst) -> bool {
             uint64_t elems = 1;
             for (uint32_t d = 0; d < ti.ndim && d < 4; ++d) elems *= ti.dims[d];
@@ -676,22 +746,11 @@ public:
                     err = "Q8_0 tensor element count not divisible by 32 for " + ti.name;
                     return false;
                 }
-                const uint64_t n_blocks = elems / 32ULL;
-                const uint64_t byte_size = n_blocks * 34ULL;
+                const uint64_t byte_size = (elems / 32ULL) * 34ULL;
                 tmp_q8.resize(static_cast<size_t>(byte_size));
                 f.read(reinterpret_cast<char*>(tmp_q8.data()), static_cast<std::streamsize>(byte_size));
                 if (!f.good()) { err = "truncated Q8_0 tensor " + ti.name; return false; }
-                for (uint64_t b = 0; b < n_blocks; ++b) {
-                    const uint8_t* blk = tmp_q8.data() + static_cast<size_t>(b * 34ULL);
-                    uint16_t d_f16 = 0;
-                    std::memcpy(&d_f16, blk, sizeof(uint16_t));
-                    const float d = strata::kernels::lm_head_lora::f32_from_f16_bits(d_f16);
-                    const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
-                    uint16_t* out_blk = dst.data() + static_cast<size_t>(b * 32ULL);
-                    for (int k = 0; k < 32; ++k) {
-                        out_blk[k] = strata::kernels::lm_head_lora::f16_bits_from_f32(d * static_cast<float>(qs[k]));
-                    }
-                }
+                GgufLoraPairHost::dequant_q8_0_to_f16(tmp_q8, static_cast<size_t>(elems), dst);
                 return true;
             } else if (ti.ttype == 30) {  // BF16 -> F16
                 tmp_bf16.resize(static_cast<size_t>(elems));
@@ -727,6 +786,8 @@ public:
                 case TargetKind::ShGate:      slot = &layers[c.layer_idx].sh_gate; break;
                 case TargetKind::ShUp:        slot = &layers[c.layer_idx].sh_up; break;
                 case TargetKind::ShDown:      slot = &layers[c.layer_idx].sh_down; break;
+                case TargetKind::MoeGate:     slot = &layers[c.layer_idx].moe_gate; break;
+                case TargetKind::MoeUp:       slot = &layers[c.layer_idx].moe_up; break;
                 case TargetKind::MoeDown:     slot = &layers[c.layer_idx].moe_down; break;
                 case TargetKind::None:        break;
             }
@@ -741,7 +802,13 @@ public:
             slot->alpha = resolved_alpha;
 
             if (c.is_a) {
-                if (!load_tensor_f16(ti, slot->a_f16)) return false;
+                if (preserve_q8_0 && ti.ttype == 8) {
+                    if (!load_tensor_q8(ti, slot->a_q8)) return false;
+                    slot->a_f16.clear();
+                } else {
+                    if (!load_tensor_f16(ti, slot->a_f16)) return false;
+                    slot->a_q8.clear();
+                }
                 slot->k_in = static_cast<int>(ti.dims[0]);
                 int r_a = static_cast<int>(ti.dims[1]);
                 if (slot->rank > 0 && slot->rank != r_a) {
@@ -759,7 +826,13 @@ public:
                     slot->n_exp = exp_a;
                 }
             } else {
-                if (!load_tensor_f16(ti, slot->b_f16)) return false;
+                if (preserve_q8_0 && ti.ttype == 8) {
+                    if (!load_tensor_q8(ti, slot->b_q8)) return false;
+                    slot->b_f16.clear();
+                } else {
+                    if (!load_tensor_f16(ti, slot->b_f16)) return false;
+                    slot->b_q8.clear();
+                }
                 int r_b = static_cast<int>(ti.dims[0]);
                 if (slot->rank > 0 && slot->rank != r_b) {
                     err = "LoRA rank mismatch for " + c.base + ": " + std::to_string(slot->rank) + " vs " + std::to_string(r_b);
@@ -779,11 +852,40 @@ public:
             }
         }
 
+        auto normalize_pair_storage = [](GgufLoraPairHost& p) {
+            const bool has_a_q8 = !p.a_q8.empty();
+            const bool has_b_q8 = !p.b_q8.empty();
+            const bool has_a_f16 = !p.a_f16.empty();
+            const bool has_b_f16 = !p.b_f16.empty();
+            if (has_a_q8 && has_b_q8) {
+                p.is_q8_0 = true;
+                p.a_f16.clear();
+                p.b_f16.clear();
+            } else if (has_a_q8 && has_b_f16 && p.rank > 0 && p.k_in > 0) {
+                const size_t exp_mult = (p.n_exp > 0) ? static_cast<size_t>(p.n_exp) : size_t{1};
+                const size_t a_elems = static_cast<size_t>(p.k_in) * static_cast<size_t>(p.rank) * exp_mult;
+                GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, a_elems, p.a_f16);
+                p.a_q8.clear();
+                p.a_q8.shrink_to_fit();
+                p.is_q8_0 = false;
+            } else if (has_a_f16 && has_b_q8 && p.rank > 0 && p.n_out > 0) {
+                const size_t exp_mult = (p.n_exp > 0) ? static_cast<size_t>(p.n_exp) : size_t{1};
+                const size_t b_elems = static_cast<size_t>(p.n_out) * static_cast<size_t>(p.rank) * exp_mult;
+                GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, b_elems, p.b_f16);
+                p.b_q8.clear();
+                p.b_q8.shrink_to_fit();
+                p.is_q8_0 = false;
+            } else {
+                p.is_q8_0 = false;
+            }
+        };
+
         // Split fused blk.L.attn_qkv_gate.weight (2048 -> 12288) into gdn_qkv (8192) + gdn_z (4096),
         // preserving the fused rank so alpha / rank matches omp-lora / llama.cpp scaling exactly.
         for (auto& kv : pending_qkv_gate) {
             const int il = kv.first;
             auto& fused = kv.second;
+            normalize_pair_storage(fused);
             if (!fused.valid()) {
                 err = "incomplete attn_qkv_gate pair at layer " + std::to_string(il);
                 return false;
@@ -795,9 +897,18 @@ public:
             }
             const size_t qkv_elems = static_cast<size_t>(kQwen4GdnQkvRows) * static_cast<size_t>(fused.rank);
             const size_t z_elems = static_cast<size_t>(kQwen4GdnZRows) * static_cast<size_t>(fused.rank);
-            if (fused.b_f16.size() < qkv_elems + z_elems) {
-                err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight lora_b size too small";
-                return false;
+            const size_t qkv_q8_bytes = (qkv_elems / size_t{32}) * size_t{34};
+            const size_t z_q8_bytes = (z_elems / size_t{32}) * size_t{34};
+            if (fused.is_q8_0) {
+                if (fused.b_q8.size() < qkv_q8_bytes + z_q8_bytes) {
+                    err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight Q8_0 lora_b size too small";
+                    return false;
+                }
+            } else {
+                if (fused.b_f16.size() < qkv_elems + z_elems) {
+                    err = "blk." + std::to_string(il) + ".attn_qkv_gate.weight lora_b size too small";
+                    return false;
+                }
             }
 
             float qkv_alpha = fused.alpha;
@@ -809,31 +920,55 @@ public:
                                         "blk." + std::to_string(il) + ".attn_gate.weight",
                                         il, "attn_gate.weight", "gdn_z", z_alpha);
 
-            auto& qkv = layers[il].gdn_qkv;
+            auto& qkv = layers[static_cast<size_t>(il)].gdn_qkv;
             qkv.rank = fused.rank;
             qkv.k_in = fused.k_in;
             qkv.n_out = kQwen4GdnQkvRows;
             qkv.n_exp = 0;
             qkv.alpha = qkv_alpha;
             qkv.eff_scale = compute_effective_scale(qkv_alpha, fused.rank, scale);
-            qkv.a_f16 = fused.a_f16;
-            qkv.b_f16.assign(fused.b_f16.begin(), fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems));
+            qkv.is_q8_0 = fused.is_q8_0;
 
-            auto& z = layers[il].gdn_z;
+            auto& z = layers[static_cast<size_t>(il)].gdn_z;
             z.rank = fused.rank;
             z.k_in = fused.k_in;
             z.n_out = kQwen4GdnZRows;
             z.n_exp = 0;
             z.alpha = z_alpha;
             z.eff_scale = compute_effective_scale(z_alpha, fused.rank, scale);
-            z.a_f16 = std::move(fused.a_f16);
-            z.b_f16.assign(fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems),
-                           fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems + z_elems));
+            z.is_q8_0 = fused.is_q8_0;
+
+            if (fused.is_q8_0) {
+                qkv.a_f16.clear();
+                qkv.b_f16.clear();
+                qkv.a_q8 = fused.a_q8;
+                qkv.b_q8.assign(fused.b_q8.begin(),
+                                fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes));
+
+                z.a_f16.clear();
+                z.b_f16.clear();
+                z.a_q8 = std::move(fused.a_q8);
+                z.b_q8.assign(fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes),
+                              fused.b_q8.begin() + static_cast<std::ptrdiff_t>(qkv_q8_bytes + z_q8_bytes));
+            } else {
+                qkv.a_q8.clear();
+                qkv.b_q8.clear();
+                qkv.a_f16 = fused.a_f16;
+                qkv.b_f16.assign(fused.b_f16.begin(),
+                                 fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems));
+
+                z.a_q8.clear();
+                z.b_q8.clear();
+                z.a_f16 = std::move(fused.a_f16);
+                z.b_f16.assign(fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems),
+                               fused.b_f16.begin() + static_cast<std::ptrdiff_t>(qkv_elems + z_elems));
+            }
             ++split_fused_count;
         }
 
-        // Finalize eff_scale for all loaded pairs and count them.
+        // Normalize Q8_0/FP16 pair storage, finalize eff_scale for all loaded pairs, and count them.
         auto finalize_pair = [&](GgufLoraPairHost& p) {
+            normalize_pair_storage(p);
             if (!p.valid()) return;
             p.eff_scale = compute_effective_scale(p.alpha, p.rank, scale);
             ++loaded_pair_count;
@@ -849,6 +984,8 @@ public:
             finalize_pair(L.sh_gate);
             finalize_pair(L.sh_up);
             finalize_pair(L.sh_down);
+            finalize_pair(L.moe_gate);
+            finalize_pair(L.moe_up);
             finalize_pair(L.moe_down);
         }
 
@@ -894,6 +1031,8 @@ public:
             accum_pair(layer_idx, la.sh_gate, lb.sh_gate);
             accum_pair(layer_idx, la.sh_up, lb.sh_up);
             accum_pair(layer_idx, la.sh_down, lb.sh_down);
+            accum_pair(layer_idx, la.moe_gate, lb.moe_gate);
+            accum_pair(layer_idx, la.moe_up, lb.moe_up);
             accum_pair(layer_idx, la.moe_down, lb.moe_down);
         }
 
@@ -926,9 +1065,42 @@ private:
         const size_t need_b_a = static_cast<size_t>(n_exp_eff) * n_out * ra;
         const size_t need_a_b = static_cast<size_t>(n_exp_eff) * rb * k_in;
         const size_t need_b_b = static_cast<size_t>(n_exp_eff) * n_out * rb;
-        if (pa.a_f16.size() < need_a_a || pa.b_f16.size() < need_b_a ||
-            pb.a_f16.size() < need_a_b || pb.b_f16.size() < need_b_b) {
-            return 0.0;
+
+        auto resolve_f16 = [](const GgufLoraPairHost& p,
+                              size_t need_a,
+                              size_t need_b,
+                              std::vector<uint16_t>& tmp_a,
+                              std::vector<uint16_t>& tmp_b,
+                              const uint16_t*& out_a,
+                              const uint16_t*& out_b) -> bool {
+            if (p.is_q8_0) {
+                if ((need_a % size_t{32}) != 0U || (need_b % size_t{32}) != 0U) return false;
+                const size_t need_a_bytes = (need_a / size_t{32}) * size_t{34};
+                const size_t need_b_bytes = (need_b / size_t{32}) * size_t{34};
+                if (p.a_q8.size() < need_a_bytes || p.b_q8.size() < need_b_bytes) return false;
+                GgufLoraPairHost::dequant_q8_0_to_f16(p.a_q8, need_a, tmp_a);
+                GgufLoraPairHost::dequant_q8_0_to_f16(p.b_q8, need_b, tmp_b);
+                out_a = tmp_a.data();
+                out_b = tmp_b.data();
+                return true;
+            }
+            if (p.a_f16.size() < need_a || p.b_f16.size() < need_b) return false;
+            out_a = p.a_f16.data();
+            out_b = p.b_f16.data();
+            return true;
+        };
+
+        std::vector<uint16_t> tmp_pa_a, tmp_pa_b, tmp_pb_a, tmp_pb_b;
+        const uint16_t* pa_a = nullptr;
+        const uint16_t* pa_b = nullptr;
+        const uint16_t* pb_a = nullptr;
+        const uint16_t* pb_b = nullptr;
+        if (!resolve_f16(pa, need_a_a, need_b_a, tmp_pa_a, tmp_pa_b, pa_a, pa_b)) return 0.0;
+        if (&pa == &pb) {
+            pb_a = pa_a;
+            pb_b = pa_b;
+        } else {
+            if (!resolve_f16(pb, need_a_b, need_b_b, tmp_pb_a, tmp_pb_b, pb_a, pb_b)) return 0.0;
         }
 
         std::vector<double> gram_a(ra * rb, 0.0);
@@ -942,9 +1114,9 @@ private:
             const size_t b_base_b = static_cast<size_t>(e) * n_out * rb;
 
             for (size_t i = 0; i < ra; ++i) {
-                const uint16_t* row_a = pa.a_f16.data() + a_base_a + i * k_in;
+                const uint16_t* row_a = pa_a + a_base_a + i * k_in;
                 for (size_t j = 0; j < rb; ++j) {
-                    const uint16_t* row_b = pb.a_f16.data() + a_base_b + j * k_in;
+                    const uint16_t* row_b = pb_a + a_base_b + j * k_in;
                     double acc = 0.0;
                     for (size_t k = 0; k < k_in; ++k) {
                         acc += static_cast<double>(f32_from_f16_bits(row_a[k])) *
@@ -956,8 +1128,8 @@ private:
 
             std::fill(gram_b.begin(), gram_b.end(), 0.0);
             for (size_t o = 0; o < n_out; ++o) {
-                const uint16_t* row_ba = pa.b_f16.data() + b_base_a + o * ra;
-                const uint16_t* row_bb = pb.b_f16.data() + b_base_b + o * rb;
+                const uint16_t* row_ba = pa_b + b_base_a + o * ra;
+                const uint16_t* row_bb = pb_b + b_base_b + o * rb;
                 for (size_t i = 0; i < ra; ++i) {
                     const double va = static_cast<double>(f32_from_f16_bits(row_ba[i]));
                     for (size_t j = 0; j < rb; ++j) {

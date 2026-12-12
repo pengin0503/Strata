@@ -420,6 +420,20 @@ class MixLoraMergeTests(unittest.TestCase):
             "model.language_model.layers.8.linear_attn.in_proj_qkv.lora_A.weight": "blk.8.attn_qkv.weight.lora_a",
             "model.language_model.layers.8.linear_attn.in_proj_z.lora_B.weight": "blk.8.attn_gate.weight.lora_b",
             "base_model.model.model.language_model.layers.8.mlp.experts.down_proj.lora_A.weight": "blk.8.ffn_down_exps.weight.lora_a",
+            "base_model.model.model.layers.8.mlp.experts.gate_proj.lora_A.weight": "blk.8.ffn_gate_exps.weight.lora_a",
+            "model.language_model.layers.8.mlp.experts.gate_proj.lora_B.weight": "blk.8.ffn_gate_exps.weight.lora_b",
+            "model.layers.4.experts.gate_proj.lora_A.weight": "blk.4.ffn_gate_exps.weight.lora_a",
+            "layers.4.ffn_gate_exps.lora_B.weight": "blk.4.ffn_gate_exps.weight.lora_b",
+            "blk.4.ffn_gate_exps.lora_A.weight": "blk.4.ffn_gate_exps.weight.lora_a",
+            "blk.4.ffn_gate_exps.weight.lora_B.default.weight": "blk.4.ffn_gate_exps.weight.lora_b",
+            "base_model.model.model.layers.8.mlp.experts.up_proj.lora_A.weight": "blk.8.ffn_up_exps.weight.lora_a",
+            "model.language_model.layers.8.mlp.experts.up_proj.lora_B.weight": "blk.8.ffn_up_exps.weight.lora_b",
+            "model.layers.4.experts.up_proj.lora_A.weight": "blk.4.ffn_up_exps.weight.lora_a",
+            "layers.4.ffn_up_exps.lora_B.weight": "blk.4.ffn_up_exps.weight.lora_b",
+            "blk.4.ffn_up_exps.lora_A.weight": "blk.4.ffn_up_exps.weight.lora_a",
+            "blk.4.ffn_up_exps.weight.lora_B.default.weight": "blk.4.ffn_up_exps.weight.lora_b",
+            "model.layers.4.experts.down_proj.lora_A.weight": "blk.4.ffn_down_exps.weight.lora_a",
+            "layers.4.ffn_down_exps.lora_B.weight": "blk.4.ffn_down_exps.weight.lora_b",
         }
         for hf_key, expected in cases.items():
             mapped = merger.map_hf_peft_key_to_gguf(hf_key)
@@ -1254,6 +1268,417 @@ class MixLoraMergeTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(proc_bad.returncode, 0)
+
+    def test_from_safetensors_3d_moe_gate_up_exps_and_q8_0(self) -> None:
+        """Convert HF PEFT safetensors with 3D ffn_gate_exps, ffn_up_exps, ffn_down_exps
+        (via mlp.experts.*, experts.*, and ffn_*_exps key forms) into F16 and Q8_0 GGUF."""
+        adapter_dir = self.tmp_dir / "moe_gate_up_peft"
+        adapter_dir.mkdir()
+
+        rank = 2
+        n_exp = 4
+        d_model = 32
+        d_ff = 16
+        (adapter_dir / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": rank, "lora_alpha": 8}),
+            encoding="utf-8",
+        )
+
+        gate_a = [((i * 5 + 1) % 19 - 9) * 0.03 for i in range(n_exp * rank * d_model)]
+        gate_b = [((i * 7 + 2) % 17 - 8) * 0.03 for i in range(n_exp * d_ff * rank)]
+        up_a = [((i * 3 + 4) % 15 - 7) * 0.04 for i in range(n_exp * rank * d_model)]
+        up_b = [((i * 11 + 3) % 13 - 6) * 0.04 for i in range(n_exp * d_ff * rank)]
+        down_a = [((i * 9 + 1) % 21 - 10) * 0.025 for i in range(n_exp * rank * d_ff)]
+        down_b = [((i * 13 + 5) % 19 - 9) * 0.025 for i in range(n_exp * d_model * rank)]
+        dense_a = [((i * 3 + 1) % 17 - 8) * 0.03 for i in range(rank * d_model)]
+        dense_b = [((i * 5 + 2) % 15 - 7) * 0.03 for i in range(d_model * rank)]
+
+        tensors = {
+            "base_model.model.model.layers.6.mlp.experts.gate_proj.lora_A.weight": (
+                "F16", [n_exp, rank, d_model], _pack_f16(gate_a),
+            ),
+            "base_model.model.model.layers.6.mlp.experts.gate_proj.lora_B.weight": (
+                "F16", [n_exp, d_ff, rank], _pack_f16(gate_b),
+            ),
+            "model.language_model.layers.6.experts.up_proj.lora_A.weight": (
+                "BF16", [n_exp, rank, d_model], _pack_bf16(up_a),
+            ),
+            "model.language_model.layers.6.experts.up_proj.lora_B.weight": (
+                "BF16", [n_exp, d_ff, rank], _pack_bf16(up_b),
+            ),
+            "model.layers.6.ffn_down_exps.lora_A.weight": (
+                "F32", [n_exp, rank, d_ff], _pack_f32(down_a),
+            ),
+            "model.layers.6.ffn_down_exps.lora_B.weight": (
+                "F32", [n_exp, d_model, rank], _pack_f32(down_b),
+            ),
+            "base_model.model.model.layers.6.self_attn.q_proj.lora_A.weight": (
+                "F16", [rank, d_model], _pack_f16(dense_a),
+            ),
+            "base_model.model.model.layers.6.self_attn.q_proj.lora_B.weight": (
+                "F16", [d_model, rank], _pack_f16(dense_b),
+            ),
+        }
+        _write_safetensors(adapter_dir / "adapter_model.safetensors", tensors)
+
+        # F16 conversion
+        out_f16 = self.tmp_dir / "moe_gate_up_f16.gguf"
+        res_f16 = merger.convert_safetensors_to_gguf(
+            adapter_dir=str(adapter_dir),
+            output_path=str(out_f16),
+            strict=True,
+            out_dtype="f16",
+        )
+        self.assertEqual(res_f16["pair_count"], 4)
+        self.assertEqual(res_f16["skipped_keys"], [])
+        self.assertEqual(res_f16["f16_fallback_tensors"], [])
+
+        loaded_f16 = merger.read_gguf_lora(str(out_f16))
+        p_gate = loaded_f16["pairs"]["blk.6.ffn_gate_exps.weight"]
+        p_up = loaded_f16["pairs"]["blk.6.ffn_up_exps.weight"]
+        p_down = loaded_f16["pairs"]["blk.6.ffn_down_exps.weight"]
+        self.assertEqual((p_gate["k_in"], p_gate["rank"], p_gate["n_out"], p_gate["n_exp"]), (d_model, rank, d_ff, n_exp))
+        self.assertEqual((p_up["k_in"], p_up["rank"], p_up["n_out"], p_up["n_exp"]), (d_model, rank, d_ff, n_exp))
+        self.assertEqual((p_down["k_in"], p_down["rank"], p_down["n_out"], p_down["n_exp"]), (d_ff, rank, d_model, n_exp))
+        for i in range(0, len(gate_a), 17):
+            self.assertAlmostEqual(p_gate["a"][i], gate_a[i], delta=2e-3)
+        for i in range(0, len(up_b), 13):
+            self.assertAlmostEqual(p_up["b"][i], up_b[i], delta=3e-3)
+
+        # Q8_0 conversion (both NumPy and pure-Python paths)
+        for pure_py in (False, True):
+            out_q8 = self.tmp_dir / f"moe_gate_up_q8_{pure_py}.gguf"
+            res_q8 = merger.convert_safetensors_to_gguf(
+                adapter_dir=str(adapter_dir),
+                output_path=str(out_q8),
+                strict=True,
+                out_dtype="q8_0",
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res_q8["out_dtype"], "q8_0")
+            self.assertEqual(res_q8["f16_fallback_tensors"], [])
+            loaded_q8 = merger.read_gguf_lora(str(out_q8))
+            for base in (
+                "blk.6.ffn_gate_exps.weight",
+                "blk.6.ffn_up_exps.weight",
+                "blk.6.ffn_down_exps.weight",
+                "blk.6.attn_q.weight",
+            ):
+                pair_q8 = loaded_q8["pairs"][base]
+                self.assertEqual(pair_q8["a_ttype"], merger.GGML_TYPE_Q8_0)
+                self.assertEqual(pair_q8["b_ttype"], merger.GGML_TYPE_Q8_0)
+            for i in range(0, len(gate_a), 19):
+                self.assertAlmostEqual(loaded_q8["pairs"]["blk.6.ffn_gate_exps.weight"]["a"][i], gate_a[i], delta=1e-2)
+            for i in range(0, len(up_a), 19):
+                self.assertAlmostEqual(loaded_q8["pairs"]["blk.6.ffn_up_exps.weight"]["a"][i], up_a[i], delta=1e-2)
+
+    def test_3d_moe_gate_up_exps_orthogonal_and_ties_merge(self) -> None:
+        """Verify orthogonal (Gram-Schmidt) and TIES merging on 3D MoE ffn_gate_exps and ffn_up_exps."""
+        k_in, n_out, n_exp = 8, 8, 3
+
+        # --- Part 1: Orthogonal merge on blk.5.ffn_gate_exps.weight and blk.5.ffn_up_exps.weight ---
+        # Adapter 1: per-expert e0*e0^T scaled by (2.0 + e)
+        # Adapter 2: partially opposing (-1.0 * e0*e0^T) + orthogonal component ((1.5 + 0.5*e) * e1*e1^T)
+        g_a1 = [0.0] * (n_exp * 1 * k_in)
+        g_b1 = [0.0] * (n_exp * n_out * 1)
+        g_a2 = [0.0] * (n_exp * 2 * k_in)
+        g_b2 = [0.0] * (n_exp * n_out * 2)
+        u_a1 = [0.0] * (n_exp * 1 * k_in)
+        u_b1 = [0.0] * (n_exp * n_out * 1)
+        u_a2 = [0.0] * (n_exp * 2 * k_in)
+        u_b2 = [0.0] * (n_exp * n_out * 2)
+
+        for e in range(n_exp):
+            g_a1[e * k_in + 0] = 1.0
+            g_b1[e * n_out + 0] = 2.0 + e
+            g_a2[e * 2 * k_in + 0 * k_in + 0] = 1.0
+            g_a2[e * 2 * k_in + 1 * k_in + 1] = 1.0
+            g_b2[e * n_out * 2 + 0 * 2 + 0] = -1.0
+            g_b2[e * n_out * 2 + 1 * 2 + 1] = 1.5 + 0.5 * e
+
+            u_a1[e * k_in + 2] = 1.0
+            u_b1[e * n_out + 2] = 3.0 + e
+            u_a2[e * 2 * k_in + 0 * k_in + 2] = 1.0
+            u_a2[e * 2 * k_in + 1 * k_in + 3] = 1.0
+            u_b2[e * n_out * 2 + 2 * 2 + 0] = -2.0
+            u_b2[e * n_out * 2 + 3 * 2 + 1] = 1.0 + 0.25 * e
+
+        p_orth1 = self._make_simple_gguf(
+            "moe_orth1.gguf",
+            [
+                ("blk.5.ffn_gate_exps.weight.lora_a", [k_in, 1, n_exp], g_a1),
+                ("blk.5.ffn_gate_exps.weight.lora_b", [1, n_out, n_exp], g_b1),
+                ("blk.5.ffn_up_exps.weight.lora_a", [k_in, 1, n_exp], u_a1),
+                ("blk.5.ffn_up_exps.weight.lora_b", [1, n_out, n_exp], u_b1),
+            ],
+            alpha=1.0,
+        )
+        p_orth2 = self._make_simple_gguf(
+            "moe_orth2.gguf",
+            [
+                ("blk.5.ffn_gate_exps.weight.lora_a", [k_in, 2, n_exp], g_a2),
+                ("blk.5.ffn_gate_exps.weight.lora_b", [2, n_out, n_exp], g_b2),
+                ("blk.5.ffn_up_exps.weight.lora_a", [k_in, 2, n_exp], u_a2),
+                ("blk.5.ffn_up_exps.weight.lora_b", [2, n_out, n_exp], u_b2),
+            ],
+            alpha=2.0,
+        )
+
+        for pure_py in (False, True):
+            out_orth = self.tmp_dir / f"moe_gate_up_orth_{pure_py}.gguf"
+            res_orth = merger.merge_gguf_loras(
+                [str(p_orth1), str(p_orth2)],
+                str(out_orth),
+                method="orthogonal",
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res_orth["method"], "orthogonal")
+            loaded_orth = merger.read_gguf_lora(str(out_orth))
+            pg = loaded_orth["pairs"]["blk.5.ffn_gate_exps.weight"]
+            pu = loaded_orth["pairs"]["blk.5.ffn_up_exps.weight"]
+            self.assertEqual((pg["k_in"], pg["rank"], pg["n_out"], pg["n_exp"]), (k_in, 3, n_out, n_exp))
+            self.assertEqual((pu["k_in"], pu["rank"], pu["n_out"], pu["n_exp"]), (k_in, 3, n_out, n_exp))
+            for e in range(n_exp):
+                mg = _matmul(
+                    pg["b"][e * n_out * 3:(e + 1) * n_out * 3],
+                    pg["a"][e * 3 * k_in:(e + 1) * 3 * k_in],
+                    n_out, 3, k_in,
+                )
+                self.assertAlmostEqual(mg[0][0], 2.0 + e, delta=2e-2)
+                self.assertAlmostEqual(mg[1][1], 1.5 + 0.5 * e, delta=2e-2)
+                self.assertAlmostEqual(mg[0][1], 0.0, delta=2e-2)
+
+                mu = _matmul(
+                    pu["b"][e * n_out * 3:(e + 1) * n_out * 3],
+                    pu["a"][e * 3 * k_in:(e + 1) * 3 * k_in],
+                    n_out, 3, k_in,
+                )
+                self.assertAlmostEqual(mu[2][2], 3.0 + e, delta=2e-2)
+                self.assertAlmostEqual(mu[3][3], 1.0 + 0.25 * e, delta=2e-2)
+                self.assertAlmostEqual(mu[2][3], 0.0, delta=2e-2)
+
+        # --- Part 2: TIES merge on blk.5.ffn_gate_exps.weight and blk.5.ffn_up_exps.weight ---
+        rank_t = 2
+        # Use strictly distinct magnitudes so top-k TIES trimming has no boundary ties
+        ta1 = [math.sin(i * 1.37 + 0.2) * 0.5 for i in range(n_exp * rank_t * k_in)]
+        tb1 = [math.cos(i * 1.73 + 0.4) * 0.5 for i in range(n_exp * n_out * rank_t)]
+        ta2 = [math.sin(i * 1.37 + 0.2) * 0.55 for i in range(n_exp * rank_t * k_in)]
+        tb2 = [math.cos(i * 1.73 + 0.4) * 0.55 for i in range(n_exp * n_out * rank_t)]
+        ta3 = [math.sin(i * 1.37 + 0.2) * 0.25 for i in range(n_exp * rank_t * k_in)]
+        tb3 = [-math.cos(i * 1.73 + 0.4) * 0.25 for i in range(n_exp * n_out * rank_t)]
+
+        pt1 = self._make_simple_gguf(
+            "moe_ties1.gguf",
+            [
+                ("blk.5.ffn_gate_exps.weight.lora_a", [k_in, rank_t, n_exp], ta1),
+                ("blk.5.ffn_gate_exps.weight.lora_b", [rank_t, n_out, n_exp], tb1),
+                ("blk.5.ffn_up_exps.weight.lora_a", [k_in, rank_t, n_exp], ta1),
+                ("blk.5.ffn_up_exps.weight.lora_b", [rank_t, n_out, n_exp], tb1),
+            ],
+            alpha=float(rank_t),
+        )
+        pt2 = self._make_simple_gguf(
+            "moe_ties2.gguf",
+            [
+                ("blk.5.ffn_gate_exps.weight.lora_a", [k_in, rank_t, n_exp], ta2),
+                ("blk.5.ffn_gate_exps.weight.lora_b", [rank_t, n_out, n_exp], tb2),
+                ("blk.5.ffn_up_exps.weight.lora_a", [k_in, rank_t, n_exp], ta2),
+                ("blk.5.ffn_up_exps.weight.lora_b", [rank_t, n_out, n_exp], tb2),
+            ],
+            alpha=float(rank_t),
+        )
+        pt3 = self._make_simple_gguf(
+            "moe_ties3.gguf",
+            [
+                ("blk.5.ffn_gate_exps.weight.lora_a", [k_in, rank_t, n_exp], ta3),
+                ("blk.5.ffn_gate_exps.weight.lora_b", [rank_t, n_out, n_exp], tb3),
+                ("blk.5.ffn_up_exps.weight.lora_a", [k_in, rank_t, n_exp], ta3),
+                ("blk.5.ffn_up_exps.weight.lora_b", [rank_t, n_out, n_exp], tb3),
+            ],
+            alpha=float(rank_t),
+        )
+
+        expected_per_exp = []
+        for e in range(n_exp):
+            d1 = _matmul(
+                tb1[e * n_out * rank_t:(e + 1) * n_out * rank_t],
+                ta1[e * rank_t * k_in:(e + 1) * rank_t * k_in],
+                n_out, rank_t, k_in,
+            )
+            d2 = _matmul(
+                tb2[e * n_out * rank_t:(e + 1) * n_out * rank_t],
+                ta2[e * rank_t * k_in:(e + 1) * rank_t * k_in],
+                n_out, rank_t, k_in,
+            )
+            d3 = _matmul(
+                tb3[e * n_out * rank_t:(e + 1) * n_out * rank_t],
+                ta3[e * rank_t * k_in:(e + 1) * rank_t * k_in],
+                n_out, rank_t, k_in,
+            )
+            expected_per_exp.append(
+                merger._ties_merge_deltas([d1, d2, d3], n_out, k_in, density=0.6, force_pure_python=True)
+            )
+
+        for pure_py in (False, True):
+            out_ties = self.tmp_dir / f"moe_gate_up_ties_{pure_py}.gguf"
+            res_ties = merger.merge_gguf_loras(
+                [str(pt1), str(pt2), str(pt3)],
+                str(out_ties),
+                method="ties",
+                ties_density=0.6,
+                svd_rank=8,
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res_ties["method"], "ties")
+            loaded_ties = merger.read_gguf_lora(str(out_ties))
+            for base in ("blk.5.ffn_gate_exps.weight", "blk.5.ffn_up_exps.weight"):
+                pair_t = loaded_ties["pairs"][base]
+                r_out = pair_t["rank"]
+                self.assertEqual(pair_t["n_exp"], n_exp)
+                for e in range(n_exp):
+                    act_e = _matmul(
+                        pair_t["b"][e * n_out * r_out:(e + 1) * n_out * r_out],
+                        pair_t["a"][e * r_out * k_in:(e + 1) * r_out * k_in],
+                        n_out, r_out, k_in,
+                    )
+                    self.assertLess(_max_abs_diff(act_e, expected_per_exp[e]), 2e-2)
+
+    def test_q8_0_roundtrip_2d_and_all_3d_moe_block_format(self) -> None:
+        """Verify Q8_0 writer on 2D dense + all 3D MoE (gate/up/down_exps) matches
+        the exact 34-byte block layout (uint16 f16 scale + 32 int8) expected by mix_gguf_lora.hpp."""
+        n_exp = 4
+        r1, r2 = 2, 2
+        r_m = r1 + r2
+
+        # 2D dense: blk.0.attn_q.weight (k_in=64, n_out=32)
+        d_a1 = [((i * 5 + 1) % 21 - 10) * 0.03 for i in range(r1 * 64)]
+        d_b1 = [((i * 7 + 2) % 19 - 9) * 0.03 for i in range(32 * r1)]
+        d_a2 = [((i * 3 + 4) % 17 - 8) * 0.04 for i in range(r2 * 64)]
+        d_b2 = [((i * 11 + 1) % 15 - 7) * 0.04 for i in range(32 * r2)]
+
+        # 3D MoE gate/up: k_in=32, n_out=16, n_exp=4; down: k_in=16, n_out=32, n_exp=4
+        g_a1 = [((i * 7 + 3) % 23 - 11) * 0.03 for i in range(n_exp * r1 * 32)]
+        g_b1 = [((i * 5 + 2) % 17 - 8) * 0.03 for i in range(n_exp * 16 * r1)]
+        g_a2 = [((i * 9 + 1) % 19 - 9) * 0.025 for i in range(n_exp * r2 * 32)]
+        g_b2 = [((i * 3 + 5) % 15 - 7) * 0.025 for i in range(n_exp * 16 * r2)]
+
+        u_a1 = [((i * 11 + 2) % 19 - 9) * 0.035 for i in range(n_exp * r1 * 32)]
+        u_b1 = [((i * 13 + 1) % 17 - 8) * 0.035 for i in range(n_exp * 16 * r1)]
+        u_a2 = [((i * 5 + 3) % 15 - 7) * 0.03 for i in range(n_exp * r2 * 32)]
+        u_b2 = [((i * 7 + 4) % 21 - 10) * 0.03 for i in range(n_exp * 16 * r2)]
+
+        dn_a1 = [((i * 3 + 2) % 17 - 8) * 0.03 for i in range(n_exp * r1 * 16)]
+        dn_b1 = [((i * 9 + 5) % 19 - 9) * 0.03 for i in range(n_exp * 32 * r1)]
+        dn_a2 = [((i * 7 + 1) % 15 - 7) * 0.04 for i in range(n_exp * r2 * 16)]
+        dn_b2 = [((i * 5 + 3) % 13 - 6) * 0.04 for i in range(n_exp * 32 * r2)]
+
+        p1 = self._make_simple_gguf(
+            "q8_all1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [64, r1], d_a1),
+                ("blk.0.attn_q.weight.lora_b", [r1, 32], d_b1),
+                ("blk.2.ffn_gate_exps.weight.lora_a", [32, r1, n_exp], g_a1),
+                ("blk.2.ffn_gate_exps.weight.lora_b", [r1, 16, n_exp], g_b1),
+                ("blk.2.ffn_up_exps.weight.lora_a", [32, r1, n_exp], u_a1),
+                ("blk.2.ffn_up_exps.weight.lora_b", [r1, 16, n_exp], u_b1),
+                ("blk.2.ffn_down_exps.weight.lora_a", [16, r1, n_exp], dn_a1),
+                ("blk.2.ffn_down_exps.weight.lora_b", [r1, 32, n_exp], dn_b1),
+            ],
+            alpha=float(r1),
+        )
+        p2 = self._make_simple_gguf(
+            "q8_all2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [64, r2], d_a2),
+                ("blk.0.attn_q.weight.lora_b", [r2, 32], d_b2),
+                ("blk.2.ffn_gate_exps.weight.lora_a", [32, r2, n_exp], g_a2),
+                ("blk.2.ffn_gate_exps.weight.lora_b", [r2, 16, n_exp], g_b2),
+                ("blk.2.ffn_up_exps.weight.lora_a", [32, r2, n_exp], u_a2),
+                ("blk.2.ffn_up_exps.weight.lora_b", [r2, 16, n_exp], u_b2),
+                ("blk.2.ffn_down_exps.weight.lora_a", [16, r2, n_exp], dn_a2),
+                ("blk.2.ffn_down_exps.weight.lora_b", [r2, 32, n_exp], dn_b2),
+            ],
+            alpha=float(r2),
+        )
+
+        # Verify byte-for-byte parity between NumPy and pure-Python Q8_0 encoders
+        sample_vals = g_a1[:128]
+        q8_np = merger.f32_to_q8_0_bytes(sample_vals, force_pure_python=False)
+        q8_py = merger.f32_to_q8_0_bytes(sample_vals, force_pure_python=True)
+        self.assertEqual(len(q8_np), (128 // 32) * 34)
+        self.assertEqual(q8_np, q8_py)
+
+        # Verify exact mix_gguf_lora.hpp 34-byte block layout (uint16_t d_f16 + int8_t qs[32])
+        for b in range(len(sample_vals) // 32):
+            blk = q8_np[b * 34:(b + 1) * 34]
+            self.assertEqual(len(blk), 34)
+            d_u16 = struct.unpack("<H", blk[:2])[0]
+            d_f16 = struct.unpack("<e", struct.pack("<H", d_u16))[0]
+            qs = struct.unpack("<32b", blk[2:])
+            self.assertGreaterEqual(d_f16, 0.0)
+            for k in range(32):
+                self.assertGreaterEqual(qs[k], -127)
+                self.assertLessEqual(qs[k], 127)
+                self.assertAlmostEqual(d_f16 * float(qs[k]), sample_vals[b * 32 + k], delta=5e-3)
+
+        for pure_py in (False, True):
+            out_q8 = self.tmp_dir / f"q8_all_merged_{pure_py}.gguf"
+            res = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_q8),
+                out_dtype="q8_0",
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res["out_dtype"], "q8_0")
+            self.assertEqual(res["f16_fallback_tensors"], [])
+            self.assertAlmostEqual(res["estimated_vram_savings_pct"], 46.88, delta=0.02)
+
+            loaded = merger.read_gguf_lora(str(out_q8))
+            for base in (
+                "blk.0.attn_q.weight",
+                "blk.2.ffn_gate_exps.weight",
+                "blk.2.ffn_up_exps.weight",
+                "blk.2.ffn_down_exps.weight",
+            ):
+                pair = loaded["pairs"][base]
+                self.assertEqual(pair["a_ttype"], merger.GGML_TYPE_Q8_0, f"{base}.lora_a not Q8_0")
+                self.assertEqual(pair["b_ttype"], merger.GGML_TYPE_Q8_0, f"{base}.lora_b not Q8_0")
+
+            # Verify 2D dense round-trip
+            p_dense = loaded["pairs"]["blk.0.attn_q.weight"]
+            m_d1 = _matmul(d_b1, d_a1, 32, r1, 64)
+            m_d2 = _matmul(d_b2, d_a2, 32, r2, 64)
+            exp_d = [[m_d1[o][k] + m_d2[o][k] for k in range(64)] for o in range(32)]
+            act_d = _matmul(p_dense["b"], p_dense["a"], 32, r_m, 64)
+            self.assertLess(_max_abs_diff(act_d, exp_d), 3e-2)
+
+            # Verify all three 3D MoE tensors round-trip per expert
+            moe_specs = [
+                ("blk.2.ffn_gate_exps.weight", 32, 16, g_a1, g_b1, g_a2, g_b2),
+                ("blk.2.ffn_up_exps.weight", 32, 16, u_a1, u_b1, u_a2, u_b2),
+                ("blk.2.ffn_down_exps.weight", 16, 32, dn_a1, dn_b1, dn_a2, dn_b2),
+            ]
+            for base, k_in, n_out, a1_all, b1_all, a2_all, b2_all in moe_specs:
+                pair = loaded["pairs"][base]
+                self.assertEqual((pair["k_in"], pair["rank"], pair["n_out"], pair["n_exp"]), (k_in, r_m, n_out, n_exp))
+                for e in range(n_exp):
+                    m1 = _matmul(
+                        b1_all[e * n_out * r1:(e + 1) * n_out * r1],
+                        a1_all[e * r1 * k_in:(e + 1) * r1 * k_in],
+                        n_out, r1, k_in,
+                    )
+                    m2 = _matmul(
+                        b2_all[e * n_out * r2:(e + 1) * n_out * r2],
+                        a2_all[e * r2 * k_in:(e + 1) * r2 * k_in],
+                        n_out, r2, k_in,
+                    )
+                    exp_e = [[m1[o][k] + m2[o][k] for k in range(k_in)] for o in range(n_out)]
+                    act_e = _matmul(
+                        pair["b"][e * n_out * r_m:(e + 1) * n_out * r_m],
+                        pair["a"][e * r_m * k_in:(e + 1) * r_m * k_in],
+                        n_out, r_m, k_in,
+                    )
+                    self.assertLess(_max_abs_diff(act_e, exp_e), 3e-2, f"round-trip mismatch for {base} exp={e}")
 
 if __name__ == "__main__":
     unittest.main()

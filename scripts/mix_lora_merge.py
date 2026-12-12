@@ -120,11 +120,19 @@ HF_LAYER_MODULE_TO_GGUF: Dict[str, str] = {
     "mlp.shared_expert.gate_proj": "ffn_gate_shexp.weight",
     "mlp.shared_expert.up_proj": "ffn_up_shexp.weight",
     "mlp.shared_expert.down_proj": "ffn_down_shexp.weight",
+    "mlp.experts.gate_proj": "ffn_gate_exps.weight",
+    "experts.gate_proj": "ffn_gate_exps.weight",
+    "ffn_gate_exps": "ffn_gate_exps.weight",
+    "mlp.experts.up_proj": "ffn_up_exps.weight",
+    "experts.up_proj": "ffn_up_exps.weight",
+    "ffn_up_exps": "ffn_up_exps.weight",
     "mlp.experts.down_proj": "ffn_down_exps.weight",
+    "experts.down_proj": "ffn_down_exps.weight",
+    "ffn_down_exps": "ffn_down_exps.weight",
 }
 
 _HF_LAYER_KEY_RE = re.compile(
-    r"^(?:base_model\.model\.)?(?:(?:model\.language_model|language_model\.model|model|language_model)\.)?layers\.(\d+)\.(.+?)\.lora_([AB])(?:\.[^.]+)?\.weight$"
+    r"^(?:base_model\.model\.)?(?:(?:model\.language_model|language_model\.model|model|language_model)\.)?(?:layers|blk)\.(\d+)\.(.+?)\.lora_([AB])(?:\.[^.]+)?\.weight$"
 )
 _HF_LM_HEAD_KEY_RE = re.compile(
     r"^(?:base_model\.model\.)?(?:(?:model\.language_model|language_model\.model|model|language_model)\.)?lm_head\.lora_([AB])(?:\.[^.]+)?\.weight$"
@@ -1028,6 +1036,8 @@ def _canonical_target_for_base(base: str) -> Tuple[int, str, str]:
                 "ffn_gate_shexp.weight": "sh_gate",
                 "ffn_up_shexp.weight": "sh_up",
                 "ffn_down_shexp.weight": "sh_down",
+                "ffn_gate_exps.weight": "moe_gate",
+                "ffn_up_exps.weight": "moe_up",
                 "ffn_down_exps.weight": "moe_down",
             }
             return layer_idx, suffix, canon_map.get(suffix, "")
@@ -1944,6 +1954,8 @@ def map_hf_peft_key_to_gguf(key: str) -> Optional[Tuple[str, str, str]]:
         module_path = m_layer.group(2)
         role = "lora_a" if m_layer.group(3) == "A" else "lora_b"
         gguf_suffix = HF_LAYER_MODULE_TO_GGUF.get(module_path)
+        if gguf_suffix is None and module_path.endswith(".weight"):
+            gguf_suffix = HF_LAYER_MODULE_TO_GGUF.get(module_path[:-7])
         if gguf_suffix is None:
             return None
         base = f"blk.{layer_idx}.{gguf_suffix}"
@@ -1998,6 +2010,7 @@ def convert_safetensors_to_gguf(
     alpha_override: Optional[float] = None,
     strict: bool = False,
     out_dtype: str = "f16",
+    force_pure_python: bool = False,
 ) -> Dict[str, Any]:
     """Convert HuggingFace PEFT safetensors + adapter_config.json to FP16 or Q8_0 GGUF v3 LoRA."""
     if out_dtype not in VALID_OUT_DTYPES:
@@ -2072,7 +2085,9 @@ def convert_safetensors_to_gguf(
                 out_bytes = _safetensors_raw_to_f16_bytes(raw, dtype, n_elems)
             else:
                 vals_f32 = _safetensors_raw_to_f32_array(raw, dtype, n_elems)
-                out_ttype, out_bytes, fb = _encode_output_tensor(vals_f32, out_dtype)
+                out_ttype, out_bytes, fb = _encode_output_tensor(
+                    vals_f32, out_dtype, force_pure_python=force_pure_python
+                )
                 if fb:
                     f16_fallback_tensors.append(gguf_name)
             source_dtypes[dtype] = source_dtypes.get(dtype, 0) + 1

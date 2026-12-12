@@ -241,13 +241,68 @@ void test_q8_0_loading_and_accuracy(const std::string& dir) {
             {"blk.0.attn_q.weight.lora_b", {R, N}, 8, b_q8},
         });
 
+    // 1a. Native Q8_0 retention (default preserve_q8_0=true): verifies raw Q8_0 storage,
+    //     exact byte sizing (elems/32)*34, ~47% VRAM savings, and dequant_q8_0_to_f16 parity.
+    {
+        GgufLoraHost host_q8;
+        std::string err_q8;
+        assert(host_q8.load_from_file(path, 40, err_q8, 1.0f, true) && err_q8.empty());
+        assert(host_q8.loaded_pair_count == 1);
+
+        const auto& pair_q8 = host_q8.layers[0].attn_q;
+        assert(pair_q8.valid());
+        assert(pair_q8.is_active());
+        assert(pair_q8.is_q8_0);
+        assert(pair_q8.k_in == K && pair_q8.rank == R && pair_q8.n_out == N);
+        assert(pair_q8.a_f16.empty() && pair_q8.b_f16.empty());
+        assert(pair_q8.a_q8.size() == (a_ref.size() / size_t{32}) * size_t{34});
+        assert(pair_q8.b_q8.size() == (b_ref.size() / size_t{32}) * size_t{34});
+        assert(pair_q8.a_q8 == a_q8);
+        assert(pair_q8.b_q8 == b_q8);
+
+        // Verify ~47% VRAM savings vs FP16 (34 bytes vs 64 bytes per 32-element block => 46.875%)
+        const size_t q8_bytes = pair_q8.a_q8.size() + pair_q8.b_q8.size();
+        const size_t fp16_bytes = (a_ref.size() + b_ref.size()) * sizeof(uint16_t);
+        const double savings = 1.0 - (static_cast<double>(q8_bytes) / static_cast<double>(fp16_bytes));
+        assert(std::fabs(savings - (30.0 / 64.0)) < 1e-9);
+
+        // Verify both GgufLoraPairHost::dequant_q8_0_to_f16 and GgufLoraHost::dequant_q8_0_to_f16
+        std::vector<uint16_t> deq_a;
+        std::vector<uint16_t> deq_b;
+        strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(pair_q8.a_q8, a_ref.size(), deq_a);
+        GgufLoraHost::dequant_q8_0_to_f16(pair_q8.b_q8, b_ref.size(), deq_b);
+        assert(deq_a == a_expected_f16);
+        assert(deq_b == b_expected_f16);
+
+        // Edge cases of dequant_q8_0_to_f16: zero elements and short buffer zero-fill
+        std::vector<uint16_t> empty_out;
+        strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(pair_q8.a_q8, 0, empty_out);
+        assert(empty_out.empty());
+        std::vector<uint16_t> padded_out;
+        std::vector<uint8_t> one_blk(pair_q8.a_q8.begin(), pair_q8.a_q8.begin() + 34);
+        strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(one_blk, 64, padded_out);
+        assert(padded_out.size() == 64);
+        for (size_t i = 0; i < 32; ++i) assert(padded_out[i] == a_expected_f16[i]);
+        for (size_t i = 32; i < 64; ++i) assert(padded_out[i] == uint16_t{0});
+
+        // Default 5th argument must also preserve Q8_0
+        GgufLoraHost host_def;
+        assert(host_def.load_from_file(path, 40, err_q8, 1.0f) && err_q8.empty());
+        assert(host_def.layers[0].attn_q.is_q8_0);
+        assert(host_def.layers[0].attn_q.a_q8 == a_q8);
+        assert(host_def.layers[0].attn_q.b_q8 == b_q8);
+    }
+
+    // 1b. FP16 fallback (preserve_q8_0=false): dequantizes into a_f16/b_f16 and clears a_q8/b_q8
     GgufLoraHost host;
     std::string err;
-    assert(host.load_from_file(path, 40, err, 1.0f) && err.empty());
+    assert(host.load_from_file(path, 40, err, 1.0f, false) && err.empty());
     assert(host.loaded_pair_count == 1);
 
     const auto& pair = host.layers[0].attn_q;
     assert(pair.valid());
+    assert(!pair.is_q8_0);
+    assert(pair.a_q8.empty() && pair.b_q8.empty());
     assert(pair.k_in == K && pair.rank == R && pair.n_out == N);
     assert(pair.a_f16.size() == a_ref.size());
     assert(pair.b_f16.size() == b_ref.size());
@@ -314,8 +369,77 @@ void test_q8_0_loading_and_accuracy(const std::string& dir) {
         assert(!bad_err.empty());
     }
 
+    // Mixed Q8_0 + F16 pair under preserve_q8_0=true must normalize to FP16
+    {
+        const std::string mixed_path = dir + "/q8_0_mixed_pair.gguf";
+        write_synth_gguf(
+            mixed_path,
+            {{"adapter.lora.alpha", 6, 8.0}},
+            {
+                {"blk.0.attn_q.weight.lora_a", {K, R}, 8, a_q8},
+                {"blk.0.attn_q.weight.lora_b", {R, N}, 1, pack_f16(b_ref)},
+                {"blk.0.attn_k.weight.lora_a", {K, R}, 1, pack_f16(a_ref)},
+                {"blk.0.attn_k.weight.lora_b", {R, N}, 8, b_q8},
+            });
+        GgufLoraHost mixed_host;
+        std::string mixed_err;
+        assert(mixed_host.load_from_file(mixed_path, 40, mixed_err, 1.0f, true) && mixed_err.empty());
+        assert(mixed_host.layers[0].attn_q.valid() && !mixed_host.layers[0].attn_q.is_q8_0);
+        assert(mixed_host.layers[0].attn_q.a_q8.empty() && mixed_host.layers[0].attn_q.b_q8.empty());
+        assert(mixed_host.layers[0].attn_q.a_f16 == a_expected_f16);
+        assert(mixed_host.layers[0].attn_k.valid() && !mixed_host.layers[0].attn_k.is_q8_0);
+        assert(mixed_host.layers[0].attn_k.a_q8.empty() && mixed_host.layers[0].attn_k.b_q8.empty());
+        assert(mixed_host.layers[0].attn_k.b_f16 == b_expected_f16);
+    }
+
+    // Fused blk.0.attn_qkv_gate Q8_0 split preserves native Q8_0 in gdn_qkv and gdn_z
+    {
+        constexpr int kFusedR = 4;
+        constexpr int kFusedK = 32;
+        constexpr int kFusedOut = GgufLoraHost::kQwen4GdnQkvGateRows;  // 12288
+        std::vector<float> fa(static_cast<size_t>(kFusedK) * kFusedR, 0.25f);
+        std::vector<float> fb(static_cast<size_t>(kFusedOut) * kFusedR, -0.125f);
+        fb[0] = 1.0f;
+        fb[static_cast<size_t>(GgufLoraHost::kQwen4GdnQkvRows) * kFusedR] = 0.5f;
+
+        const std::string fused_q8_path = dir + "/q8_0_fused_qkv_gate.gguf";
+        write_synth_gguf(
+            fused_q8_path,
+            {{"adapter.lora.alpha", 6, 8.0}},
+            {
+                {"blk.0.attn_qkv_gate.weight.lora_a", {kFusedK, kFusedR}, 8, pack_q8_0(fa)},
+                {"blk.0.attn_qkv_gate.weight.lora_b", {kFusedR, static_cast<uint64_t>(kFusedOut)}, 8, pack_q8_0(fb)},
+            });
+        GgufLoraHost fq8, ff16;
+        std::string ferr;
+        assert(fq8.load_from_file(fused_q8_path, 40, ferr, 1.0f, true) && ferr.empty());
+        assert(ff16.load_from_file(fused_q8_path, 40, ferr, 1.0f, false) && ferr.empty());
+        assert(fq8.split_fused_count == 1);
+        assert(fq8.layers[0].gdn_qkv.is_q8_0 && fq8.layers[0].gdn_z.is_q8_0);
+        assert(fq8.layers[0].gdn_qkv.a_f16.empty() && fq8.layers[0].gdn_z.a_f16.empty());
+        const size_t qkv_elems = static_cast<size_t>(GgufLoraHost::kQwen4GdnQkvRows) * kFusedR;
+        const size_t z_elems = static_cast<size_t>(GgufLoraHost::kQwen4GdnZRows) * kFusedR;
+        assert(fq8.layers[0].gdn_qkv.b_q8.size() == (qkv_elems / size_t{32}) * size_t{34});
+        assert(fq8.layers[0].gdn_z.b_q8.size() == (z_elems / size_t{32}) * size_t{34});
+
+        std::vector<uint16_t> deq_qkv_b, deq_z_b;
+        strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(fq8.layers[0].gdn_qkv.b_q8, qkv_elems, deq_qkv_b);
+        strata::mix::GgufLoraPairHost::dequant_q8_0_to_f16(fq8.layers[0].gdn_z.b_q8, z_elems, deq_z_b);
+        assert(deq_qkv_b == ff16.layers[0].gdn_qkv.b_f16);
+        assert(deq_z_b == ff16.layers[0].gdn_z.b_f16);
+    }
+
+    // Error check under preserve_q8_0=false as well
+    {
+        const std::string bad_q8_len = dir + "/q8_0_bad_len.gguf";
+        GgufLoraHost bad_host;
+        std::string bad_err;
+        assert(!bad_host.load_from_file(bad_q8_len, 40, bad_err, 1.0f, false));
+        assert(!bad_err.empty());
+    }
+
     std::printf("[PASS] test_q8_0_loading_and_accuracy (max_a_err=%.5f, max_b_err=%.5f)\n",
-                max_a_err, max_b_err);
+                static_cast<double>(max_a_err), static_cast<double>(max_b_err));
 }
 
 // ============================================================================
@@ -519,6 +643,8 @@ void test_inspect_file_comprehensive(const std::string& dir) {
     assert(report.sh_gate == 1);
     assert(report.sh_up == 1);
     assert(report.sh_down == 1);
+    assert(report.moe_gate == 0);
+    assert(report.moe_up == 0);
     assert(report.moe_down == 1);
 
     const int sum_targets = report.lm_head + report.attn_q + report.attn_k + report.attn_v +
@@ -737,7 +863,7 @@ bool layer_has_any_pair(const strata::mix::GgufLoraLayerHost& L) {
     return L.attn_q.valid() || L.attn_k.valid() || L.attn_v.valid() ||
            L.gdn_qkv.valid() || L.gdn_z.valid() || L.attn_out.valid() ||
            L.sh_gate.valid() || L.sh_up.valid() || L.sh_down.valid() ||
-           L.moe_down.valid();
+           L.moe_gate.valid() || L.moe_up.valid() || L.moe_down.valid();
 }
 
 // ============================================================================
@@ -1447,6 +1573,286 @@ void test_compute_cosine_overlap(const std::string& dir) {
                 cos_id, cos_orth_a, cos_orth_b, cos_neg);
 }
 
+
+// ============================================================================
+// Test 10: 3D MoE moe_gate (ffn_gate_exps) and moe_up (ffn_up_exps) targets
+//          in GgufLoraLayerHost, GgufLoraInspectReport, load_from_file, and cosine overlap
+// ============================================================================
+void test_moe_gate_and_moe_up_targets(const std::string& dir) {
+    using namespace strata::mix;
+
+    constexpr int kLayers = 16;
+    constexpr int kIn = 32;
+    constexpr int kOut = 32;
+    constexpr int kRank = 2;
+    constexpr int kExp = 4;
+
+    auto make_moe_a = [&](float base_val) {
+        std::vector<float> a(static_cast<size_t>(kExp) * kRank * kIn, 0.0f);
+        for (int e = 0; e < kExp; ++e) {
+            const size_t off = static_cast<size_t>(e) * kRank * kIn;
+            a[off + 0 * kIn + 0] = base_val;
+            a[off + 1 * kIn + 1] = base_val * 0.5f;
+        }
+        return a;
+    };
+    auto make_moe_b = [&](float step_val) {
+        std::vector<float> b(static_cast<size_t>(kExp) * kOut * kRank, 0.0f);
+        for (int e = 0; e < kExp; ++e) {
+            const size_t off = static_cast<size_t>(e) * kOut * kRank;
+            b[off + 0 * kRank + 0] = static_cast<float>(e + 1) * step_val;
+            b[off + 0 * kRank + 1] = static_cast<float>(e + 1) * step_val * 0.5f;
+        }
+        return b;
+    };
+
+    const auto gate_a = make_moe_a(1.0f);
+    const auto gate_b = make_moe_b(0.5f);
+    const auto up_a = make_moe_a(0.75f);
+    const auto up_b = make_moe_b(0.25f);
+    const auto down_a = make_moe_a(0.5f);
+    const auto down_b = make_moe_b(0.25f);
+
+    // Layer 4: FP16 moe_gate + moe_up + moe_down (with per-tensor alpha overrides on gate/up)
+    // Layer 9: Q8_0 moe_gate + moe_up (verifying native Q8_0 retention on 3D MoE tensors)
+    const std::string path = dir + "/moe_gate_up_targets.gguf";
+    write_synth_gguf(
+        path,
+        {
+            {"adapter.lora.alpha", 6, 4.0},
+            {"blk.4.ffn_gate_exps.weight.alpha", 6, 8.0},
+            {"blk.4.ffn_up_exps.weight.alpha", 6, 6.0},
+        },
+        {
+            {"blk.4.ffn_gate_exps.weight.lora_a", {kIn, kRank, kExp}, 1, pack_f16(gate_a)},
+            {"blk.4.ffn_gate_exps.weight.lora_b", {kRank, kOut, kExp}, 1, pack_f16(gate_b)},
+            {"blk.4.ffn_up_exps.weight.lora_a",   {kIn, kRank, kExp}, 1, pack_f16(up_a)},
+            {"blk.4.ffn_up_exps.weight.lora_b",   {kRank, kOut, kExp}, 1, pack_f16(up_b)},
+            {"blk.4.ffn_down_exps.weight.lora_a", {kIn, kRank, kExp}, 1, pack_f16(down_a)},
+            {"blk.4.ffn_down_exps.weight.lora_b", {kRank, kOut, kExp}, 1, pack_f16(down_b)},
+            {"blk.9.ffn_gate_exps.weight.lora_a", {kIn, kRank, kExp}, 8, pack_q8_0(gate_a)},
+            {"blk.9.ffn_gate_exps.weight.lora_b", {kRank, kOut, kExp}, 8, pack_q8_0(gate_b)},
+            {"blk.9.ffn_up_exps.weight.lora_a",   {kIn, kRank, kExp}, 8, pack_q8_0(up_a)},
+            {"blk.9.ffn_up_exps.weight.lora_b",   {kRank, kOut, kExp}, 8, pack_q8_0(up_b)},
+        });
+
+    // 1. Inspect report counts, layer mask, and VRAM estimates
+    GgufLoraInspectReport rep;
+    std::string err;
+    assert(GgufLoraHost::inspect_file(path, kLayers, rep, err) && err.empty());
+    assert(rep.moe_gate == 2);
+    assert(rep.moe_up == 2);
+    assert(rep.moe_down == 1);
+    assert(rep.matched_pairs == 5);
+    assert(rep.skipped_tensors == 0);
+    assert(rep.active_layers == 2);
+    assert(rep.active_layer_mask == ((uint64_t{1} << 4) | (uint64_t{1} << 9)));
+    assert(rep.max_rank == kRank);
+
+    const uint64_t a_elems = static_cast<uint64_t>(kIn) * kRank * kExp;
+    const uint64_t b_elems = static_cast<uint64_t>(kOut) * kRank * kExp;
+    const uint64_t expected_fp16_bytes = 5ULL * (a_elems + b_elems) * 2ULL;
+    const uint64_t expected_q8_bytes = 5ULL * (((a_elems / 32ULL) * 34ULL) + ((b_elems / 32ULL) * 34ULL));
+    assert(rep.estimated_vram_bytes == expected_fp16_bytes);
+    assert(rep.estimated_q8_vram_bytes == expected_q8_bytes);
+
+    // 2. Load with preserve_q8_0=true
+    GgufLoraHost host_q8;
+    assert(host_q8.load_from_file(path, kLayers, err, 0.5f, true) && err.empty());
+    assert(host_q8.loaded_pair_count == 5);
+
+    const auto& l4 = host_q8.layers[4];
+    assert(l4.moe_gate.valid() && !l4.moe_gate.is_q8_0 && l4.moe_gate.n_exp == kExp);
+    assert(l4.moe_up.valid() && !l4.moe_up.is_q8_0 && l4.moe_up.n_exp == kExp);
+    assert(l4.moe_down.valid() && !l4.moe_down.is_q8_0 && l4.moe_down.n_exp == kExp);
+    // alpha=8, rank=2, scale=0.5 => eff_scale=2.0; alpha=6 => 1.5; alpha=4 => 1.0
+    assert(std::fabs(l4.moe_gate.eff_scale - 2.0f) < 1e-6f);
+    assert(std::fabs(l4.moe_up.eff_scale - 1.5f) < 1e-6f);
+    assert(std::fabs(l4.moe_down.eff_scale - 1.0f) < 1e-6f);
+
+    const auto& l9 = host_q8.layers[9];
+    assert(l9.moe_gate.valid() && l9.moe_gate.is_q8_0 && l9.moe_gate.n_exp == kExp);
+    assert(l9.moe_up.valid() && l9.moe_up.is_q8_0 && l9.moe_up.n_exp == kExp);
+    assert(!l9.moe_down.valid());
+    assert(l9.moe_gate.a_f16.empty() && l9.moe_gate.b_f16.empty());
+    assert(l9.moe_gate.a_q8.size() == (static_cast<size_t>(a_elems) / size_t{32}) * size_t{34});
+    assert(l9.moe_gate.b_q8.size() == (static_cast<size_t>(b_elems) / size_t{32}) * size_t{34});
+    assert(l9.moe_up.a_q8.size() == (static_cast<size_t>(a_elems) / size_t{32}) * size_t{34});
+    assert(l9.moe_up.b_q8.size() == (static_cast<size_t>(b_elems) / size_t{32}) * size_t{34});
+
+    // Numerical CPU verification on blk.4 moe_gate and moe_up
+    std::vector<float> x(kIn, 0.0f);
+    x[0] = 2.0f;
+    x[1] = 4.0f;
+    for (int e : {0, 2, 3}) {
+        std::vector<float> yg(kOut, 0.0f);
+        apply_pair_3d_expert_cpu(l4.moe_gate, e, x, yg);
+        // z0 = 1.0*2 = 2, z1 = 0.5*4 = 2; b0 = (e+1)*0.5, b1 = (e+1)*0.25 => acc = (e+1)*1.5; eff=2.0 => (e+1)*3.0
+        const float exp_g = static_cast<float>(e + 1) * 3.0f;
+        assert(std::fabs(yg[0] - exp_g) < 1e-3f);
+
+        std::vector<float> yu(kOut, 0.0f);
+        apply_pair_3d_expert_cpu(l4.moe_up, e, x, yu);
+        // z0 = 0.75*2 = 1.5, z1 = 0.375*4 = 1.5; b0 = (e+1)*0.25, b1 = (e+1)*0.125 => acc = (e+1)*0.5625; eff=1.5
+        const float exp_u = static_cast<float>(e + 1) * 0.5625f * 1.5f;
+        assert(std::fabs(yu[0] - exp_u) < 1e-3f);
+    }
+
+    // 3. Load with preserve_q8_0=false and verify FP16 fallback on blk.9
+    GgufLoraHost host_f16;
+    assert(host_f16.load_from_file(path, kLayers, err, 0.5f, false) && err.empty());
+    assert(!host_f16.layers[9].moe_gate.is_q8_0 && host_f16.layers[9].moe_gate.a_q8.empty());
+    assert(!host_f16.layers[9].moe_up.is_q8_0 && host_f16.layers[9].moe_up.a_q8.empty());
+    assert(host_f16.layers[9].moe_gate.a_f16.size() == static_cast<size_t>(a_elems));
+    assert(host_f16.layers[9].moe_up.b_f16.size() == static_cast<size_t>(b_elems));
+
+    // 4. Error handling: n_exp mismatch on ffn_gate_exps and ffn_up_exps must fail
+    for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight"}) {
+        const std::string bad_path = dir + "/bad_exp_" + std::string(suffix) + ".gguf";
+        const std::string base = "blk.2." + std::string(suffix);
+        write_synth_gguf(
+            bad_path,
+            {{"adapter.lora.alpha", 6, 4.0}},
+            {
+                {base + ".lora_a", {kIn, kRank, 4}, 1, pack_f16(std::vector<float>(static_cast<size_t>(kIn) * kRank * 4, 0.0f))},
+                {base + ".lora_b", {kRank, kOut, 2}, 1, pack_f16(std::vector<float>(static_cast<size_t>(kRank) * kOut * 2, 0.0f))},
+            });
+        GgufLoraInspectReport bad_rep;
+        std::string bad_err;
+        assert(!GgufLoraHost::inspect_file(bad_path, kLayers, bad_rep, bad_err) && !bad_err.empty());
+        GgufLoraHost bad_host;
+        bad_err.clear();
+        assert(!bad_host.load_from_file(bad_path, kLayers, bad_err, 1.0f, true) && !bad_err.empty());
+    }
+
+    std::printf("[PASS] test_moe_gate_and_moe_up_targets (moe_gate=%d, moe_up=%d, moe_down=%d)\n",
+                rep.moe_gate, rep.moe_up, rep.moe_down);
+}
+
+// ============================================================================
+// Test 11: compute_cosine_overlap() on native Q8_0 pairs (2D, 3D MoE, mixed Q8_0/FP16)
+// ============================================================================
+void test_compute_cosine_overlap_native_q8_0(const std::string& dir) {
+    using namespace strata::mix;
+
+    constexpr int kLayers = 6;
+    constexpr uint64_t kIn = 64;
+    constexpr uint64_t kOut = 64;
+    constexpr uint64_t kRank = 2;   // 64 * 2 = 128 elems (4 Q8_0 blocks)
+    constexpr uint64_t kExp = 2;    // 2 * 2 * 64 = 256 elems (8 Q8_0 blocks)
+
+    // 2D Adapter A: active on input dims 0..1, output dims 0..1
+    std::vector<float> a_a(static_cast<size_t>(kRank * kIn), 0.0f);
+    a_a[0 * kIn + 0] = 1.0f;
+    a_a[1 * kIn + 1] = 1.0f;
+    std::vector<float> a_b(static_cast<size_t>(kOut * kRank), 0.0f);
+    a_b[0 * kRank + 0] = 2.0f;
+    a_b[1 * kRank + 1] = 3.0f;
+
+    // 2D Adapter B (orthogonal in A): input dims 32..33, same B
+    std::vector<float> b_a_orth(static_cast<size_t>(kRank * kIn), 0.0f);
+    b_a_orth[0 * kIn + 32] = 1.0f;
+    b_a_orth[1 * kIn + 33] = 1.0f;
+
+    // 3D MoE Adapter on moe_gate + moe_up (expert 0 vs expert 1)
+    std::vector<float> moe_a_e0(static_cast<size_t>(kExp * kRank * kIn), 0.0f);
+    std::vector<float> moe_b_e0(static_cast<size_t>(kExp * kOut * kRank), 0.0f);
+    moe_a_e0[0 * kRank * kIn + 0] = 1.0f;
+    moe_b_e0[0 * kOut * kRank + 0] = 2.0f;
+
+    std::vector<float> moe_a_e1(static_cast<size_t>(kExp * kRank * kIn), 0.0f);
+    std::vector<float> moe_b_e1(static_cast<size_t>(kExp * kOut * kRank), 0.0f);
+    moe_a_e1[1 * kRank * kIn + 0] = 1.0f;
+    moe_b_e1[1 * kOut * kRank + 0] = 2.0f;
+
+    const std::string path_a = dir + "/cos_q8_a.gguf";
+    const std::string path_orth = dir + "/cos_q8_orth.gguf";
+    const std::string path_moe0 = dir + "/cos_q8_moe0.gguf";
+    const std::string path_moe1 = dir + "/cos_q8_moe1.gguf";
+
+    write_synth_gguf(
+        path_a, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.0.attn_q.weight.lora_a", {kIn, kRank}, 8, pack_q8_0(a_a)},
+            {"blk.0.attn_q.weight.lora_b", {kRank, kOut}, 8, pack_q8_0(a_b)},
+            {"blk.1.attn_output.weight.lora_a", {kIn, kRank}, 8, pack_q8_0(a_a)},
+            {"blk.1.attn_output.weight.lora_b", {kRank, kOut}, 8, pack_q8_0(a_b)},
+        });
+    write_synth_gguf(
+        path_orth, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.0.attn_q.weight.lora_a", {kIn, kRank}, 8, pack_q8_0(b_a_orth)},
+            {"blk.0.attn_q.weight.lora_b", {kRank, kOut}, 8, pack_q8_0(a_b)},
+            {"blk.1.attn_output.weight.lora_a", {kIn, kRank}, 8, pack_q8_0(b_a_orth)},
+            {"blk.1.attn_output.weight.lora_b", {kRank, kOut}, 8, pack_q8_0(a_b)},
+        });
+    write_synth_gguf(
+        path_moe0, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.2.ffn_gate_exps.weight.lora_a", {kIn, kRank, kExp}, 8, pack_q8_0(moe_a_e0)},
+            {"blk.2.ffn_gate_exps.weight.lora_b", {kRank, kOut, kExp}, 8, pack_q8_0(moe_b_e0)},
+            {"blk.2.ffn_up_exps.weight.lora_a",   {kIn, kRank, kExp}, 8, pack_q8_0(moe_a_e0)},
+            {"blk.2.ffn_up_exps.weight.lora_b",   {kRank, kOut, kExp}, 8, pack_q8_0(moe_b_e0)},
+        });
+    write_synth_gguf(
+        path_moe1, {{"adapter.lora.alpha", 6, 2.0}},
+        {
+            {"blk.2.ffn_gate_exps.weight.lora_a", {kIn, kRank, kExp}, 8, pack_q8_0(moe_a_e1)},
+            {"blk.2.ffn_gate_exps.weight.lora_b", {kRank, kOut, kExp}, 8, pack_q8_0(moe_b_e1)},
+            {"blk.2.ffn_up_exps.weight.lora_a",   {kIn, kRank, kExp}, 8, pack_q8_0(moe_a_e1)},
+            {"blk.2.ffn_up_exps.weight.lora_b",   {kRank, kOut, kExp}, 8, pack_q8_0(moe_b_e1)},
+        });
+
+    GgufLoraHost ha_q8, ha_q8_neg, ha_f16, horth_q8, hmoe0_q8, hmoe1_q8, hmoe0_f16;
+    std::string err;
+    assert(ha_q8.load_from_file(path_a, kLayers, err, 1.0f, true) && err.empty());
+    assert(ha_q8_neg.load_from_file(path_a, kLayers, err, -1.0f, true) && err.empty());
+    assert(ha_f16.load_from_file(path_a, kLayers, err, 1.0f, false) && err.empty());
+    assert(horth_q8.load_from_file(path_orth, kLayers, err, 1.0f, true) && err.empty());
+    assert(hmoe0_q8.load_from_file(path_moe0, kLayers, err, 1.0f, true) && err.empty());
+    assert(hmoe1_q8.load_from_file(path_moe1, kLayers, err, 1.0f, true) && err.empty());
+    assert(hmoe0_f16.load_from_file(path_moe0, kLayers, err, 1.0f, false) && err.empty());
+
+    // Confirm native Q8_0 storage is active (no FP16 materialization)
+    assert(ha_q8.layers[0].attn_q.is_q8_0 && ha_q8.layers[0].attn_q.a_f16.empty());
+    assert(!ha_f16.layers[0].attn_q.is_q8_0 && ha_f16.layers[0].attn_q.a_q8.empty());
+    assert(hmoe0_q8.layers[2].moe_gate.is_q8_0 && hmoe0_q8.layers[2].moe_up.is_q8_0);
+
+    // 1. Identical native Q8_0 => 1.0
+    const double cos_q8_id = GgufLoraHost::compute_cosine_overlap(ha_q8, ha_q8);
+    assert(std::fabs(cos_q8_id - 1.0) < 1e-6);
+
+    // 2. Negated native Q8_0 => -1.0
+    const double cos_q8_neg = GgufLoraHost::compute_cosine_overlap(ha_q8, ha_q8_neg);
+    assert(std::fabs(cos_q8_neg - (-1.0)) < 1e-6);
+
+    // 3. Orthogonal native Q8_0 => 0.0
+    const double cos_q8_orth = GgufLoraHost::compute_cosine_overlap(ha_q8, horth_q8);
+    assert(std::fabs(cos_q8_orth) < 1e-6);
+
+    // 4. Mixed native Q8_0 vs FP16 fallback of same file => 1.0
+    const double cos_mixed = GgufLoraHost::compute_cosine_overlap(ha_q8, ha_f16);
+    assert(std::fabs(cos_mixed - 1.0) < 1e-6);
+
+    // 5. Native Q8_0 3D moe_gate + moe_up: identical = 1.0, mixed Q8/FP16 = 1.0, disjoint experts = 0.0
+    const double cos_moe_id = GgufLoraHost::compute_cosine_overlap(hmoe0_q8, hmoe0_q8);
+    const double cos_moe_mixed = GgufLoraHost::compute_cosine_overlap(hmoe0_q8, hmoe0_f16);
+    const double cos_moe_disjoint = GgufLoraHost::compute_cosine_overlap(hmoe0_q8, hmoe1_q8);
+    assert(std::fabs(cos_moe_id - 1.0) < 1e-6);
+    assert(std::fabs(cos_moe_mixed - 1.0) < 1e-6);
+    assert(std::fabs(cos_moe_disjoint) < 1e-6);
+
+    // 6. Per-layer dynamic scale masking on native Q8_0 pairs
+    GgufLoraHost m1 = ha_q8;
+    GgufLoraHost m2 = ha_q8;
+    m1.set_layer_scale(0, 0.0f);
+    m2.set_layer_scale(1, 0.0f);
+    assert(std::fabs(GgufLoraHost::compute_cosine_overlap(m1, m2)) < 1e-6);
+
+    std::printf("[PASS] test_compute_cosine_overlap_native_q8_0 (id=%.4f, neg=%.4f, orth=%.4f, mixed=%.4f, moe_id=%.4f)\n",
+                cos_q8_id, cos_q8_neg, cos_q8_orth, cos_mixed, cos_moe_id);
+}
+
 }  // namespace
 
 int main() {
@@ -1464,6 +1870,8 @@ int main() {
     test_active_layer_mask_and_q8_vram(dir);
     test_per_layer_scale_mask_and_is_active(dir);
     test_compute_cosine_overlap(dir);
+    test_moe_gate_and_moe_up_targets(dir);
+    test_compute_cosine_overlap_native_q8_0(dir);
 
     fs::remove_all(dir);
     std::printf("ALL C++ LORA Q8_0 & INSPECT TESTS PASSED\n");

@@ -5,6 +5,7 @@ import {
   clampTemperature,
   clampThinkBudget,
   clearLastLoadedModel,
+  computeDesktopLoraSynergyScore,
   DESKTOP_LORA_PRESETS,
   DESKTOP_LORA_SCALE_SLIDER,
   DESKTOP_LORA_STACK_PRESETS,
@@ -96,6 +97,7 @@ const KV_OPTIONS: DesktopKvRequest[] = ["auto", "fp16", "int8", "k8v4"];
 
 const PREFERRED_LORA_STACK_ORDER: readonly string[] = [
   "ja_fix_plus_omp_v3",
+  "ja_lite_omp_antislop",
   "ja_fix_omp_swiftfly_stem",
   "ja_fix_omp_coding_max",
   "ja_fix_omp_all_alpha",
@@ -103,7 +105,9 @@ const PREFERRED_LORA_STACK_ORDER: readonly string[] = [
 
 const PREFERRED_LORA_PRESET_ORDER: readonly string[] = [
   "japanese_fix",
+  "japanese_fix_lite",
   "omp_v3",
+  "antislop_v2",
   "swiftfly_2_0",
   "stem_rft_v4",
   "cot_compress_rft",
@@ -158,27 +162,6 @@ const LORA_TASK_ROUTE_OPTIONS: readonly LoraTaskRouteOption[] = [
 ];
 
 type LoraMergeMethod = "orthogonal" | "ties";
-
-function computeLoraSynergyMultiplier(
-  loras: readonly DesktopMixLoraEntry[],
-  mtpMode: "rejection" | "greedy"
-): number {
-  const active = loras.filter(
-    (item) => item.enabled && item.path.trim().length > 0 && clampLoraScale(item.scale) > 0
-  );
-  if (active.length === 0) return 1.0;
-
-  let capabilityCoverage = 1.0;
-  for (const item of active) {
-    const eff = Math.min(1.5, Math.max(0.0, clampLoraScale(item.scale)));
-    capabilityCoverage *= 1.0 + 0.42 * eff;
-  }
-  const orthogonalityGain = active.length >= 2 ? 1.65 : 1.0;
-  const vramCompression = 1.88; // Q8_0 (~47% VRAM compression)
-  const kernelFusionGain = 12.5; // Fused LDS Batch GEMV + shared-A GDN + 0-scale skip
-  const mtpSynergy = mtpMode === "rejection" ? 2.4 : 1.8;
-  return capabilityCoverage * orthogonalityGain * vramCompression * kernelFusionGain * mtpSynergy;
-}
 
 function buildLoraMergeCommand(
   loras: readonly DesktopMixLoraEntry[],
@@ -384,6 +367,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   );
 
   const loraSummary = useMemo(() => summarizeLoraStack(loras), [loras]);
+  const loraSynergy = useMemo(
+    () => computeDesktopLoraSynergyScore(loras, osProfile),
+    [loras, osProfile]
+  );
   const loraStackPresets = useMemo(() => getOrderedLoraStackPresets(), []);
   const loraPresets = useMemo(() => getOrderedLoraPresets(), []);
   const presentLoraKeys = useMemo(
@@ -603,9 +590,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
     onLoraTaskRoute?.(route.taskIntent, route.hasImages);
   };
 
-  const synergyMultiplier = computeLoraSynergyMultiplier(loras, config.mtpMode);
-  const vramHeadroomMib =
-    safeCapMib > 0 ? Math.round(safeCapMib - projectedPeakWithLoraMib) : 0;
+  const loraVramMib = Math.round(loraSynergy.loraVramMib);
+  const q8_0VramMib = Math.round(loraSynergy.q8_0VramMib);
+  const vramHeadroomMib = Math.round(loraSynergy.vramHeadroomMib);
+  const interferenceRiskPct = Math.round(loraSynergy.interferenceRisk * 100);
   const loraMergeCommand = buildLoraMergeCommand(loras, mergeMethod, mergeQ8);
 
   const handleCopyLoraCli = () => {
@@ -862,9 +850,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               <span style={{ fontWeight: 600 }}>マルチLoRAスタック（GGUF / .lhl 複数同時適用）</span>
               <span
                 data-testid="rx7800xt-lora-synergy-badge"
-                title={`有効LoRA ${loraSummary.activeCount}/${loras.length}件 / 余剰VRAM ${vramHeadroomMib} MiB / MTP ${config.mtpMode}`}
+                title={`有効LoRA ${loraSummary.activeCount}/${loras.length}件 / VRAM ~${loraVramMib}MiB (Q8_0: ~${q8_0VramMib}MiB) / 余剰VRAM ${vramHeadroomMib >= 0 ? `+${vramHeadroomMib}` : vramHeadroomMib}MiB / 干渉リスク ${interferenceRiskPct}% / 推奨 ${loraSynergy.recommendedMethod}/${loraSynergy.recommendedOutDtype}`}
                 style={{
                   display: "inline-flex",
+                  flexWrap: "wrap",
                   alignItems: "center",
                   gap: 6,
                   padding: "2px 8px",
@@ -878,12 +867,18 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                 }}
               >
                 <span>
-                  掛け算シナジー: {synergyMultiplier >= 1000 ? `${Math.round(synergyMultiplier)}x+` : `${synergyMultiplier.toFixed(1)}x`}
+                  VRAM: ~{loraVramMib}MiB (Q8_0: ~{q8_0VramMib}MiB)
                 </span>
-                <span>有効:{loraSummary.activeCount}/{loras.length}</span>
-                {safeCapMib > 0 && (
-                  <span>余剰VRAM:{vramHeadroomMib >= 0 ? `+${vramHeadroomMib}` : vramHeadroomMib}MiB</span>
-                )}
+                <span>|</span>
+                <span>
+                  余剰VRAM: {vramHeadroomMib >= 0 ? `+${vramHeadroomMib}` : vramHeadroomMib}MiB
+                </span>
+                <span>|</span>
+                <span>干渉リスク: {interferenceRiskPct}%</span>
+                <span>|</span>
+                <span>
+                  推奨: {loraSynergy.recommendedMethod}/{loraSynergy.recommendedOutDtype}
+                </span>
               </span>
             </div>
             <div style={{ display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
