@@ -23,6 +23,7 @@
 #include "mix_mtp_drafter.hpp"
 #include "mix_track1_4_runtime_facade.hpp"
 #include "strata/core/entropy_adaptive_spec_depth.hpp"
+#include "mix_pr27_sota_bridge.hpp"
 #include "mix_spec_prob.hpp"
 #include "mix_l2_pf.hpp"
 
@@ -837,6 +838,8 @@ int main(int argc, char** argv) {
     entropy_spec_cfg.draft_step_latency_us = 1800.0;
     entropy_spec_cfg.verify_node_latency_us = 1400.0;
     strata::core::EntropyAdaptiveSpecController entropy_spec_ctrl(entropy_spec_cfg);
+    strata::mix::Pr27SotaMixBridge pr27_sota_bridge;
+    pr27_sota_bridge.init(max_ctx, vocab.size());
 
     const bool use_autosam = (enable_spec && getenv_int("STRATA_MTP_AUTOSAM", 0) != 0);
     strata::mix::AutoSamMatcher autosam;
