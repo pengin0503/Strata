@@ -1,22 +1,61 @@
 // src/artifact/strata_reader.cpp - Native .strata v1.0 container reader (docs/FORMAT-SPEC.md §2)
 // Reads both header layouts (4 KiB and 16 KiB aligned): strata_layout.hpp.
+// Zen 5 / Linux NVMe read-only hardening: O_RDONLY | O_CLOEXEC, POSIX_FADV_SEQUENTIAL, MADV_HUGEPAGE,
+// EINTR-safe pread, and strictly 0 B SSD writes.
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/artifact/strata_layout.hpp"
 
 #include <zstd.h>
 
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace strata::artifact {
 namespace {
 
-bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
 #if defined(_WIN32)
+bool seek_abs(std::FILE* fp, uint64_t off) noexcept {
     return _fseeki64(fp, static_cast<__int64>(off), SEEK_SET) == 0;
+}
 #else
-    return fseeko(fp, static_cast<off_t>(off), SEEK_SET) == 0;
+bool pread_exact(int fd, void* dst, size_t bytes, uint64_t abs_offset) noexcept {
+    uint8_t* ptr = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t n = ::pread(fd, ptr + done, bytes - done, static_cast<off_t>(abs_offset + done));
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+void advise_hugepage_buffer(void* ptr, size_t bytes) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr size_t kHugeThresh = 2ULL << 20;
+    if (ptr == nullptr || bytes < kHugeThresh) return;
+    const uintptr_t p0 = (reinterpret_cast<uintptr_t>(ptr) + 4095u) & ~uintptr_t{4095u};
+    const uintptr_t p1 = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~uintptr_t{4095u};
+    if (p1 > p0) {
+        (void) ::madvise(reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0), MADV_HUGEPAGE);
+    }
+#else
+    (void) ptr;
+    (void) bytes;
 #endif
 }
+#endif
 
 }  // namespace
 
@@ -50,18 +89,48 @@ bool StrataFileReader::is_vision_shard() const {
 
 bool StrataFileReader::open(const std::string& path, std::string& err) {
     close();
+    uint8_t frame[STRATA_PAGE_SIZE];
+#if !defined(_WIN32)
+    // Strictly read-only NVMe open (0 B SSD writes, FD_CLOEXEC).
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "Failed to open .strata file: " + path;
+        return false;
+    }
+#if defined(POSIX_FADV_SEQUENTIAL)
+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        ::close(fd);
+        err = "Failed to stat .strata file: " + path;
+        return false;
+    }
+    file_size_ = static_cast<uint64_t>(st.st_size);
+    if (!pread_exact(fd, frame, STRATA_PAGE_SIZE, 0)) {
+        ::close(fd);
+        err = "Short read on .strata 4 KiB header frame";
+        return false;
+    }
+    fp_ = ::fdopen(fd, "rb");
+    if (!fp_) {
+        ::close(fd);
+        err = "Failed to wrap .strata file descriptor: " + path;
+        return false;
+    }
+#else
     fp_ = std::fopen(path.c_str(), "rb");
     if (!fp_) {
         err = "Failed to open .strata file: " + path;
         return false;
     }
-    uint8_t frame[STRATA_PAGE_SIZE];
     if (std::fread(frame, 1, STRATA_PAGE_SIZE, fp_) != STRATA_PAGE_SIZE) {
         err = "Short read on .strata 4 KiB header frame";
         close();
         return false;
     }
     file_size_ = strata_file_size(fp_);
+#endif
     if (!strata_parse_header_frame(frame, STRATA_PAGE_SIZE, file_size_, hdr_, err)) {
         close();
         return false;
@@ -157,6 +226,19 @@ bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std
         err = "File not open";
         return false;
     }
+    if (bytes == 0) return true;
+#if !defined(_WIN32)
+    const int fd = ::fileno(fp_);
+    if (fd < 0) {
+        err = "Invalid file descriptor";
+        return false;
+    }
+    if (!pread_exact(fd, dst, bytes, abs_offset)) {
+        err = "Short read at offset " + std::to_string(abs_offset);
+        return false;
+    }
+    return true;
+#else
     if (!seek_abs(fp_, abs_offset)) {
         err = "Seek failed at offset " + std::to_string(abs_offset);
         return false;
@@ -166,6 +248,7 @@ bool StrataFileReader::read_at(uint64_t abs_offset, void* dst, size_t bytes, std
         return false;
     }
     return true;
+#endif
 }
 
 bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& out, std::string& err) const {
@@ -181,6 +264,9 @@ bool StrataFileReader::read_section(uint32_t section_id, std::vector<uint8_t>& o
     }
     out.resize(static_cast<size_t>(sec.byte_length));
     if (sec.byte_length == 0) return true;
+#if !defined(_WIN32)
+    advise_hugepage_buffer(out.data(), out.size());
+#endif
     return read_at(sec.file_offset, out.data(), out.size(), err);
 }
 
@@ -191,6 +277,9 @@ bool StrataFileReader::read_expert_body(size_t dir_index, std::vector<uint8_t>& 
     }
     const auto& e = experts_[dir_index];
     out.resize(e.body_bytes);
+#if !defined(_WIN32)
+    advise_hugepage_buffer(out.data(), out.size());
+#endif
     return read_at(hdr_.sections[4].file_offset + e.body_offset, out.data(), e.body_bytes, err);
 }
 

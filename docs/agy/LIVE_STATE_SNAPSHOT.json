@@ -1,75 +1,66 @@
 {
-  "schema_version": "1.0.0",
-  "updated_at": "2026-12-10T18:05:00+09:00",
-  "purpose": "Lightweight live checkpoint updated by agy after every completed node so compacted sessions stay 100% grounded without re-reading large logs.",
-  "branch": "rx7800xt-opt",
-  "open_pr": null,
-  "active_design_docs": [
+  "schema_version": "2.0.0",
+  "updated_at": "2026-12-12T19:55:00+09:00",
+  "purpose": "Lightweight live checkpoint updated for agy (Antigravity) handoff on PR #27 so compacted or fresh sessions stay 100% grounded without re-reading large logs.",
+  "branch": "feat/phase-c-track1-4-hardware-free-pack",
+  "base_branch": "rx7800xt-opt",
+  "open_pr": 27,
+  "head_commit_at_handoff": "4954b5d02eb3c21f30b91b9107b04d9b32b9581e",
+  "authoritative_handoff_docs": [
+    "docs/agy/HANDOFF_PR27_PACK27_28_2026_12_12.md",
     "docs/agy/MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md",
-    "docs/agy/MIX_S_FUNDAMENTAL_QUALITY_DESIGN_2026_12_10.md",
+    "docs/agy/USER_OPERATING_PREFERENCES.json",
     "docs/agy/WAVE11_ROOFLINE_AND_ADVERSARIAL_REVIEW_2026_12_10.md"
   ],
-  "provisional_cumulative_kld_cap": 0.01,
-  "approved_execution_order": [
-    "Track 1: P0/P1 Hardening + Single-Shot Cumulative ΔKLD + Zero-Code A/B (STRATA_ATTN_RDNA3_DPP=1, pp_power_profile_mode=5 COMPUTE, ROCm env vars, -march=znver5, -Wl,--enable-new-dtags, 256K 100%-VRAM --kv q4_0 Needle 3/3)",
-    "Track 2: Prefill 3,000+ tok/s (temporal-tiled conv_l2, bm64<B> bits=2/3/4 2 WG/CU, BF16 prefill intermediates, phase-aliased VRAM lending)",
-    "Track 3: Fundamental Quality & Decode JA/UX (min-p/top-p/T/DRY + lossless T>0 spec decode, <think> loop guard, --lora-auto-lang single OS-Software LoRA + M9 scale sweep, suffix-v3 + adaptive K=1..3, JSON/GBNF grammar, --serve persistent + RESUME n + 40-slab startup)",
-    "Track 4: True Filled-512K/1M Production (YaRN RoPE --yarn-orig-ctx 262144, LeanSparse ix_pooled 4-bit/INT8 compression, filled 512K bilingual Needle 3/3)"
-  ],
-  "completed_nodes": [
-    "N0_MERGE_PR25",
-    "N1_FIX_SERVER_IMPORT_RANDOM",
-    "N2_DESKTOP_FINAL_3_HOOKUPS",
-    "N3_SERVE_MIX_ADAPTER_WIRING",
-    "N4_UBUNTU_COLDSTART_BASELINE",
-    "STAGE1_1_KV_INT8_K8V4",
-    "WAVE8A_DPP_AND_MOE_DOWN_W2",
-    "WAVE8B_MICRO_FUSE",
-    "WAVE8C_DPP_HC_BF16_I8",
-    "WAVE9A_PF_FUSE",
-    "WAVE9B_PREFILL_WMMA_V2_AND_BM64_MOE",
-    "WAVE9C_QSA_WMMA_AND_PF_WMMA_ROUTER",
-    "STAGE2_FRSPEC_48K_JA_MALL",
-    "LONGCTX_192K_K8V4_NEEDLE_3_OF_3",
-    "M9_OS_SOFTWARE_GGUF_LORA_AB_PASS",
-    "WAVE10_AVALON_DYNAMIC_UBATCH_AND_PREFILL_LORA",
-    "WAVE10_1M_HYBRID_KV_STEP1_AND_STEP2",
-    "WAVE10B_ZERO_ATOMIC_PF_COMBINE_AND_256K_NEEDLE_3_OF_3",
-    "WAVE11A_N4_L2_SWIZZLE_MLP4_AND_ADVERSARIAL_REVIEW"
-  ],
-  "active_node": "TRACK1_READY_USER_APPROVED_ORDER_1_TO_4",
-  "next_ready_hw_free_nodes": [],
-  "next_ready_real_hw_nodes": [
-    "TRACK1_P0_P1_HARDENING_CUMULATIVE_KLD_AND_ZERO_CODE_AB",
-    "TRACK2_PREFILL_3000_CONV_L2_BM64_BF16_VRAM_LENDING",
-    "TRACK3_FUNDAMENTAL_QUALITY_MINP_LOSSLESS_SPEC_SUFFIX_V3_SERVE",
-    "TRACK4_FILLED_512K_1M_YARN_LEANSPARSE_NEEDLE"
-  ],
-  "latest_verified_metrics": {
-    "os_profile": "ubuntu_2404_display",
-    "vram_cap_mib": 15360,
-    "decode_code_tok_s": 145.97,
-    "decode_code_lora_tok_s": 139.29,
-    "decode_ja_tok_s": 103.67,
-    "decode_ja_lora_tok_s": 103.47,
-    "prefill_16k_tok_s": 2687.0,
-    "prefill_16k_lora_tok_s": 2390.8,
-    "prefill_96k_int8_tok_s": 1559.3,
-    "prefill_192k_k8v4_tok_s": 1196.3,
-    "needle_192k_k8v4_score": "3/3",
-    "prefill_256k_hybrid_step2_tok_s": 749.7,
-    "needle_256k_hybrid_step2_score": "3/3",
-    "hybrid_kv_256k_decode_tok_s": 134.44,
-    "hybrid_kv_512k_decode_tok_s": 133.02,
-    "hybrid_kv_1m_step1_decode_tok_s": 119.84,
-    "hybrid_kv_1m_step2_decode_tok_s": 94.10,
-    "hybrid_kv_1m_step2_ram_saved_gib": 2.58,
-    "hybrid_kv_step2_marginal_delta_kld": 0.000105,
-    "pf_combine_delta_kld": 0.000299,
-    "k8v4_mib_per_1k": 7.68,
-    "combined_delta_kld_decode": 0.0,
-    "prefill_wmma_router_delta_kld": 0.00471,
-    "zero_ssd_pass": true
+  "target_hardware_and_os": {
+    "primary_os": "Ubuntu 24.04.5 LTS (Tauri / WebKitGTK desktop app primary; preserve Windows 11 compatibility)",
+    "primary_gpu": "AMD Radeon RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, 64 MiB MALL / 52 MiB safe pin cap, ROCm 10.2 / HIP)",
+    "cpu_and_ram": "AMD Ryzen 7 9700X (Zen 5 AVX-512, 8C/16T) + 32 GiB DDR5-5600 (20 GiB pinned safe cap)",
+    "storage_policy": "Read-Only NVMe SSD (0-SSD PASS: zero swap / zero SSD spill)",
+    "optional_secondary_gpu": "NVIDIA RTX 3060 (sm_86 Ampere, 12 GiB VRAM, 28 SMs, 3 MiB L2 / 2.4 MiB safe pin cap) -> 28 GiB dual-vendor; NEVER delete, stub, or weaken CUDA/sm_86 code paths"
   },
-  "open_blockers": []
+  "provisional_cumulative_kld_cap": 0.01,
+  "hard_invariants": [
+    "STRATA_HC_Q8=0",
+    "STRATA_KV_FP8=0",
+    "0-SSD PASS (zero swap / zero NVMe scratch writes)",
+    "GDN Linear-Only",
+    "All STRATA_* env toggles default OFF and evaluated dynamically (never static-const cached)",
+    "Preserve 100% of existing CUDA / NVIDIA sm_86 code paths",
+    "Zero-regression code reduction only (never break existing tests, ODR, or functionality)"
+  ],
+  "protected_paths_do_not_modify": [
+    "engine/src/split/",
+    "engine/src/inkling2/",
+    ".github/workflows/*",
+    "tools/*.ps1",
+    "terminal/setup.py",
+    "terminal/strata_control/models.py",
+    "engine/src/core/conversation_disk.cpp"
+  ],
+  "completed_milestones_on_pr27": [
+    "WAVE1_TO_11A_RX7800XT_FOUNDATION",
+    "PACKS_6_TO_26_SOTA_MODULES_AND_DESKTOP_BRIDGE (8948cf1: 57 headers, Wave 1-8, universal profile bridge, Linux ROCm telemetry, Rx7800Xt UI components)",
+    "PACK_27_COMMITTED_381774cd (Pack 26 adversarial 37/37 + sota_common_primitives.hpp & Wave 1-7 dedup -9,270 lines + arch_defaults.cpp STRATA_SOTA_UNIVERSAL_PROFILE real wiring + Wave 9 4 model-agnostic modules Novel #19-#20 = 62 total headers, 44/53=83% model-agnostic)",
+    "PACK_28_COMMITTED_4954b5d0 (Pack 27 adversarial 19/19 + orchestrator/hooks dedup -1,398 lines + 4 RX 7800 XT UI components harmonized to upstream kit/tokens.css --st-* light/dark tokens + Rx7800XtHeaderPill idle polling halved + linux-rocm-telemetry.mjs 30s failed-CLI cooldown with 7/7 tests PASS)",
+    "PACK_28_REAL_HW_BUILD_AND_AB_VERIFIED (ROCm 10.2 clang++ -march=znver5 build fixes + PLE-Q8_0 A/B: 16K Prefill 3,012.9 tok/s / 2,784.0 no-wmma-router, 16K+LoRA 2,817.6, 96K k8v4 1,893.2, Code Decode 139.42 / +LoRA 138.08, JA Decode 92.47 -> +LoRA 101.49 PASS, Decode cumulative dKLD=0.000012 PASS, RDNA3_DPP=-6.1% dead-end, 0-SSD PASS)",
+    "PR27_KNOB_AB_MATRIX_VERIFIED (WINNERS: STRATA_MIX_BM64_TEMPLATE_SPLIT=1 +5.5% 16K 2,846.1 / 3,085.9 RECORD bit-exact dKLD=0.000000, HIP_FORCE_DEV_KERNARG=1 +8.2% 134.20, HSA_NO_SCRATCH_RECLAIM=1 +5.3% 130.55, STRATA_MIX_ENABLE_COMPOSITE_DRAFTER=1 +8.0% 139.16, STRATA_MIX_PLE_ROW_CACHE=1 +3.8% 133.77, STRATA_MIX_ENABLE_QUALITY_GUARDS=1 +0.6%, 256K 100%-VRAM q4_0 101.70 tok/s 0-SSD PASS; DEAD ENDS: MOE_DEDUP_VGPR128=-11.4%, DPP_ARGMAX=-3.0%, AUTOSAM=-8.6%, HSA_ENABLE_SDMA=0 -1.2%)",
+    "PR27_LONGCTX_YARN_AND_256K_Q4_NEEDLE_PASS (STRATA_MIX_ENABLE_YARN_LEANSPARSE=1 512K Hybrid k8v4 109.09->111.30 tok/s +2.0% & 1M ColdQ4 87.81 tok/s 0-SSD PASS; REAL 256K 259,998-tok 100%-VRAM --kv q4_0 Needle-in-a-Haystack 3/3 PASS '7392, 4816, 9524' at 871.0 tok/s Prefill +16.2% vs Wave 10B, 14,594 MiB VRAM / 1,774 MiB free, 99.9% experts VRAM, 0-SSD PASS)",
+    "PR27_SOTA_PLANNERS_WIRED_TO_STRATA_MIX (mix_pr27_sota_bridge.hpp + mix_main.cpp: wired 6 opt-in PR #27 SOTA planners — EntropyAdaptiveSpecController, HipGraphBucketPlanner, AdvancedSamplerPipeline, DynamicRopeNtkYarnPlanner, ThermalSustainGovernor, ChunkedPrefillScheduler; final PLE-Q8_0 verified: Code 138.89-139.42, JA+LoRA 102.47, 16K Safe 2,840.5-2,851.6 / Peak 3,069.4-3,085.9, 512K Hybrid 122.84, 0-SSD PASS, CI 8/8 PASS)"
+  ],
+  "active_node": "AGY_REAL_HW_AND_DESKTOP_STABILIZATION_ON_PR27",
+  "next_ready_real_hw_nodes": [
+    "P0_DESKTOP_UBUNTU2404_TAURI_WEBKITGTK_STABILIZE_AND_LIGHTWEIGHT: Fix startup/daemon connection instability, model load & Chat/SSE streaming stalls, Monitor/Tuning/Serving/Settings tab/button failures, and WebKitGTK CPU/RAM/GPU rendering jank while keeping custom RX 7800 XT UI harmonized with upstream --st-* design system",
+    "P1_REAL_HW_ROCM102_BUILD_AND_UNIVERSAL_PROFILE_AB: Build with ROCm 10.2 (gfx1101) + Zen 5 (-march=znver5) and run real-hardware A/B benchmarks (STRATA_SOTA_UNIVERSAL_PROFILE=universal_fast / universal_long_ctx, cumulative ΔKLD <= 0.01, 0-SSD PASS, optional RTX 3060 sm_86 dual-GPU verification)",
+    "P2_TRACK1_TO_4_REAL_HW_EXECUTION: Execute approved Track 1 -> Track 2 -> Track 3 -> Track 4 real-HW milestones from MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md",
+    "P3_WAVE8_ZERO_REGRESSION_HEADER_DEDUP: Deduplicate remaining Wave 8 headers onto sota_common_primitives.hpp with zero regressions"
+  ],
+  "approved_execution_order": [
+    "Priority A (User Immediate Pain Point): Ubuntu 24.04.5 LTS Strata Desktop App (Tauri/WebKitGTK) stability + lightweighting + upstream UI harmony",
+    "Priority B (Real-HW Validation): Build & A/B verify PR #27 (Packs 1-28) on RX 7800 XT ROCm 10.2 + Ryzen 7 9700X (ΔKLD <= 0.01, 0-SSD PASS)",
+    "Track 1: P0/P1 Hardening + Single-Shot Cumulative ΔKLD + Zero-Code A/B",
+    "Track 2: Prefill 3,000+ tok/s (conv_l2, bm64<B>, BF16 prefill intermediates, phase-aliased VRAM lending)",
+    "Track 3: Fundamental Quality & Decode JA/UX (min-p/top-p/T/DRY + lossless T>0 spec decode, <think> loop guard, --lora-auto-lang, suffix-v3, --serve persistent)",
+    "Track 4: True Filled-512K/1M Production (YaRN RoPE, LeanSparse ix_pooled compression, filled 512K bilingual Needle 3/3)"
+  ]
 }

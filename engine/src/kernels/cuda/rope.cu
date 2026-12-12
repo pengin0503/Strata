@@ -25,6 +25,10 @@ namespace strata::kernels {
 
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "rope.cu requires gfx1101 Wave32");
+#endif
+
 #if defined(__gfx1101__)
 #define STRATA_ROPE_LAUNCH_BOUNDS(MAX_T, MIN_B) __launch_bounds__((MAX_T), (MIN_B))
 #else
@@ -43,6 +47,9 @@ __device__ __forceinline__ void copy_tail_f32(const float* __restrict__ xr, floa
     if (xr == orow || n_rot >= head_dim) return;
     int d = n_rot;
     if (dev_aligned_f4(xr + d) && dev_aligned_f4(orow + d)) {
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma unroll 4
+#endif
         for (; d + 4 <= head_dim; d += 4) {
             *reinterpret_cast<float4*>(orow + d) = *reinterpret_cast<const float4*>(xr + d);
         }
@@ -69,10 +76,13 @@ rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long
         const float* cr = cos_tab + (size_t) pr * half;
         const float* sr = sin_tab + (size_t) pr * half;
         int i = 0;
-        if ((half & 3) == 0 && dev_aligned_f4(xr) && dev_aligned_f4(xr + half) &&
+        if (dev_aligned_f4(xr) && dev_aligned_f4(xr + half) &&
             dev_aligned_f4(orow) && dev_aligned_f4(orow + half) &&
             dev_aligned_f4(cr) && dev_aligned_f4(sr)) {
-            for (; i < half; i += 4) {
+#if defined(__HIP_PLATFORM_AMD__)
+#pragma unroll 4
+#endif
+            for (; i + 4 <= half; i += 4) {
                 const float4 a = *reinterpret_cast<const float4*>(xr + i);
                 const float4 b = *reinterpret_cast<const float4*>(xr + half + i);
                 const float4 c = *reinterpret_cast<const float4*>(cr + i);
@@ -85,7 +95,6 @@ rope_neox_kernel(const float* __restrict__ x, float* __restrict__ out, long long
                 *reinterpret_cast<float4*>(orow + i) = oa;
                 *reinterpret_cast<float4*>(orow + half + i) = ob;
             }
-            return;
         }
         for (; i < half; ++i) {
             rope_neox_pair(xr[i], xr[half + i], cr[i], sr[i], orow[i], orow[half + i]);
@@ -183,7 +192,9 @@ void rope_neox_apply(const float* x, float* out, int64_t rows, int head_dim, int
         std::fprintf(stderr, "rope_neox_apply launch: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
+#if !defined(__HIP_PLATFORM_AMD__)
     if (stream == nullptr) cudaDeviceSynchronize();
+#endif
 }
 
 }  // namespace strata::kernels

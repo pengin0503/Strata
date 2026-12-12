@@ -48,7 +48,8 @@ test("computeDesktopMixVramBudget caps 192K on display and 256K on headless with
   });
   assert.ok(display192k.prefillChunk < 2048);
   assert.equal(display192k.fitsWithMargin, true);
-  assert.ok(display192k.estimatedPeakMib <= 15360 - 512);
+  assert.equal(display192k.safeCeilingMib, 14848);
+  assert.ok(display192k.estimatedPeakMib <= display192k.safeCeilingMib);
 
   // With accurate 12.437 GiB mix-s base weights, 256K k8v4 exceeds display 14848 MiB safe ceiling
   // and fits within the 512 MiB margin on headless (15360 MiB safe ceiling) at chunk=256.
@@ -69,7 +70,18 @@ test("computeDesktopMixVramBudget caps 192K on display and 256K on headless with
   });
   assert.equal(headless256k.prefillChunk, 256);
   assert.equal(headless256k.fitsWithMargin, true);
-  assert.ok(headless256k.estimatedPeakMib <= 15872 - 512);
+  assert.equal(headless256k.safeCeilingMib, 15360);
+  assert.ok(headless256k.estimatedPeakMib <= headless256k.safeCeilingMib);
+
+  const win128k = computeDesktopMixVramBudget({
+    nCtx: 131072,
+    kvFormat: "k8v4",
+    osProfile: "windows_11_wddm",
+    requestedChunk: 2048,
+  });
+  assert.equal(win128k.safeCeilingMib, 14336);
+  assert.equal(win128k.fitsWithMargin, true);
+  assert.ok(win128k.estimatedPeakMib <= win128k.safeCeilingMib);
 });
 
 test("buildDesktopMixRuntimeConfig enforces Dual-OS separation, 0-SSD, and MTP rejection sampling", () => {
@@ -156,6 +168,30 @@ test("desktop UI prefs persist alwaysShowMixBar and slider values", () => {
   assert.equal(loaded.thinkBudget, 1536);
   assert.equal(loaded.temperature, 0.25);
   assert.equal(loaded.kvFormat, "int8");
+
+  saveDesktopMixUiPrefs(
+    {
+      alwaysShowMixBar: false,
+      presetId: "chat",
+      thinkBudget: null,
+      temperature: "",
+      kvFormat: "auto",
+    },
+    storage
+  );
+  const nonCoerced = loadDesktopMixUiPrefs(storage);
+  assert.equal(nonCoerced.thinkBudget, undefined);
+  assert.equal(nonCoerced.temperature, undefined);
+
+  const cfg = buildDesktopMixRuntimeConfig({
+    presetId: "code",
+    thinkBudget: false,
+    temperature: "",
+    nCtx: null,
+  });
+  assert.equal(cfg.thinkBudget, 1536);
+  assert.equal(cfg.temperature, 0.15);
+  assert.equal(cfg.budget.nCtx, 65536);
 });
 
 test("formatThinkingSpeedSummary formats token count, elapsed time, and live speeds", () => {
@@ -170,4 +206,62 @@ test("formatThinkingSpeedSummary formats token count, elapsed time, and live spe
   assert.match(res.headerLabelJa, /上限到達/);
   assert.equal(res.speedBadge, "PP 1789 / TG 136.2 tok/s");
   assert.equal(res.isTruncated, true);
+});
+
+test("numeric guards reject Infinity, boolean, whitespace-only, array, and Symbol inputs", () => {
+  const invalidInputs = [Infinity, -Infinity, true, false, "   ", [], Symbol("x")];
+  for (const bad of invalidInputs) {
+    assert.equal(clampThinkBudget(bad), 768);
+    assert.equal(clampTemperature(bad), 0.6);
+
+    const summary = formatThinkingSpeedSummary({
+      thinkingTokens: bad,
+      elapsedMs: bad,
+      prefillTokS: bad,
+      decodeTokS: bad,
+    });
+    assert.equal(summary.headerLabelJa, "思考 0 tok・0.00秒");
+    assert.equal(summary.speedBadge, "");
+
+    const budget = computeDesktopMixVramBudget({
+      nCtx: bad,
+      requestedChunk: bad,
+      osProfile: "ubuntu_2404_display",
+    });
+    assert.equal(budget.nCtx, 32768);
+    assert.equal(budget.prefillChunk, 2048);
+
+    const cfg = buildDesktopMixRuntimeConfig({
+      presetId: "code",
+      nCtx: bad,
+      thinkBudget: bad,
+      temperature: bad,
+    });
+    assert.equal(cfg.thinkBudget, 1536);
+    assert.equal(cfg.temperature, 0.15);
+    assert.equal(cfg.budget.nCtx, 65536);
+  }
+});
+
+test("resolveStorage catches SecurityError from restricted WebView localStorage", () => {
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      const err = new Error("Access denied");
+      err.name = "SecurityError";
+      throw err;
+    },
+  });
+  try {
+    assert.equal(loadLastLoadedModel(), null);
+    assert.equal(saveLastLoadedModel({ path: "/models/a.gguf" }), null);
+    assert.equal(loadDesktopMixUiPrefs().presetId, "chat");
+  } finally {
+    if (prevDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
+  }
 });

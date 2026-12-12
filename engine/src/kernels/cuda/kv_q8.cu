@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -16,7 +17,11 @@ namespace {
 
 // ROCm 6.3+ / 10.2 HIP warp-sync builtins require 64-bit lane masks even on Wave32 (gfx1101).
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+constexpr unsigned long long kWarpFullMask = 0xffffffffffffffffull;
+#else
 constexpr unsigned long long kWarpFullMask = 0xffffffffull;
+#endif
 #else
 constexpr unsigned int kWarpFullMask = 0xffffffffu;
 #endif
@@ -69,7 +74,7 @@ __device__ __forceinline__ float clamp_fp8_scale(float scale) {
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's.
 template <bool MULTI = false>
-__global__ void __launch_bounds__(KV_Q8_GROUP)
+__global__ void __launch_bounds__(KV_Q8_GROUP, 4)
 kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
@@ -86,11 +91,19 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
     const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
     const int groups = head_dim / KV_Q8_GROUP;
     const float* src = is_v ? vcur : kcur;
-    const float xf = sanitize_finite(__ldg(src + h * head_dim + g * KV_Q8_GROUP + t));
+    const float xf = sanitize_finite(__ldg(src + (size_t) h * head_dim + g * KV_Q8_GROUP + t));
     // max |x| over the 64 values: two Wave32 warps, then combine through shared memory in a fixed order.
     float a = fabsf(xf);
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(a), __float_as_int(a), 0x76543210u, 0xfedcba98u, false, false)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x168, 0xF, 0xF, false)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x164, 0xF, 0xF, false)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x162, 0xF, 0xF, false)));
+    a = fmaxf(a, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(a), 0x161, 0xF, 0xF, false)));
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(kWarpFullMask, a, o));
+#endif
     __shared__ float warp_max[2];
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
@@ -125,16 +138,18 @@ kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = code;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
     }
-    if (host.k_q != nullptr) {
+    int8_t* hq = is_v ? host.v_q : host.k_q;
+    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
+    if (hq != nullptr && hs != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = code;
-        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+        hq[row * head_dim + g * KV_Q8_GROUP + t] = code;
+        if (t == 0) hs[row * groups + g] = sbits;
     }
 }
 
 // One thread = 4 consecutive values of one cell and head (128B coalesced load / 256B store per Wave32).
 // This is the gather the ready-made engine runs; the experimental build's 8-wide kernel is below it.
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                     const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
@@ -206,7 +221,7 @@ __device__ __forceinline__ uint32_t fp8_pair_to_f16x2(const int8_t* c, float s) 
 }
 #endif
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restrict__ v_q,
                          const uint16_t* __restrict__ k_scale, const uint16_t* __restrict__ v_scale,
                          const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
@@ -262,13 +277,10 @@ kv_gather_q8_wide_kernel(const int8_t* __restrict__ k_q, const int8_t* __restric
 // 8-wide gather off (A/B).  The wide kernel is bitwise identical, so this only decides speed.  Mirrors
 // qsa_decode_attn.cu's pre75_attn.
 bool pre75_q8_gather() {
-    static const bool off = [] {
-        const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
-        return e != nullptr && e[0] == '0';
-    }();
+    const char* e = std::getenv("STRATA_Q8_GATHER_WIDE");
+    if (e != nullptr && e[0] == '0') return false;
     static int cc[64] = {};
     int dev = 0;
-    if (off) return false;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (cc[dev] == 0) {
         int major = 0, minor = 0;
@@ -301,6 +313,10 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
                         int n_tok, const QsaShapes& s, void* stream, const KvHostPools* host) {
     validate(s, "kv_append_q8 (steps)");
     if (n_tok < 1) return;
+    if (n_tok > 32767) {
+        std::fprintf(stderr, "kv_q8: kv_append_q8 (steps): n_tok %d exceeds max gridDim.z/2 (32767)\n", n_tok);
+        std::exit(1);
+    }
     const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * n_tok));
     kv_append_q8_kernel<true><<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
@@ -316,7 +332,12 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
 #if defined(STRATA_EXPERIMENTAL_SM60)
     if (pre75_q8_gather()) {
         const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
-        const unsigned blocks = (unsigned) ((total + 255) / 256);
+        const long long blocks_ll = (total + 255) / 256;
+        if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
+            std::fprintf(stderr, "kv_q8: kv_gather_q8 wide: grid blocks %lld out of range\n", blocks_ll);
+            std::exit(1);
+        }
+        const unsigned blocks = (unsigned) blocks_ll;
         kv_gather_q8_wide_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
             k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim,
             (int) s.page_size, k_scratch, v_scratch STRATA_KVF8_ARG);
@@ -325,7 +346,12 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     }
 #endif
     const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
-    const unsigned blocks = (unsigned) ((total + 255) / 256);
+    const long long blocks_ll = (total + 255) / 256;
+    if (blocks_ll <= 0 || blocks_ll > (long long) UINT32_MAX) {
+        std::fprintf(stderr, "kv_q8: kv_gather_q8: grid blocks %lld out of range\n", blocks_ll);
+        std::exit(1);
+    }
+    const unsigned blocks = (unsigned) blocks_ll;
     kv_gather_q8_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         k_scratch, v_scratch STRATA_KVF8_ARG);

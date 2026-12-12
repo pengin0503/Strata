@@ -24,6 +24,10 @@ JS_TEST = REPO_ROOT / "app" / "host" / "tests" / "mix-serve-desktop-bridge.test.
 TSX_RING = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtContextRing.tsx"
 TSX_BAR = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtMixDesktopBar.tsx"
 TSX_THINK = REPO_ROOT / "app" / "host" / "src" / "components" / "rx7800xt" / "Rx7800XtThinkingPanel.tsx"
+TSX_NATIVE_MODELS = REPO_ROOT / "app" / "host" / "src" / "components" / "NativeModels.tsx"
+TSX_CHAT_PICKER = REPO_ROOT / "app" / "host" / "src" / "components" / "ChatModelPicker.tsx"
+TSX_REASONING = REPO_ROOT / "app" / "host" / "src" / "components" / "ReasoningBlock.tsx"
+TS_STORE = REPO_ROOT / "app" / "host" / "src" / "lib" / "store.ts"
 
 
 class MixServeDesktopParityTests(unittest.TestCase):
@@ -40,8 +44,10 @@ class MixServeDesktopParityTests(unittest.TestCase):
         for rate in KV_MIB_PER_1K.values():
             self.assertIn(str(rate), bridge_src)
         self.assertIn("12.437", bridge_src)
-        self.assertIn("STRATA_KV_FP8", bridge_src)
-        self.assertIn("STRATA_DRIVE_TEMP", bridge_src)
+        self.assertIn('STRATA_KV_FP8: "0"', bridge_src)
+        self.assertNotRegex(bridge_src, r"""STRATA_KV_FP8\s*:\s*["']?1["']?""")
+        self.assertIn('unsetEnv: ["STRATA_DRIVE_TEMP"]', bridge_src)
+        self.assertNotRegex(bridge_src, r"""STRATA_DRIVE_TEMP\s*:\s*["'][^"']+["']""")
         self.assertIn("saveLastLoadedModel", bridge_src)
         self.assertIn("loadDesktopMixUiPrefs", bridge_src)
 
@@ -58,6 +64,29 @@ class MixServeDesktopParityTests(unittest.TestCase):
         think_src = TSX_THINK.read_text(encoding="utf-8")
         self.assertIn("Rx7800XtThinkingPanel", think_src)
         self.assertIn("思考を伸ばして再生成", think_src)
+
+        self.assertTrue(TSX_NATIVE_MODELS.is_file())
+        native_models_src = TSX_NATIVE_MODELS.read_text(encoding="utf-8")
+        self.assertIn("saveLastLoadedModel", native_models_src)
+        self.assertIn("saveLastLoadedModel({", native_models_src)
+
+        self.assertTrue(TSX_CHAT_PICKER.is_file())
+        chat_picker_src = TSX_CHAT_PICKER.read_text(encoding="utf-8")
+        self.assertGreaterEqual(chat_picker_src.count("saveLastLoadedModel({"), 3)
+
+        self.assertTrue(TSX_REASONING.is_file())
+        reasoning_src = TSX_REASONING.read_text(encoding="utf-8")
+        self.assertIn("<Rx7800XtThinkingPanel", reasoning_src)
+        self.assertIn("extendActiveSessionThinkingBudget", reasoning_src)
+        self.assertIn("prefillTokS={", reasoning_src)
+        self.assertIn("decodeTokS={", reasoning_src)
+
+        self.assertTrue(TS_STORE.is_file())
+        store_src = TS_STORE.read_text(encoding="utf-8")
+        self.assertIn("strata:rx7800xt-mix-config", store_src)
+        self.assertIn("strata:rx7800xt-reload-model", store_src)
+        self.assertIn("nativeAction('operations'", store_src)
+        self.assertIn("loadVariant(", store_src)
 
     def test_python_and_js_256k_budget_agree(self) -> None:
         py_display_192k = compute_safe_prefill_chunk(
@@ -87,6 +116,8 @@ class MixServeDesktopParityTests(unittest.TestCase):
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
 

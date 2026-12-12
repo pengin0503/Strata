@@ -34,16 +34,31 @@
 namespace strata::kernels {
 namespace {
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+constexpr unsigned long long kNormWarpFullMask = 0xffffffffull;
+#else
+constexpr unsigned int kNormWarpFullMask = 0xffffffffu;
+#endif
+
 __device__ __forceinline__ float norm_warp_sum(float value) {
+#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+    value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xF, 0xF, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xF, 0xF, false));
+    return value;
+#else
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+        value += __shfl_xor_sync(kNormWarpFullMask, value, offset, 32);
     }
     return value;
+#endif
 }
 
 template<int BlockSize>
-__global__ void weighted_rms_norm(const float* __restrict__ input,
+__global__ void __launch_bounds__(BlockSize) weighted_rms_norm(const float* __restrict__ input,
                                    const float* __restrict__ gamma,
                                    float* __restrict__ output, int n_cols, float epsilon) {
     const int tid = threadIdx.x;

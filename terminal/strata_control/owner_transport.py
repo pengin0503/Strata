@@ -86,23 +86,26 @@ class Listener:
         self._bound = False
 
     def bind(self) -> str:
-        if WINDOWS:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            # Loopback only, and no SO_REUSEADDR: a second owner must fail to bind rather than
-            # silently share the port with the first.
-            sock.bind(("127.0.0.1", 0))
-            self.address = f"tcp:127.0.0.1:{sock.getsockname()[1]}"
-        else:
-            path = Path(self.requested)
-            if path.exists():
-                # A leftover socket from a crashed owner. Only unlink when nothing is listening,
-                # which is exactly what the caller's stale check established before calling bind.
-                path.unlink()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(path))
-            os.chmod(path, 0o600)
-        sock.listen(5)
-        sock.settimeout(self._timeout)
+        sock = socket.socket(socket.AF_INET if WINDOWS else socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            if WINDOWS:
+                # Loopback only, and no SO_REUSEADDR: a second owner must fail to bind rather than
+                # silently share the port with the first.
+                sock.bind(("127.0.0.1", 0))
+                self.address = f"tcp:127.0.0.1:{sock.getsockname()[1]}"
+            else:
+                path = Path(self.requested)
+                if path.exists() or path.is_symlink():
+                    # A leftover socket from a crashed owner. Only unlink when nothing is listening,
+                    # which is exactly what the caller's stale check established before calling bind.
+                    path.unlink(missing_ok=True)
+                sock.bind(str(path))
+                os.chmod(path, 0o600)
+            sock.listen(5)
+            sock.settimeout(self._timeout)
+        except BaseException:
+            sock.close()
+            raise
         self._sock = sock
         self._bound = True
         return self.address
@@ -152,7 +155,7 @@ def connect(address: str, *, timeout: float = 5.0) -> socket.socket:
             sock.connect((host, int(port)))
         else:
             sock.connect(address)
-    except OSError:
+    except BaseException:
         sock.close()
         raise
     return sock

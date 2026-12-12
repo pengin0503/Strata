@@ -28,12 +28,12 @@ import base64
 import hashlib
 from pathlib import Path
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
@@ -105,6 +105,8 @@ def _session_gone_text(body: str) -> bool:
 
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
     """Wait for a response, checking the chat's stop button and the deadline a few times a second."""
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        timeout = DEFAULTS["timeout_s"]
     deadline = time.monotonic() + timeout
     while not slot.done.wait(0.05):
         if cancel is not None and cancel.is_set():
@@ -114,10 +116,13 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
     if slot.error:
         raise slot.error
     msg = slot.msg
+    if not isinstance(msg, dict):
+        raise McpError("the server returned a malformed response")
     if "error" in msg:
         err = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
         raise McpError(f"{err.get('message') or 'error'} (code {err.get('code')})")
-    return msg.get("result") or {}
+    res = msg.get("result")
+    return res if isinstance(res, dict) else {}
 
 
 # ------------------------------------------------------------------------------------------------ transports
@@ -134,8 +139,12 @@ class StdioTransport:
         self.next_id = 0
         self.stderr = collections.deque(maxlen=40)       # its last log lines, for the error message when it fails
         self.protocol = PROTOCOL
+        self.ended = False
 
     def start(self):
+        if self.proc is not None:
+            self.close()
+        self.ended = False
         env = dict(os.environ)
         env.update({str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()})
         command = str(self.cfg["command"])
@@ -168,7 +177,10 @@ class StdioTransport:
             return
 
     def _read_stderr(self):
-        for raw in self._lines(self.proc.stderr):
+        p = self.proc
+        if p is None or p.stderr is None:
+            return
+        for raw in self._lines(p.stderr):
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
                 self.stderr.append(line)
@@ -176,7 +188,11 @@ class StdioTransport:
                     print(f"[mcp {self.name}] {line}", flush=True)
 
     def _read(self):
-        for raw in self._lines(self.proc.stdout):
+        p = self.proc
+        if p is None or p.stdout is None:
+            self.ended = True
+            return
+        for raw in self._lines(p.stdout):
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
@@ -192,7 +208,7 @@ class StdioTransport:
         # the server's last log line says why it stopped: let the stderr reader take it first (the pipe closes with
         # the process), or the error raced it and said only "the server stopped"
         self._err_reader.join(1.0)
-        code = self.proc.poll()
+        code = p.poll()
         err = McpError(f"the server stopped{f' (exit code {code})' if code is not None else ''}{self._tail()}")
         with self.lock:
             slots, self.pending = list(self.pending.values()), {}
@@ -222,11 +238,14 @@ class StdioTransport:
             slot.done.set()
 
     def _send(self, msg: dict):
+        p = self.proc
+        if p is None or p.stdin is None:
+            raise McpError(f"the server stopped{self._tail()}")
         data = json.dumps(msg, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
             with self.write_lock:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
+                p.stdin.write(data)
+                p.stdin.flush()
         except (OSError, ValueError):
             raise McpError(f"the server stopped{self._tail()}") from None
 
@@ -258,19 +277,22 @@ class StdioTransport:
         p = self.proc
         if p is None:
             return
-        try:
-            p.stdin.close()
-        except OSError:
-            pass
+        self.proc = None
+        if p.stdin is not None:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
         try:
             p.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self._kill_tree(p)
         for f in (p.stdout, p.stderr):
-            try:
-                f.close()
-            except OSError:
-                pass
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
 
     @staticmethod
     def _kill_tree(p):
@@ -289,6 +311,10 @@ class StdioTransport:
         try:
             p.kill()
         except OSError:
+            pass
+        try:
+            p.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 
@@ -354,6 +380,11 @@ class HttpTransport:
                 body = e.read(65536).decode("utf-8", "replace")
             except OSError:
                 pass
+            finally:
+                try:
+                    e.close()
+                except Exception:  # noqa: BLE001
+                    pass
             detail = body[:300]
             gone = bool(self.session) and (e.code == 404 or (e.code == 400 and _session_gone_text(body)))
             if gone:                                     # the session expired: a restart starts a new one
@@ -422,7 +453,13 @@ class HttpTransport:
             return
         try:                                             # end the session on the server (it may not allow that)
             req = urllib.request.Request(self.url, headers=self._headers(), method="DELETE")
-            urllib.request.urlopen(req, timeout=3).close()
+            with urllib.request.urlopen(req, timeout=3):
+                pass
+        except urllib.error.HTTPError as e:
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
         except (OSError, ValueError):
             pass
 
@@ -459,7 +496,8 @@ class McpServer:
                                            "clientInfo": {"name": "strata", "title": "Strata", "version": "1"}},
                             timeout)
             t.protocol = str(res.get("protocolVersion") or PROTOCOL)
-            self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
+            sinfo = res.get("serverInfo")
+            self.info = {k: v for k, v in (sinfo if isinstance(sinfo, dict) else {}).items() if k in ("name", "title", "version")}
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")
             tools, cursor = [], None
@@ -525,6 +563,8 @@ class McpServer:
 # ------------------------------------------------------------------------------------------------ the hub
 def result_text(result: dict) -> str:
     """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
+    if not isinstance(result, dict):
+        return ""
     parts = []
     for block in result.get("content") or []:
         if not isinstance(block, dict):
@@ -533,7 +573,8 @@ def result_text(result: dict) -> str:
         if kind == "text":
             parts.append(str(block.get("text", "")))
         elif kind == "resource":
-            res = block.get("resource") or {}
+            res = block.get("resource")
+            res = res if isinstance(res, dict) else {}
             parts.append(str(res["text"]) if "text" in res else f"[resource {res.get('uri', '')} "
                                                                   f"({res.get('mimeType', 'binary')}), not shown]")
         elif kind == "resource_link":
@@ -550,6 +591,8 @@ def result_text(result: dict) -> str:
 
 def cache_images(result, directory):
     """Keep raster tool outputs outside chat history; never expose arbitrary tool paths."""
+    if not isinstance(result, dict):
+        return []
     images = []
     directory = Path(directory)
     types = {"image/png": ("png", b"\x89PNG\r\n\x1a\n"), "image/jpeg": ("jpg", b"\xff\xd8\xff"),
@@ -637,7 +680,9 @@ class McpHub:
         for name, (s, tool) in self.routes().items():
             if name in exclude:
                 continue
-            t = next(x for x in s.tools if x["name"] == tool)
+            t = next((x for x in list(s.tools) if isinstance(x, dict) and x.get("name") == tool), None)
+            if t is None:
+                continue
             schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
             out.append({"name": name, "description": str(t.get("description") or t.get("title") or ""),
                         "parameters": schema or {"type": "object", "properties": {}}})
@@ -740,8 +785,9 @@ def servers_from(block, where: str) -> dict[str, dict]:
 def settings_from(cfg: dict) -> dict:
     """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results."""
     out = {}
-    for key, value in (cfg.get("mcp") or {}).items():
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    raw_mcp = cfg.get("mcp")
+    for key, value in (raw_mcp if isinstance(raw_mcp, dict) else {}).items():
+        number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         if key == "image_results":
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a boolean")
@@ -781,10 +827,17 @@ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | N
 
 
 if __name__ == "__main__":                               # python -m serve.mcp config.json: list what a config offers
-    hub = hub_from_config(json.load(open(sys.argv[1], encoding="utf-8-sig")) if len(sys.argv) > 1 else {},
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], encoding="utf-8-sig") as _f:
+            _cfg = json.load(_f)
+    else:
+        _cfg = {}
+    hub = hub_from_config(_cfg if isinstance(_cfg, dict) else {},
                           sys.argv[2] if len(sys.argv) > 2 else None)
     if hub is None:
         sys.exit("no MCP servers configured")
-    hub.start(wait=True)
-    print(json.dumps(hub.status(), indent=1))
-    hub.close()
+    try:
+        hub.start(wait=True)
+        print(json.dumps(hub.status(), indent=1))
+    finally:
+        hub.close()
