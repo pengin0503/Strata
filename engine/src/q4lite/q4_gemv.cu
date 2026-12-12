@@ -8,8 +8,10 @@
 #include "ling32_dev.cuh"
 // 128-bit cache-global / non-temporal load + Wave32 DPP (HIP RDNA3) / warp-shuffle (CUDA) reduction
 static __device__ __forceinline__ float4 q4_ldcg4(const float* p) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_nontemporal_load(reinterpret_cast<const float4*>(p));
+#if defined(__HIP_PLATFORM_AMD__)
+    using f32x4 = float __attribute__((ext_vector_type(4)));
+    const f32x4 v = __builtin_nontemporal_load(reinterpret_cast<const f32x4*>(p));
+    return make_float4(v[0], v[1], v[2], v[3]);
 #else
     return __ldcg(reinterpret_cast<const float4*>(p));
 #endif

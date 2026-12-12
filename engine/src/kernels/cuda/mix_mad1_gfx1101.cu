@@ -533,11 +533,13 @@ mix_bf16_gemv_kernel(
 
     float sum = 0.0f;
     if ((K & 7) == 0) {
-        const uint4* row_w8 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row) * K);
+        using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
+        const u32x4* row_w8 = reinterpret_cast<const u32x4*>(w_bf16 + static_cast<size_t>(row) * K);
         const float4* x4 = reinterpret_cast<const float4*>(x);
         const int k8 = K >> 3;
         for (int i = lane; i < k8; i += 32) {
-            const uint4 w = __builtin_nontemporal_load(&row_w8[i]);
+            const u32x4 wv = __builtin_nontemporal_load(&row_w8[i]);
+            const uint4 w = make_uint4(wv[0], wv[1], wv[2], wv[3]);
             const float4 xa = x4[i * 2];
             const float4 xb = x4[i * 2 + 1];
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)), xa.x, sum);
