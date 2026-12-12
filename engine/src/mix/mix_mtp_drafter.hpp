@@ -117,6 +117,13 @@ struct MixMtpDrafter {
     };
     std::vector<LmHeadLoraRef> lm_head_loras;
     std::vector<uint16_t*> lm_head_lora_B_fr;
+    struct LmHeadLoraQ8Ref {
+        const void* d_A_q8 = nullptr;
+        const void* d_B_q8 = nullptr;
+        int rank = 0;
+        float eff_scale = 0.0f;
+    };
+    std::vector<LmHeadLoraQ8Ref> lm_head_loras_q8;
     size_t lora_B_fr_bytes = 0;
     const uint16_t* d_lora_A = nullptr;
     const uint16_t* d_lora_B = nullptr;
@@ -465,6 +472,9 @@ struct MixMtpDrafter {
         for (const auto& lp : lm_head_loras) {
             if (lp.rank > max_rank) max_rank = lp.rank;
         }
+        for (const auto& lp : lm_head_loras_q8) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
+        }
         const int need_cap = std::max(64, max_rank);
         if (!d_lora_z || need_cap > lora_z_cap) {
             if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
@@ -494,6 +504,29 @@ struct MixMtpDrafter {
         }
     }
 
+    void add_lora_q8_0(const void* d_A_q8, const void* d_B_q8, int rank, float eff_scale) {
+        if (eff_scale == 0.0f) return;
+        if (!d_A_q8 || !d_B_q8 || rank <= 0) return;
+        const char* env_ml = std::getenv("STRATA_MTP_LORA");
+        if (env_ml && std::atoi(env_ml) == 0) return;
+
+        int max_rank = rank;
+        for (const auto& lp : lm_head_loras) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
+        }
+        for (const auto& lp : lm_head_loras_q8) {
+            if (lp.rank > max_rank) max_rank = lp.rank;
+        }
+        const int need_cap = std::max(64, max_rank);
+        if (!d_lora_z || need_cap > lora_z_cap) {
+            if (d_lora_z) { (void)hipFree(d_lora_z); d_lora_z = nullptr; }
+            check(hipMalloc(&d_lora_z, static_cast<size_t>(need_cap) * sizeof(float)), "mtp d_lora_z");
+            lora_z_cap = need_cap;
+        }
+
+        lm_head_loras_q8.push_back(LmHeadLoraQ8Ref{d_A_q8, d_B_q8, rank, eff_scale});
+    }
+
     void attach_lora(const uint16_t* d_A, const uint16_t* d_B, int rank, float eff_scale) {
         for (uint16_t* p : lm_head_lora_B_fr) {
             if (p) (void)hipFree(p);
@@ -502,6 +535,7 @@ struct MixMtpDrafter {
         q4_lm_bytes -= lora_B_fr_bytes;
         lora_B_fr_bytes = 0;
         lm_head_loras.clear();
+        lm_head_loras_q8.clear();
         d_lora_A = nullptr;
         d_lora_B = nullptr;
         d_lora_B_fr = nullptr;
@@ -519,7 +553,7 @@ struct MixMtpDrafter {
     }
 
     void apply_loras(int rows, int K, bool use_frspec) {
-        if (lm_head_loras.empty() || !d_lora_z) return;
+        if ((lm_head_loras.empty() && lm_head_loras_q8.empty()) || !d_lora_z) return;
         for (size_t i = 0; i < lm_head_loras.size(); ++i) {
             const auto& lp = lm_head_loras[i];
             if (lp.scale == 0.0f) continue;
@@ -529,6 +563,16 @@ struct MixMtpDrafter {
             if (!lp.A || !b_ptr || lp.rank <= 0) continue;
             strata::kernels::mix_lm_head_lora_add_f16_f32(
                 lp.A, b_ptr, d_x, d_lora_z, d_lg, 1, rows, lp.rank, K, lp.scale, stream);
+        }
+        if (!use_frspec) {
+            for (const auto& lp : lm_head_loras_q8) {
+                if (lp.eff_scale == 0.0f) continue;
+                if (!lp.d_A_q8 || !lp.d_B_q8 || lp.rank <= 0) continue;
+                strata::kernels::mix_dense_lora_add_q8_0_f32(
+                    static_cast<const uint8_t*>(lp.d_A_q8),
+                    static_cast<const uint8_t*>(lp.d_B_q8),
+                    d_x, d_lora_z, d_lg, 1, rows, lp.rank, K, lp.eff_scale, stream);
+            }
         }
     }
 

@@ -24,17 +24,42 @@ Subcommands:
       Compute the LoRA Stack Scorecard emphasizing real computed/measured metrics
       (FP16 vs native Q8_0 VRAM savings, VRAM headroom MiB, cosine interference risk,
       ΔKLD invariance gate, and kernel launch reduction) with backward-compatible JSON schema.
+
+  download [<adapter_id> ...] [--preset <name>] [-o <dir>] [--quantize-q8] [--dry-run] [--force] [--json]
+      Download curated GGUF LoRA adapters from HuggingFace (supporting nested repo subpaths
+      like ``lora/...``), optionally quantize downloaded/cached FP16/BF16 GGUFs to native Q8_0
+      (``<stem>-q8_0.gguf``) via ``scripts/mix_lora_merge.py``, and emit ``STRATA_MIX_LORAS``.
+
+  build-super-lora [--preset <name>] [--lora <path@scale> ...] [--dir <dir>] [-o <output.gguf>]
+                   [--method knots|orthogonal|ties|dare|additive|linear] [--svd-energy 0.99]
+                   [--svd-rank N] [--norm-cap-ratio 1.35] [--sparse-layer-boost 1.15]
+                   [--rank-budget-mib MIB] [--no-q8-equalize] [--q8-refine-iters 2]
+                   [--prune-threshold 1e-4] [--out-dtype q8_0|f16] [--dry-run] [--json]
+      1-command Super-LoRA builder: downloads/reuses cached preset adapters (default:
+      ``all_in_one_super_lora`` 9-LoRA flagship) or uses local ``--lora`` overrides, merges
+      them via ``scripts/mix_lora_merge.py`` into a single Super-LoRA GGUF, and reports VRAM
+      savings + ``STRATA_MIX_LORAS="<output>@1.0"``.
+
+  verify-super-lora <merged_gguf> [--sources path[@scale] ...] [--os-profile ubuntu_2404_display]
+                    [--max-norm-spike 50.0] [--min-snr-db 20.0] [--json]
+      Quality verification gate for a merged Super-LoRA GGUF: validates GGUF integrity (zero
+      NaN/Inf, active 2D + 3D MoE tensor counts, dead zero-norm detection), RX 7800 XT Dual-OS
+      VRAM headroom with >= 512 MiB safety margin, per-layer Frobenius norm distribution, and
+      optional pairwise cosine retention against source LoRAs.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib
+import inspect
 import json
 import math
 import os
 import shlex
 import struct
 import sys
+import urllib.request
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
@@ -84,6 +109,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.5,
         "estimated_vram_mib": 240,
         "estimated_q8_vram_mib": round(240 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(240 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "all-40L (attn/gdn/shared/moe-r2/lm_head)",
         "overlap_tags": ("ja_base", "uncensored_heretic", "full_40l"),
         "capability_domain": "japanese_quality",
@@ -101,6 +127,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.15,
         "estimated_vram_mib": 48,
         "estimated_q8_vram_mib": round(48 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(48 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "all-40L dense-trunk (QSA q/k/v/o + GDN fused attn_qkv_gate)",
         "overlap_tags": ("dense_trunk", "reasoning", "fused_qkv_gate"),
         "capability_domain": "reasoning_instruction",
@@ -118,6 +145,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.0,
         "estimated_vram_mib": 43,
         "estimated_q8_vram_mib": round(43 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(43 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "dense-trunk (QSA / GDN attn projections)",
         "overlap_tags": ("dense_trunk", "general_chat"),
         "capability_domain": "general_chat_speed",
@@ -135,6 +163,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.1,
         "estimated_vram_mib": 1,
         "estimated_q8_vram_mib": round(1 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(1 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "blk.11 / blk.15 / blk.19 (3L sparse RFT)",
         "overlap_tags": ("sparse_rft", "stem"),
         "capability_domain": "stem_reasoning",
@@ -152,6 +181,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.15,
         "estimated_vram_mib": 2,
         "estimated_q8_vram_mib": round(2 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(2 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "sparse RFT target layers",
         "overlap_tags": ("sparse_rft", "cot_efficiency"),
         "capability_domain": "cot_compression",
@@ -160,20 +190,25 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
     },
     "uncensored_r2": {
         "display_name": "OpenUncensored rank-2",
-        "repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
-        "hf_url": "https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
+        "repo": "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+        "hf_url": "https://huggingface.co/ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+        "upstream_safetensors_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
         "hf_file_path": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
         "filename": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
         "recommended_scale": 0.5,
         "scale_bounds": (0.25, 0.5),
         "priority_weight": 0.9,
-        "estimated_vram_mib": 138,
-        "estimated_q8_vram_mib": round(138 * Q8_0_VRAM_RATIO, 2),
+        "estimated_vram_mib": 65.87,
+        "estimated_q8_vram_mib": 34.99,
+        "estimated_q8_0_vram_mib": 34.99,
         "target_layers": "all-40L (rank-2)",
         "overlap_tags": ("uncensored_heretic", "full_40l"),
         "capability_domain": "uncensored_expression",
         "capability_gain": 1.0,
-        "description_ja": "検閲解除・表現制約を緩和する Uncensored LoRA（r2）",
+        "description_ja": (
+            "検閲解除・表現制約を緩和する Uncensored LoRA（r2, 65.87 MiB FP16 / 34.99 MiB Q8_0; "
+            "GGUF: ZeroWw / upstream safetensors: OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA）"
+        ),
     },
     "pi_coding_070": {
         "display_name": "Pi Coding Agent 070",
@@ -186,6 +221,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.05,
         "estimated_vram_mib": 48,
         "estimated_q8_vram_mib": round(48 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(48 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "dense-trunk (QSA / GDN attn projections)",
         "overlap_tags": ("dense_trunk", "coding_agent"),
         "capability_domain": "coding_agent",
@@ -203,6 +239,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.5,
         "estimated_vram_mib": 32,
         "estimated_q8_vram_mib": round(32 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(32 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "all-40L dense-trunk (lightweight JA fix)",
         "overlap_tags": ("ja_base", "dense_trunk"),
         "capability_domain": "japanese_quality",
@@ -220,11 +257,89 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "priority_weight": 1.05,
         "estimated_vram_mib": 26,
         "estimated_q8_vram_mib": round(26 * Q8_0_VRAM_RATIO, 2),
+        "estimated_q8_0_vram_mib": round(26 * Q8_0_VRAM_RATIO, 2),
         "target_layers": "dense-trunk (style / anti-slop suppression)",
         "overlap_tags": ("dense_trunk", "style_antislop"),
         "capability_domain": "antislop_style",
         "capability_gain": 1.1,
         "description_ja": "定型表現・冗長なクリシェ（Slop）を抑制する AntiSlop v2 LoRA（約 26 MiB FP16）",
+    },
+    "heretic_v3": {
+        "display_name": "Heretic v3 Uncensored",
+        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        "hf_url": "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        "hf_file_path": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+        "filename": "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+        "recommended_scale": 1.0,
+        "scale_bounds": (0.6, 1.0),
+        "priority_weight": 1.2,
+        "estimated_vram_mib": 190.4,
+        "estimated_q8_vram_mib": 101.15,
+        "estimated_q8_0_vram_mib": 101.15,
+        "target_layers": "44 2D projection tensors (0 routed experts, 0 MTP touched)",
+        "overlap_tags": ("dense_trunk", "uncensored_heretic"),
+        "capability_domain": "uncensored_expression",
+        "capability_gain": 1.2,
+        "refusals": "2/208",
+        "mmlu_delta": "-0.07pt",
+        "description_ja": (
+            "Heretic v3 検閲解除 LoRA（44個の2D射影テンソルのみ・ルーティングExpert/MTP非変更・"
+            "拒否率 2/208・MMLU -0.07pt・190.4 MiB FP16 / 101.15 MiB Q8_0）"
+        ),
+    },
+    "cyber_uncensored": {
+        "display_name": "Cyber Uncensored",
+        "repo": "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+        "hf_url": "https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+        "hf_file_path": "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+        "filename": "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+        "recommended_scale": 0.8,
+        "scale_bounds": (0.4, 1.0),
+        "priority_weight": 1.05,
+        "estimated_vram_mib": 70.94,
+        "estimated_q8_vram_mib": 37.69,
+        "estimated_q8_0_vram_mib": 37.69,
+        "target_layers": "dense-trunk (cybersecurity / coding / uncensored)",
+        "overlap_tags": ("dense_trunk", "uncensored_heretic", "coding_agent"),
+        "capability_domain": "cyber_uncensored",
+        "capability_gain": 1.15,
+        "description_ja": "サイバーセキュリティ・コーディング特化の Uncensored LoRA（70.94 MiB FP16 / 37.69 MiB Q8_0）",
+    },
+    "atomic_uncensored": {
+        "display_name": "AtomicChat Uncensored",
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "hf_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "hf_file_path": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        "filename": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        "recommended_scale": 0.9,
+        "scale_bounds": (0.5, 1.0),
+        "priority_weight": 1.1,
+        "estimated_vram_mib": 102.32,
+        "estimated_q8_vram_mib": 54.36,
+        "estimated_q8_0_vram_mib": 54.36,
+        "target_layers": "dense-trunk (AtomicChat uncensored)",
+        "overlap_tags": ("dense_trunk", "uncensored_heretic"),
+        "capability_domain": "uncensored_expression",
+        "capability_gain": 1.1,
+        "description_ja": "AtomicChat 検閲解除 Uncensored LoRA（102.32 MiB FP16 / 54.36 MiB Q8_0）",
+    },
+    "atomic_repair": {
+        "display_name": "AtomicChat Repair",
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "hf_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "hf_file_path": "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+        "filename": "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+        "recommended_scale": 1.0,
+        "scale_bounds": (0.5, 1.0),
+        "priority_weight": 1.2,
+        "estimated_vram_mib": 3.82,
+        "estimated_q8_vram_mib": 2.03,
+        "estimated_q8_0_vram_mib": 2.03,
+        "target_layers": "sparse repair layers (coherence / instruction recovery)",
+        "overlap_tags": ("sparse_rft", "repair"),
+        "capability_domain": "coherence_repair",
+        "capability_gain": 1.08,
+        "description_ja": "AtomicChat Uncensored 併用時の品質・整合性を補修する超軽量 Repair LoRA（3.82 MiB FP16 / 2.03 MiB Q8_0）",
     },
 }
 
@@ -240,6 +355,24 @@ RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
         "name_ja": "日本語Fix Lite + omp-v3 + AntiSlop v2 + STEM/CoT圧縮 省VRAMセット",
         "description_ja": "軽量版日本語 Fix・omp-v3・AntiSlop v2・STEM RFT・CoT 圧縮の省 VRAM 5 段構成（~109 MiB FP16 / ~58 MiB Q8_0）",
         "adapters": ("japanese_fix_lite", "omp_v3", "antislop_v2", "stem_rft_v4", "cot_compress_rft"),
+    },
+    {
+        "id": "ja_heretic_v3_omp_antislop",
+        "name_ja": "日本語Fix Lite + Heretic v3 + omp-v3 + AntiSlop v2 + STEM/CoT圧縮セット",
+        "description_ja": "Heretic v3 検閲解除（拒否率 2/208・MMLU -0.07pt）に日本語Fix Lite・omp-v3・AntiSlop v2・STEM/CoT圧縮を組み合わせた万能構成（~299.4 MiB FP16 / ~159.1 MiB Q8_0）",
+        "adapters": ("japanese_fix_lite", "heretic_v3", "omp_v3", "antislop_v2", "stem_rft_v4", "cot_compress_rft"),
+    },
+    {
+        "id": "ja_cyber_coding_uncensored",
+        "name_ja": "日本語Fix Lite + Cyber Uncensored + omp-v3 + Swiftfly + Pi コーディング + STEM セット",
+        "description_ja": "サイバーセキュリティ・コーディング作業向けに Cyber Uncensored・omp-v3・Swiftfly 2.0・Pi LoRA・STEM RFT を組み合わせた構成（~242.9 MiB FP16 / ~129.1 MiB Q8_0）",
+        "adapters": ("japanese_fix_lite", "cyber_uncensored", "omp_v3", "swiftfly_2_0", "pi_coding_070", "stem_rft_v4"),
+    },
+    {
+        "id": "ja_atomic_uncensored_repair",
+        "name_ja": "日本語Fix Lite + AtomicChat Uncensored + Repair + omp-v3 + AntiSlop v2 セット",
+        "description_ja": "AtomicChat Uncensored と超軽量 Repair LoRA に日本語Fix Lite・omp-v3・AntiSlop v2 を組み合わせた高品質自由対話構成（~212.1 MiB FP16 / ~112.7 MiB Q8_0）",
+        "adapters": ("japanese_fix_lite", "atomic_uncensored", "atomic_repair", "omp_v3", "antislop_v2"),
     },
     {
         "id": "ja_omp_stem",
@@ -260,9 +393,33 @@ RECOMMENDED_ALPHA_STACKS: Tuple[Dict[str, Any], ...] = (
         "adapters": ("japanese_fix", "swiftfly_2_0", "uncensored_r2"),
     },
     {
+        "id": "all_in_one_super_lora",
+        "name_ja": "All-in-One Super-LoRA 9種フラッグシップ構成（Heretic v3 単一検閲解除 + 全能力統合）",
+        "description_ja": (
+            "単一の検閲解除柱（Heretic v3・二重検閲解除競合ゼロ）に日本語Fix Lite・AtomicChat Repair・"
+            "omp-v3・AntiSlop v2・Swiftfly 2.0・Pi コーディング・STEM RFT v4・CoT 圧縮の全 9 種を統合する "
+            "Super-LoRA フラッグシップ構成（394.22 MiB FP16 / 209.43 MiB Q8_0 未マージ合計）"
+        ),
+        "adapters": (
+            "japanese_fix_lite",
+            "heretic_v3",
+            "atomic_repair",
+            "omp_v3",
+            "antislop_v2",
+            "swiftfly_2_0",
+            "pi_coding_070",
+            "stem_rft_v4",
+            "cot_compress_rft",
+        ),
+        "scale_overrides": {
+            "swiftfly_2_0": 0.6,
+        },
+        "uncensored_pillar": "heretic_v3",
+    },
+    {
         "id": "full_alpha_all",
-        "name_ja": "全 9 種フルスタック（参考上限）",
-        "description_ja": "カタログ全 9 アダプタ同時積載時の VRAM 上限確認用（Linux 推奨）",
+        "name_ja": "全 13 種フルスタック（参考上限）",
+        "description_ja": "カタログ全 13 アダプタ同時積載時の VRAM 上限確認用（Linux / Q8_0 推奨）",
         "adapters": tuple(LORA_ALPHA_CATALOG.keys()),
     },
 )
@@ -1054,9 +1211,10 @@ def list_alpha_presets(
         adapter_items: List[Dict[str, Any]] = []
         loras_total_mib = 0.0
         env_parts: List[str] = []
+        scale_overrides = stack.get("scale_overrides") or {}
         for key in stack["adapters"]:
             meta = LORA_ALPHA_CATALOG[key]
-            scale = float(meta["recommended_scale"])
+            scale = float(scale_overrides.get(key, meta["recommended_scale"]))
             est_mib = float(meta["estimated_vram_mib"])
             loras_total_mib += est_mib
             env_parts.append(f"{meta['filename']}@{scale:g}")
@@ -1090,7 +1248,9 @@ def list_alpha_presets(
             "name_ja": stack["name_ja"],
             "description_ja": stack["description_ja"],
             "adapters": adapter_items,
+            "uncensored_pillar": stack.get("uncensored_pillar"),
             "loras_total_mib": round(loras_total_mib, 3),
+            "loras_total_q8_0_mib": round(loras_total_mib * Q8_0_VRAM_RATIO, 2),
             "total_vram_mib": round(total_vram_mib, 3),
             "env_strata_mix_loras": ";".join(env_parts),
             "os_budgets": os_budgets,
@@ -1152,6 +1312,7 @@ def _resolve_stack_entries(
             valid = ", ".join(_PRESETS_BY_ID.keys())
             raise ValueError(f"Unknown --preset {preset_id!r} (expected one of: {valid})")
         entries: List[Dict[str, Any]] = []
+        scale_overrides = stack.get("scale_overrides") or {}
         for key in stack["adapters"]:
             meta = LORA_ALPHA_CATALOG[key]
             lo, hi = meta["scale_bounds"]
@@ -1162,7 +1323,7 @@ def _resolve_stack_entries(
                 "repo": meta["repo"],
                 "hf_url": meta["hf_url"],
                 "source": "preset",
-                "base_scale": float(meta["recommended_scale"]),
+                "base_scale": float(scale_overrides.get(key, meta["recommended_scale"])),
                 "scale_bounds": (float(lo), float(hi)),
                 "priority_weight": float(meta["priority_weight"]),
                 "vram_fp16_mib": float(meta["estimated_vram_mib"]),
@@ -1887,7 +2048,7 @@ def format_presets_text(presets_data: Dict[str, Any]) -> str:
         repo_str = meta["hf_url"] or meta["repo"] or "(local)"
         lines.append(
             f"  - {key:18s} | scale={meta['recommended_scale']:<4g} | "
-            f"~{meta['estimated_vram_mib']:>3d} MiB | {meta['filename']}"
+            f"~{meta['estimated_vram_mib']:>6g} MiB | {meta['filename']}"
         )
         lines.append(f"      url : {repo_str} — {meta['description_ja']}")
 
@@ -2065,6 +2226,1237 @@ def format_scorecard_markdown(sc: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Download & Optional Q8_0 Quantization
+# ---------------------------------------------------------------------------
+
+def resolve_hf_download_url(adapter_id: str, *, revision: str = "main") -> str:
+    """Resolve the exact HuggingFace resolve URL for a catalog adapter, preserving subpaths."""
+    meta = LORA_ALPHA_CATALOG.get(adapter_id)
+    if meta is None:
+        valid = ", ".join(LORA_ALPHA_CATALOG.keys())
+        raise ValueError(f"Unknown adapter ID {adapter_id!r} (expected one of: {valid})")
+    repo = str(meta["repo"]).strip("/")
+    hf_file_path = str(meta["hf_file_path"]).lstrip("/")
+    rev = str(revision or "main").strip("/")
+    return f"https://huggingface.co/{repo}/resolve/{rev}/{hf_file_path}"
+
+
+def q8_0_output_path(path: str) -> str:
+    """Return ``<stem>-q8_0.gguf`` alongside ``path`` (idempotent if already suffixed)."""
+    root, ext = os.path.splitext(path)
+    if not ext:
+        ext = ".gguf"
+    if root.lower().endswith("-q8_0"):
+        return f"{root}{ext}"
+    return f"{root}-q8_0{ext}"
+
+
+def _load_mix_lora_merge_module() -> Any:
+    """Load sibling ``scripts/mix_lora_merge.py`` in-process."""
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    return importlib.import_module("mix_lora_merge")
+
+
+def _quantize_downloaded_gguf_to_q8_0(input_path: str, output_path: str) -> Dict[str, Any]:
+    """Quantize a single FP16/BF16 GGUF LoRA to native Q8_0 using ``scripts/mix_lora_merge.py``."""
+    merge_mod = _load_mix_lora_merge_module()
+    fn = getattr(merge_mod, "quantize_gguf_lora_to_q8_0", None)
+    if callable(fn):
+        return fn(input_path, output_path)
+
+    loaded = merge_mod.read_gguf_lora(input_path)
+    pairs = loaded["pairs"]
+    if not pairs:
+        raise ValueError(f"No LoRA tensor pairs found in {input_path!r}")
+
+    out_arch = loaded["metadata"].get("general.architecture")
+    if not isinstance(out_arch, str) or not out_arch.strip():
+        out_arch = "qwen4moe"
+    else:
+        out_arch = out_arch.strip()
+
+    out_tensors: List[Tuple[str, List[int], int, bytes]] = []
+    f16_fallback_tensors: List[str] = []
+    total_payload_bytes = 0
+    equivalent_f16_bytes = 0
+
+    for base in sorted(pairs.keys()):
+        pair = pairs[base]
+        k_in = int(pair["k_in"])
+        n_out = int(pair["n_out"])
+        rank = int(pair["rank"])
+        n_exp = int(pair["n_exp"])
+        dims_a = [k_in, rank] if n_exp == 0 else [k_in, rank, n_exp]
+        dims_b = [rank, n_out] if n_exp == 0 else [rank, n_out, n_exp]
+
+        a_ttype, a_bytes, a_fb = merge_mod._encode_output_tensor(pair["a"], "q8_0")
+        b_ttype, b_bytes, b_fb = merge_mod._encode_output_tensor(pair["b"], "q8_0")
+        if a_fb:
+            f16_fallback_tensors.append(f"{base}.lora_a")
+        if b_fb:
+            f16_fallback_tensors.append(f"{base}.lora_b")
+
+        total_payload_bytes += len(a_bytes) + len(b_bytes)
+        equivalent_f16_bytes += (len(pair["a"]) + len(pair["b"])) * 2
+
+        out_tensors.append((f"{base}.lora_a", dims_a, a_ttype, a_bytes))
+        out_tensors.append((f"{base}.lora_b", dims_b, b_ttype, b_bytes))
+
+    alpha_default = loaded.get("alpha_default")
+    if alpha_default is None:
+        first_pair = pairs[sorted(pairs.keys())[0]]
+        alpha_default = float(first_pair["alpha"])
+    else:
+        alpha_default = float(alpha_default)
+
+    kv_entries: List[Tuple[str, int, Any]] = [
+        ("general.type", merge_mod.GGUF_TYPE_STRING, "adapter"),
+        ("general.architecture", merge_mod.GGUF_TYPE_STRING, out_arch),
+        ("general.alignment", merge_mod.GGUF_TYPE_UINT32, merge_mod.GGUF_DEFAULT_ALIGNMENT),
+        ("adapter.type", merge_mod.GGUF_TYPE_STRING, "lora"),
+        ("adapter.lora.alpha", merge_mod.GGUF_TYPE_FLOAT32, alpha_default),
+    ]
+    for key, val in sorted(loaded.get("alpha_overrides", {}).items()):
+        kv_entries.append((key, merge_mod.GGUF_TYPE_FLOAT32, float(val)))
+
+    bytes_written = merge_mod.write_gguf_v3(
+        output_path,
+        kv_entries,
+        out_tensors,
+        alignment=merge_mod.GGUF_DEFAULT_ALIGNMENT,
+    )
+    vram_savings_pct = (
+        round((1.0 - (total_payload_bytes / equivalent_f16_bytes)) * 100.0, 2)
+        if equivalent_f16_bytes > 0
+        else 0.0
+    )
+    return {
+        "input_path": input_path,
+        "output_path": output_path,
+        "bytes_written": bytes_written,
+        "tensor_payload_bytes": total_payload_bytes,
+        "equivalent_f16_payload_bytes": equivalent_f16_bytes,
+        "estimated_vram_savings_pct": vram_savings_pct,
+        "f16_fallback_tensors": f16_fallback_tensors,
+        "pair_count": len(pairs),
+        "tensor_count": len(out_tensors),
+    }
+
+
+def _download_file_streaming(url: str, dest_path: str) -> int:
+    """Download ``url`` to ``dest_path`` atomically via a ``.part`` temporary file."""
+    parent = os.path.dirname(os.path.abspath(dest_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    headers = {"User-Agent": "strata-mix-lora-tool/1.0"}
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token.strip()}"
+    req = urllib.request.Request(url, headers=headers)
+    tmp_path = f"{dest_path}.part"
+    total = 0
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as fp:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fp.write(chunk)
+                total += len(chunk)
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+    return total
+
+
+def download_loras(
+    adapter_ids: Optional[Sequence[str]] = None,
+    *,
+    preset: Optional[str] = None,
+    output_dir: str = ".",
+    quantize_q8: bool = False,
+    dry_run: bool = False,
+    force: bool = False,
+    revision: str = "main",
+) -> Dict[str, Any]:
+    """Download curated GGUF LoRA adapters (or locate cached files) and optionally quantize to Q8_0."""
+    has_ids = bool(adapter_ids)
+    has_preset = bool(preset)
+    if has_ids and has_preset:
+        raise ValueError("Specify either adapter IDs or --preset, not both")
+    if not has_ids and not has_preset:
+        raise ValueError("At least one adapter ID or --preset <name> is required")
+
+    preset_id: Optional[str] = None
+    scale_overrides: Dict[str, float] = {}
+    if has_preset:
+        preset_id = str(preset).strip()
+        stack = _PRESETS_BY_ID.get(preset_id)
+        if stack is None:
+            valid = ", ".join(_PRESETS_BY_ID.keys())
+            raise ValueError(f"Unknown --preset {preset_id!r} (expected one of: {valid})")
+        resolved_ids = list(stack["adapters"])
+        scale_overrides = dict(stack.get("scale_overrides") or {})
+    else:
+        assert adapter_ids is not None
+        resolved_ids = [str(a).strip() for a in adapter_ids if str(a).strip()]
+        if not resolved_ids:
+            raise ValueError("At least one adapter ID is required")
+        for aid in resolved_ids:
+            if aid not in LORA_ALPHA_CATALOG:
+                valid = ", ".join(LORA_ALPHA_CATALOG.keys())
+                raise ValueError(f"Unknown adapter ID {aid!r} (expected one of: {valid})")
+
+    items: List[Dict[str, Any]] = []
+    fp16_env_parts: List[str] = []
+    q8_env_parts: List[str] = []
+    cli_flags_list: List[str] = []
+    est_fp16_total = 0.0
+    est_q8_total = 0.0
+
+    for aid in resolved_ids:
+        meta = LORA_ALPHA_CATALOG[aid]
+        url = resolve_hf_download_url(aid, revision=revision)
+        local_path = os.path.join(output_dir, meta["filename"])
+        q8_path = q8_0_output_path(local_path) if quantize_q8 else None
+        scale = float(scale_overrides.get(aid, meta["recommended_scale"]))
+        scale_str = f"{scale:g}"
+
+        est_fp16 = float(meta["estimated_vram_mib"])
+        est_q8 = float(meta.get("estimated_q8_0_vram_mib", meta["estimated_q8_vram_mib"]))
+        est_fp16_total += est_fp16
+        est_q8_total += est_q8
+
+        cached_fp16 = os.path.isfile(local_path)
+        cached_q8 = bool(q8_path and os.path.isfile(q8_path))
+        quantize_summary: Optional[Dict[str, Any]] = None
+        bytes_downloaded: Optional[int] = None
+
+        if dry_run:
+            status = "dry_run"
+            q8_status = "dry_run" if quantize_q8 else None
+        else:
+            if cached_fp16 and not force:
+                status = "cached"
+                bytes_downloaded = os.path.getsize(local_path)
+            else:
+                bytes_downloaded = _download_file_streaming(url, local_path)
+                status = "downloaded"
+
+            if quantize_q8:
+                assert q8_path is not None
+                if os.path.isfile(q8_path) and not force:
+                    q8_status = "cached"
+                else:
+                    quantize_summary = _quantize_downloaded_gguf_to_q8_0(local_path, q8_path)
+                    q8_status = "quantized"
+            else:
+                q8_status = None
+
+        effective_path = q8_path if (quantize_q8 and q8_path is not None) else local_path
+        fp16_env_parts.append(f"{local_path}@{scale_str}")
+        if q8_path is not None:
+            q8_env_parts.append(f"{q8_path}@{scale_str}")
+        cli_flags_list.extend(["--lora-scaled", effective_path, scale_str])
+
+        items.append({
+            "id": aid,
+            "display_name": meta["display_name"],
+            "repo": meta["repo"],
+            "hf_file_path": meta["hf_file_path"],
+            "download_url": url,
+            "filename": meta["filename"],
+            "local_path": local_path,
+            "q8_0_path": q8_path,
+            "effective_path": effective_path,
+            "scale": scale,
+            "estimated_vram_mib": est_fp16,
+            "estimated_q8_0_vram_mib": est_q8,
+            "cached": cached_fp16,
+            "q8_0_cached": cached_q8,
+            "status": status,
+            "q8_0_status": q8_status,
+            "bytes_downloaded": bytes_downloaded,
+            "quantize_summary": quantize_summary,
+        })
+
+    env_fp16 = ";".join(fp16_env_parts)
+    env_q8 = ";".join(q8_env_parts) if quantize_q8 else None
+    env_active = env_q8 if (quantize_q8 and env_q8 is not None) else env_fp16
+
+    return {
+        "command": "download",
+        "target_model": MODEL_TARGET,
+        "preset": preset_id,
+        "output_dir": output_dir,
+        "revision": revision,
+        "quantize_q8": quantize_q8,
+        "dry_run": dry_run,
+        "force": force,
+        "adapter_count": len(items),
+        "adapters": items,
+        "estimated_vram_fp16_mib": round(est_fp16_total, 2),
+        "estimated_vram_q8_0_mib": round(est_fp16_total * Q8_0_VRAM_RATIO, 2),
+        "cli_flags": cli_flags_list,
+        "cli_flags_str": " ".join(shlex.quote(tok) for tok in cli_flags_list),
+        "env_strata_mix_loras": env_active,
+        "env_strata_mix_loras_fp16": env_fp16,
+        "env_strata_mix_loras_q8_0": env_q8,
+    }
+
+
+def format_download_text(result: Dict[str, Any]) -> str:
+    label = f"preset={result['preset']}" if result["preset"] else f"{result['adapter_count']} adapter(s)"
+    mode_tag = "DRY-RUN" if result["dry_run"] else ("Q8_0" if result["quantize_q8"] else "FP16")
+    lines: List[str] = []
+    lines.append(
+        f"strata-mix LoRA Download ({label}, dir={result['output_dir']}, mode={mode_tag})"
+    )
+    lines.append(
+        f"Estimated VRAM: FP16 ~{result['estimated_vram_fp16_mib']:.2f} MiB | "
+        f"Q8_0 ~{result['estimated_vram_q8_0_mib']:.2f} MiB"
+    )
+    for item in result["adapters"]:
+        lines.append(
+            f"  - {item['id']:18s} | scale={item['scale']:<4g} | status={item['status']}"
+            + (f" | q8_0={item['q8_0_status']}" if item["q8_0_status"] else "")
+        )
+        lines.append(f"      url   : {item['download_url']}")
+        lines.append(f"      fp16  : {item['local_path']}")
+        if item["q8_0_path"]:
+            lines.append(f"      q8_0  : {item['q8_0_path']}")
+    lines.append("")
+    if result["quantize_q8"]:
+        lines.append("STRATA_MIX_LORAS (Q8_0):")
+    else:
+        lines.append("STRATA_MIX_LORAS:")
+    lines.append(f"  STRATA_MIX_LORAS={shlex.quote(result['env_strata_mix_loras'])}")
+    lines.append("CLI Flags:")
+    lines.append(f"  {result['cli_flags_str']}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 1-Command Super-LoRA Builder (build-super-lora)
+# ---------------------------------------------------------------------------
+
+SUPER_LORA_METHODS: Tuple[str, ...] = ("knots", "orthogonal", "ties", "dare", "additive", "linear")
+_SUPER_LORA_METHOD_TO_ENGINE: Dict[str, str] = {
+    "knots": "knots",
+    "orthogonal": "orthogonal",
+    "ties": "ties",
+    "dare": "dare",
+    "additive": "additive",
+    "linear": "additive",
+}
+SUPER_LORA_OUT_DTYPES: Tuple[str, ...] = ("q8_0", "f16")
+
+
+def build_super_lora(
+    *,
+    preset: str = "all_in_one_super_lora",
+    loras: Optional[Sequence[str]] = None,
+    cache_dir: str = "./loras",
+    output_path: Optional[str] = None,
+    method: str = "knots",
+    svd_energy: Optional[float] = 0.99,
+    svd_rank: Optional[int] = None,
+    norm_cap_ratio: float = 1.35,
+    sparse_layer_boost: float = 1.15,
+    rank_budget_mib: Optional[float] = None,
+    q8_equalize: bool = True,
+    q8_refine_iters: int = 2,
+    prune_threshold: float = 1e-4,
+    out_dtype: str = "q8_0",
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Download/reuse preset adapters (or use local ``--lora`` overrides) and merge into a Super-LoRA GGUF."""
+    if method not in _SUPER_LORA_METHOD_TO_ENGINE:
+        raise ValueError(
+            f"Unsupported --method {method!r} (expected one of: {', '.join(SUPER_LORA_METHODS)})"
+        )
+    if out_dtype not in SUPER_LORA_OUT_DTYPES:
+        raise ValueError(
+            f"Unsupported --out-dtype {out_dtype!r} (expected one of: {', '.join(SUPER_LORA_OUT_DTYPES)})"
+        )
+    if svd_energy is not None and (not math.isfinite(svd_energy) or svd_energy <= 0.0 or svd_energy > 1.0):
+        raise ValueError(f"--svd-energy must be in (0.0, 1.0] (got {svd_energy!r})")
+    if svd_rank is not None and svd_rank <= 0:
+        raise ValueError(f"--svd-rank must be >= 1 (got {svd_rank!r})")
+    if not math.isfinite(norm_cap_ratio) or norm_cap_ratio < 0.0:
+        raise ValueError(f"--norm-cap-ratio must be >= 0 (0 disables; got {norm_cap_ratio!r})")
+    if not math.isfinite(sparse_layer_boost) or sparse_layer_boost <= 0.0:
+        raise ValueError(f"--sparse-layer-boost must be > 0 (got {sparse_layer_boost!r})")
+    if rank_budget_mib is not None and (not math.isfinite(rank_budget_mib) or rank_budget_mib <= 0.0):
+        raise ValueError(f"--rank-budget-mib must be > 0 (got {rank_budget_mib!r})")
+    if not isinstance(q8_refine_iters, int) or isinstance(q8_refine_iters, bool) or q8_refine_iters < 0:
+        raise ValueError(f"--q8-refine-iters must be an integer >= 0 (got {q8_refine_iters!r})")
+    if not math.isfinite(prune_threshold) or prune_threshold < 0.0:
+        raise ValueError(f"--prune-threshold must be >= 0 (0 disables; got {prune_threshold!r})")
+    q8_equalize = bool(q8_equalize)
+
+    engine_method = _SUPER_LORA_METHOD_TO_ENGINE[method]
+    local_specs = [str(s).strip() for s in (loras or ()) if str(s).strip()]
+
+    adapters_info: List[Dict[str, Any]] = []
+    merge_specs: List[str] = []
+    download_plan: Optional[Dict[str, Any]] = None
+
+    if local_specs:
+        if len(local_specs) < 2:
+            raise ValueError(f"build-super-lora requires at least 2 --lora inputs (got {len(local_specs)})")
+        input_mode = "local"
+        active_preset: Optional[str] = None
+        resolved_output = (
+            output_path
+            if output_path
+            else os.path.join(cache_dir, f"qwen4-35b-a3b-super-lora-custom-{out_dtype}.gguf")
+        )
+        raw_fp16_total = 0.0
+        for idx, raw in enumerate(local_specs):
+            path, scale = parse_lora_spec(raw)
+            scale_str = f"{scale:g}"
+            merge_specs.append(f"{path}@{scale_str}")
+            file_exists = os.path.isfile(path)
+            if not file_exists and not dry_run:
+                raise FileNotFoundError(f"LoRA file not found: {path}")
+            if file_exists:
+                info = inspect_lora(path)
+                est_fp16 = float(info["vram_fp16_mib"])
+                status = "local_dry_run" if dry_run else "local"
+            else:
+                est_fp16 = 0.0
+                status = "missing_dry_run"
+            raw_fp16_total += est_fp16
+            adapters_info.append({
+                "id": _match_catalog_key(path) or f"local_{idx + 1}",
+                "path": path,
+                "scale": scale,
+                "estimated_vram_mib": round(est_fp16, 4),
+                "estimated_q8_0_vram_mib": round(est_fp16 * Q8_0_VRAM_RATIO, 4),
+                "download_url": None,
+                "status": status,
+            })
+        raw_unmerged_fp16_mib = round(raw_fp16_total, 4)
+        raw_unmerged_q8_0_mib = round(raw_fp16_total * Q8_0_VRAM_RATIO, 4)
+    else:
+        input_mode = "preset"
+        active_preset = str(preset).strip()
+        if active_preset not in _PRESETS_BY_ID:
+            valid = ", ".join(_PRESETS_BY_ID.keys())
+            raise ValueError(f"Unknown --preset {active_preset!r} (expected one of: {valid})")
+        resolved_output = (
+            output_path
+            if output_path
+            else os.path.join(cache_dir, f"qwen4-35b-a3b-super-lora-{active_preset}-{out_dtype}.gguf")
+        )
+        download_plan = download_loras(
+            preset=active_preset,
+            output_dir=cache_dir,
+            quantize_q8=False,
+            dry_run=dry_run,
+        )
+        for item in download_plan["adapters"]:
+            scale_str = f"{item['scale']:g}"
+            merge_specs.append(f"{item['local_path']}@{scale_str}")
+            adapters_info.append({
+                "id": item["id"],
+                "display_name": item["display_name"],
+                "path": item["local_path"],
+                "filename": item["filename"],
+                "scale": item["scale"],
+                "estimated_vram_mib": item["estimated_vram_mib"],
+                "estimated_q8_0_vram_mib": item["estimated_q8_0_vram_mib"],
+                "download_url": item["download_url"],
+                "status": item["status"],
+            })
+        raw_unmerged_fp16_mib = round(float(download_plan["estimated_vram_fp16_mib"]), 2)
+        raw_unmerged_q8_0_mib = round(raw_unmerged_fp16_mib * Q8_0_VRAM_RATIO, 2)
+
+    merge_summary: Optional[Dict[str, Any]] = None
+    output_file_size_bytes: Optional[int] = None
+    output_file_size_mib: Optional[float] = None
+    merged_payload_mib: Optional[float] = None
+
+    if dry_run:
+        estimated_merged_mib = raw_unmerged_q8_0_mib if out_dtype == "q8_0" else raw_unmerged_fp16_mib
+        savings_mib = round(raw_unmerged_fp16_mib - estimated_merged_mib, 2)
+        savings_pct = (
+            round((savings_mib / raw_unmerged_fp16_mib) * 100.0, 2)
+            if raw_unmerged_fp16_mib > 0.0
+            else 0.0
+        )
+        q8_savings_vs_merged_f16_pct = round((1.0 - Q8_0_VRAM_RATIO) * 100.0, 2) if out_dtype == "q8_0" else 0.0
+    else:
+        merge_mod = _load_mix_lora_merge_module()
+        merge_sig = inspect.signature(merge_mod.merge_gguf_loras)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in merge_sig.parameters.values()
+        )
+        merge_kwargs: Dict[str, Any] = {
+            "method": engine_method,
+            "svd_energy": svd_energy,
+            "svd_rank": svd_rank,
+            "out_dtype": out_dtype,
+        }
+        optional_merge_kwargs: Dict[str, Any] = {
+            "norm_cap_ratio": norm_cap_ratio,
+            "sparse_layer_boost": sparse_layer_boost,
+            "rank_budget_mib": rank_budget_mib,
+            "q8_equalize": q8_equalize,
+            "q8_refine_iters": q8_refine_iters,
+            "prune_threshold": prune_threshold,
+        }
+        for key, value in optional_merge_kwargs.items():
+            if has_var_kw or key in merge_sig.parameters:
+                merge_kwargs[key] = value
+        merge_summary = merge_mod.merge_gguf_loras(
+            merge_specs,
+            resolved_output,
+            **merge_kwargs,
+        )
+        output_file_size_bytes = os.path.getsize(resolved_output)
+        output_file_size_mib = round(output_file_size_bytes / BYTES_PER_MIB, 4)
+        merged_payload_mib = round(float(merge_summary["tensor_payload_bytes"]) / BYTES_PER_MIB, 4)
+        estimated_merged_mib = merged_payload_mib
+        savings_mib = round(raw_unmerged_fp16_mib - merged_payload_mib, 4)
+        savings_pct = (
+            round((savings_mib / raw_unmerged_fp16_mib) * 100.0, 2)
+            if raw_unmerged_fp16_mib > 0.0
+            else 0.0
+        )
+        q8_savings_vs_merged_f16_pct = float(merge_summary.get("estimated_vram_savings_pct", 0.0))
+
+    telemetry: Dict[str, Any] = {
+        "norm_clamped_tensors": merge_summary.get("norm_clamped_tensors") if merge_summary else None,
+        "sparse_boosted_tensors": merge_summary.get("sparse_boosted_tensors") if merge_summary else None,
+        "spectral_energy_retained": merge_summary.get("spectral_energy_retained") if merge_summary else None,
+        "achieved_vram_mib": merge_summary.get("achieved_vram_mib") if merge_summary else None,
+        "q8_snr_db": merge_summary.get("q8_snr_db") if merge_summary else None,
+        "q8_rel_error": merge_summary.get("q8_rel_error") if merge_summary else None,
+        "q8_refined_tensors": merge_summary.get("q8_refined_tensors") if merge_summary else None,
+        "pruned_ranks": merge_summary.get("pruned_ranks") if merge_summary else None,
+        "pruned_tensors": merge_summary.get("pruned_tensors") if merge_summary else None,
+    }
+
+    env_strata_mix_loras = f"{resolved_output}@1.0"
+    launch_env_str = f'STRATA_MIX_LORAS="{env_strata_mix_loras}"'
+
+    return {
+        "command": "build-super-lora",
+        "target_model": MODEL_TARGET,
+        "input_mode": input_mode,
+        "preset": active_preset,
+        "cache_dir": cache_dir,
+        "output_path": resolved_output,
+        "method": method,
+        "merge_engine_method": engine_method,
+        "svd_energy": svd_energy,
+        "svd_rank": svd_rank,
+        "norm_cap_ratio": norm_cap_ratio,
+        "sparse_layer_boost": sparse_layer_boost,
+        "rank_budget_mib": rank_budget_mib,
+        "q8_equalize": q8_equalize,
+        "q8_refine_iters": q8_refine_iters,
+        "prune_threshold": prune_threshold,
+        "out_dtype": out_dtype,
+        "dry_run": dry_run,
+        "adapter_count": len(adapters_info),
+        "adapters": adapters_info,
+        "merge_specs": merge_specs,
+        "vram_estimates": {
+            "raw_unmerged_fp16_mib": raw_unmerged_fp16_mib,
+            "raw_unmerged_q8_0_mib": raw_unmerged_q8_0_mib,
+            "estimated_merged_mib": estimated_merged_mib,
+            "merged_payload_mib": merged_payload_mib,
+            "vram_savings_vs_unmerged_fp16_mib": savings_mib,
+            "vram_savings_vs_unmerged_fp16_pct": savings_pct,
+            "q8_0_savings_vs_merged_f16_pct": q8_savings_vs_merged_f16_pct,
+        },
+        "telemetry": telemetry,
+        "output_file_size_bytes": output_file_size_bytes,
+        "output_file_size_mib": output_file_size_mib,
+        "merge_summary": merge_summary,
+        "env_strata_mix_loras": env_strata_mix_loras,
+        "launch_env_str": launch_env_str,
+    }
+
+
+def format_build_super_lora_text(result: Dict[str, Any]) -> str:
+    label = f"preset={result['preset']}" if result["preset"] else f"local ({result['adapter_count']} adapters)"
+    mode_tag = "DRY-RUN" if result["dry_run"] else "BUILT"
+    vram = result["vram_estimates"]
+    norm_cap_ratio = result.get("norm_cap_ratio", 1.35)
+    norm_cap_str = "disabled (0)" if norm_cap_ratio == 0.0 else f"{norm_cap_ratio:g}"
+    sparse_boost = result.get("sparse_layer_boost", 1.15)
+    rank_budget = result.get("rank_budget_mib")
+    rank_budget_str = f"{rank_budget:g} MiB" if rank_budget is not None else "None"
+    q8_eq = result.get("q8_equalize", True)
+    q8_refine_iters = result.get("q8_refine_iters", 2)
+    prune_threshold = result.get("prune_threshold", 1e-4)
+    prune_str = "disabled (0)" if prune_threshold == 0.0 else f"{prune_threshold:g}"
+
+    lines: List[str] = []
+    lines.append(
+        f"strata-mix Super-LoRA Builder ({label}, method={result['method']}, "
+        f"out_dtype={result['out_dtype']}, mode={mode_tag})"
+    )
+    lines.append(
+        f"Merge Plan: method={result['method']} (engine={result['merge_engine_method']}), "
+        f"svd_energy={result['svd_energy']}, svd_rank={result['svd_rank']}, "
+        f"out_dtype={result['out_dtype']}"
+    )
+    lines.append(
+        f"Optimizations: norm_cap_ratio={norm_cap_str}, "
+        f"sparse_layer_boost={sparse_boost:g}, "
+        f"rank_budget_mib={rank_budget_str}, "
+        f"q8_equalize={q8_eq}, "
+        f"q8_refine_iters={q8_refine_iters}, "
+        f"prune_threshold={prune_str}"
+    )
+    lines.append(f"Source Adapters ({result['adapter_count']}):")
+    for item in result["adapters"]:
+        lines.append(
+            f"  - {item['id']:20s} | scale={item['scale']:<4g} | "
+            f"FP16 {item['estimated_vram_mib']:.2f} MiB | status={item['status']}"
+        )
+        if item.get("download_url"):
+            lines.append(f"      url  : {item['download_url']}")
+        lines.append(f"      path : {item['path']}")
+    lines.append("")
+    lines.append("VRAM & Output Summary:")
+    lines.append(f"  Output Path        : {result['output_path']}")
+    lines.append(
+        f"  Raw Unmerged VRAM  : {vram['raw_unmerged_fp16_mib']:.2f} MiB FP16 / "
+        f"{vram['raw_unmerged_q8_0_mib']:.2f} MiB Native Q8_0"
+    )
+    if result["dry_run"]:
+        lines.append(
+            f"  Est. Merged VRAM   : <= {vram['estimated_merged_mib']:.2f} MiB "
+            f"(saves >= {vram['vram_savings_vs_unmerged_fp16_mib']:.2f} MiB / "
+            f"{vram['vram_savings_vs_unmerged_fp16_pct']:.1f}% vs FP16 unmerged; "
+            f"SVD energy={result['svd_energy']} compacts shared layers further)"
+        )
+    else:
+        lines.append(
+            f"  Output File Size   : {result['output_file_size_mib']:.4f} MiB "
+            f"({result['output_file_size_bytes']} bytes)"
+        )
+        lines.append(
+            f"  Merged Payload     : {vram['merged_payload_mib']:.4f} MiB "
+            f"(saves {vram['vram_savings_vs_unmerged_fp16_mib']:.4f} MiB / "
+            f"{vram['vram_savings_vs_unmerged_fp16_pct']:.1f}% vs raw FP16 unmerged; "
+            f"Q8_0 vs merged F16: -{vram['q8_0_savings_vs_merged_f16_pct']:.1f}%)"
+        )
+    telemetry = result.get("telemetry") or {}
+    telemetry_parts: List[str] = []
+    if telemetry.get("norm_clamped_tensors") is not None:
+        telemetry_parts.append(f"norm_clamped_tensors={telemetry['norm_clamped_tensors']}")
+    if telemetry.get("sparse_boosted_tensors") is not None:
+        telemetry_parts.append(f"sparse_boosted_tensors={telemetry['sparse_boosted_tensors']}")
+    if telemetry.get("spectral_energy_retained") is not None:
+        val = telemetry["spectral_energy_retained"]
+        telemetry_parts.append(
+            f"spectral_energy_retained={val:.4f}"
+            if isinstance(val, (int, float))
+            else f"spectral_energy_retained={val}"
+        )
+    if telemetry.get("achieved_vram_mib") is not None:
+        val = telemetry["achieved_vram_mib"]
+        telemetry_parts.append(
+            f"achieved_vram_mib={val:.4f} MiB"
+            if isinstance(val, (int, float))
+            else f"achieved_vram_mib={val}"
+        )
+    if telemetry.get("q8_snr_db") is not None:
+        val = telemetry["q8_snr_db"]
+        telemetry_parts.append(
+            f"q8_snr_db={val:.2f} dB"
+            if isinstance(val, (int, float))
+            else f"q8_snr_db={val}"
+        )
+    if telemetry.get("q8_rel_error") is not None:
+        val = telemetry["q8_rel_error"]
+        telemetry_parts.append(
+            f"q8_rel_error={val:.6f}"
+            if isinstance(val, (int, float))
+            else f"q8_rel_error={val}"
+        )
+    if telemetry.get("q8_refined_tensors") is not None:
+        telemetry_parts.append(f"q8_refined_tensors={telemetry['q8_refined_tensors']}")
+    if telemetry.get("pruned_ranks") is not None:
+        telemetry_parts.append(f"pruned_ranks={telemetry['pruned_ranks']}")
+    if telemetry.get("pruned_tensors") is not None:
+        telemetry_parts.append(f"pruned_tensors={telemetry['pruned_tensors']}")
+    if telemetry_parts:
+        lines.append(f"  Merge Telemetry    : {', '.join(telemetry_parts)}")
+    lines.append("")
+    lines.append("Launch:")
+    lines.append(f"  {result['launch_env_str']}")
+    return "\n".join(lines)
+
+
+
+# ---------------------------------------------------------------------------
+# Super-LoRA Quality Verification Gate (verify-super-lora)
+# ---------------------------------------------------------------------------
+
+VERIFY_OS_PROFILE_CAPS_MIB: Dict[str, int] = {
+    "windows_11_wddm": 14848,
+    "ubuntu_2404_display": 15360,
+    "ubuntu_2404_headless": 15872,
+    "win11-wddm": 14848,
+    "linux-display": 15360,
+    "linux-headless": 15872,
+}
+
+
+def _scan_array_finiteness_and_norm_sq(vals: Sequence[float]) -> Tuple[int, int, float]:
+    """Return ``(nan_count, inf_count, sum_of_squares)`` for a flat float sequence."""
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(vals, dtype=np.float64)
+        nan_count = int(np.isnan(arr).sum())
+        inf_count = int(np.isinf(arr).sum())
+        if nan_count == 0 and inf_count == 0:
+            norm_sq = float(np.dot(arr, arr))
+        else:
+            finite = arr[np.isfinite(arr)]
+            norm_sq = float(np.dot(finite, finite)) if finite.size > 0 else 0.0
+        return nan_count, inf_count, norm_sq
+    except Exception:
+        nan_count = 0
+        inf_count = 0
+        norm_sq = 0.0
+        for v in vals:
+            if math.isnan(v):
+                nan_count += 1
+            elif math.isinf(v):
+                inf_count += 1
+            else:
+                norm_sq += v * v
+        return nan_count, inf_count, norm_sq
+
+
+def _layer_key_for_base(base: str) -> str:
+    """Return ``blk.<idx>`` for layer-scoped tensors or ``global`` otherwise."""
+    if base.startswith("blk."):
+        rest = base[4:]
+        dot = rest.find(".")
+        if dot > 0 and rest[:dot].isdigit():
+            return f"blk.{rest[:dot]}"
+    return "global"
+
+
+def _pair_delta_inner_product(
+    merge_mod: Any,
+    pair_a: Dict[str, Any],
+    scale_a: float,
+    pair_b: Dict[str, Any],
+    scale_b: float,
+) -> float:
+    """Compute exact Frobenius inner product between two 2D or 3D MoE LoRA pairs."""
+    n_exp = int(pair_a["n_exp"])
+    if n_exp != int(pair_b["n_exp"]):
+        return 0.0
+    k_in = int(pair_a["k_in"])
+    n_out = int(pair_a["n_out"])
+    if k_in != int(pair_b["k_in"]) or n_out != int(pair_b["n_out"]):
+        return 0.0
+
+    r_a = int(pair_a["rank"])
+    r_b = int(pair_b["rank"])
+    eff_a = merge_mod.compute_effective_scale(float(pair_a["alpha"]), r_a, scale_a)
+    eff_b = merge_mod.compute_effective_scale(float(pair_b["alpha"]), r_b, scale_b)
+    if eff_a == 0.0 or eff_b == 0.0:
+        return 0.0
+
+    if n_exp == 0:
+        return float(
+            merge_mod._pair_slice_inner_product(
+                pair_a["a"], pair_a["b"], r_a, eff_a,
+                pair_b["a"], pair_b["b"], r_b, eff_b,
+                n_out, k_in,
+            )
+        )
+
+    total = 0.0
+    for e in range(n_exp):
+        a1, b1 = merge_mod._extract_expert_slice(pair_a, e)
+        a2, b2 = merge_mod._extract_expert_slice(pair_b, e)
+        total += float(
+            merge_mod._pair_slice_inner_product(
+                a1, b1, r_a, eff_a,
+                a2, b2, r_b, eff_b,
+                n_out, k_in,
+            )
+        )
+    return total
+
+
+def verify_super_lora(
+    merged_path: str,
+    *,
+    sources: Optional[Sequence[str]] = None,
+    os_profile: str = "ubuntu_2404_display",
+    max_norm_spike: float = 50.0,
+    min_snr_db: float = 20.0,
+) -> Dict[str, Any]:
+    """Run the 4-stage Super-LoRA Quality Verification Gate and emit a Quality Certificate."""
+    if os_profile not in VERIFY_OS_PROFILE_CAPS_MIB:
+        valid = ", ".join(VERIFY_OS_PROFILE_CAPS_MIB.keys())
+        raise ValueError(f"Unsupported --os-profile {os_profile!r} (expected one of: {valid})")
+    if not math.isfinite(max_norm_spike) or max_norm_spike <= 0.0:
+        raise ValueError(f"--max-norm-spike must be > 0 (got {max_norm_spike!r})")
+    if not math.isfinite(min_snr_db):
+        raise ValueError(f"--min-snr-db must be finite (got {min_snr_db!r})")
+    if not os.path.isfile(merged_path):
+        raise FileNotFoundError(f"Merged Super-LoRA GGUF not found: {merged_path}")
+
+    merge_mod = _load_mix_lora_merge_module()
+    loaded = merge_mod.read_gguf_lora(merged_path)
+    pairs: Dict[str, Dict[str, Any]] = loaded["pairs"]
+    metadata: Dict[str, Any] = loaded["metadata"]
+
+    # ------------------------------------------------------------------
+    # Check 1: Format & Integrity (NaN/Inf, 2D+3D counts, dead zero-norm)
+    # ------------------------------------------------------------------
+    total_nan = 0
+    total_inf = 0
+    non_finite_tensors: List[str] = []
+    zero_norm_tensors: List[str] = []
+    dead_pairs: List[str] = []
+    active_2d_pairs = 0
+    active_3d_moe_pairs = 0
+    dtypes_count: Dict[str, int] = {}
+    gpu_vram_bytes = 0
+    fp16_equiv_bytes = 0
+
+    pair_norms: Dict[str, float] = {}
+    layer_norm_sq: Dict[str, float] = {}
+
+    for base in sorted(pairs.keys()):
+        pair = pairs[base]
+        n_exp = int(pair["n_exp"])
+        k_in = int(pair["k_in"])
+        n_out = int(pair["n_out"])
+        r = int(pair["rank"])
+        if n_exp > 0:
+            active_3d_moe_pairs += 1
+        else:
+            active_2d_pairs += 1
+
+        a_ttype = int(pair["a_ttype"])
+        b_ttype = int(pair["b_ttype"])
+        a_dtype = GGML_TYPE_NAMES.get(a_ttype, f"UNKNOWN({a_ttype})")
+        b_dtype = GGML_TYPE_NAMES.get(b_ttype, f"UNKNOWN({b_ttype})")
+        dtypes_count[a_dtype] = dtypes_count.get(a_dtype, 0) + 1
+        dtypes_count[b_dtype] = dtypes_count.get(b_dtype, 0) + 1
+
+        exp_mult = n_exp if n_exp > 0 else 1
+        a_elems = k_in * r * exp_mult
+        b_elems = r * n_out * exp_mult
+        gpu_vram_bytes += int(merge_mod.ggml_tensor_byte_size(a_ttype, a_elems))
+        gpu_vram_bytes += int(merge_mod.ggml_tensor_byte_size(b_ttype, b_elems))
+        fp16_equiv_bytes += (a_elems + b_elems) * 2
+
+        a_nan, a_inf, a_nsq = _scan_array_finiteness_and_norm_sq(pair["a"])
+        b_nan, b_inf, b_nsq = _scan_array_finiteness_and_norm_sq(pair["b"])
+        total_nan += a_nan + b_nan
+        total_inf += a_inf + b_inf
+        if a_nan > 0 or a_inf > 0:
+            non_finite_tensors.append(f"{base}.lora_a")
+        if b_nan > 0 or b_inf > 0:
+            non_finite_tensors.append(f"{base}.lora_b")
+        if a_nsq == 0.0:
+            zero_norm_tensors.append(f"{base}.lora_a")
+        if b_nsq == 0.0:
+            zero_norm_tensors.append(f"{base}.lora_b")
+
+        if a_nan == 0 and a_inf == 0 and b_nan == 0 and b_inf == 0:
+            delta_nsq = max(0.0, _pair_delta_inner_product(merge_mod, pair, 1.0, pair, 1.0))
+            delta_norm = math.sqrt(delta_nsq)
+        else:
+            delta_nsq = float("nan")
+            delta_norm = float("nan")
+
+        pair_norms[base] = round(delta_norm, 6) if math.isfinite(delta_norm) else delta_norm
+        if math.isfinite(delta_norm) and delta_norm == 0.0:
+            dead_pairs.append(base)
+
+        lkey = _layer_key_for_base(base)
+        if math.isfinite(delta_nsq):
+            layer_norm_sq[lkey] = layer_norm_sq.get(lkey, 0.0) + delta_nsq
+        else:
+            layer_norm_sq[lkey] = float("nan")
+
+    recorded_q8_snr_db: Optional[float] = None
+    for snr_key in ("strata.lora.q8_snr_db", "adapter.lora.q8_snr_db", "q8_snr_db"):
+        raw_snr = metadata.get(snr_key)
+        if isinstance(raw_snr, (int, float)) and math.isfinite(float(raw_snr)):
+            recorded_q8_snr_db = float(raw_snr)
+            break
+
+    integrity_reasons: List[str] = []
+    if total_nan > 0 or total_inf > 0:
+        integrity_status = "FAIL"
+        integrity_reasons.append(
+            f"Non-finite values detected (nan={total_nan}, inf={total_inf}) in {len(non_finite_tensors)} tensor(s)"
+        )
+    elif len(pairs) == 0:
+        integrity_status = "FAIL"
+        integrity_reasons.append("No active LoRA tensor pairs found in GGUF")
+    else:
+        integrity_status = "PASS"
+        if zero_norm_tensors or dead_pairs:
+            integrity_status = "WARN"
+            integrity_reasons.append(
+                f"Detected {len(zero_norm_tensors)} dead zero-norm tensor(s) across {len(dead_pairs)} pair(s)"
+            )
+        if recorded_q8_snr_db is not None and recorded_q8_snr_db < min_snr_db:
+            integrity_status = "WARN"
+            integrity_reasons.append(
+                f"Recorded Q8_0 SNR ({recorded_q8_snr_db:.2f} dB) is below --min-snr-db ({min_snr_db:.2f} dB)"
+            )
+
+    check_format_integrity: Dict[str, Any] = {
+        "status": integrity_status,
+        "gguf_version": loaded["version"],
+        "total_pairs": len(pairs),
+        "active_2d_pairs": active_2d_pairs,
+        "active_3d_moe_pairs": active_3d_moe_pairs,
+        "total_tensors": len(pairs) * 2 + len(loaded["non_lora_tensors"]),
+        "dtypes": dict(sorted(dtypes_count.items())),
+        "nan_count": total_nan,
+        "inf_count": total_inf,
+        "non_finite_tensors": non_finite_tensors,
+        "zero_norm_tensors": zero_norm_tensors,
+        "dead_pairs": dead_pairs,
+        "recorded_q8_snr_db": round(recorded_q8_snr_db, 4) if recorded_q8_snr_db is not None else None,
+        "min_snr_db": min_snr_db,
+        "reasons": integrity_reasons,
+    }
+
+    # ------------------------------------------------------------------
+    # Check 2: RX 7800 XT VRAM Headroom (Dual-OS cap, >= 512 MiB margin)
+    # ------------------------------------------------------------------
+    file_size_bytes = os.path.getsize(merged_path)
+    file_size_mib = file_size_bytes / BYTES_PER_MIB
+    gpu_vram_mib = gpu_vram_bytes / BYTES_PER_MIB
+    fp16_equiv_mib = fp16_equiv_bytes / BYTES_PER_MIB
+    kv_32k_fp16_mib = (32768 / 1024.0) * KV_MIB_PER_1K["fp16"]  # 640.0 MiB
+    total_vram_mib = BASE_MODEL_MIB + RUNTIME_FIXED_MIB + kv_32k_fp16_mib + gpu_vram_mib
+
+    safe_cap_mib = float(VERIFY_OS_PROFILE_CAPS_MIB[os_profile])
+    effective_budget_mib = safe_cap_mib - SAFETY_MARGIN_MIB
+    headroom_mib = effective_budget_mib - total_vram_mib
+    fits_with_margin = total_vram_mib <= effective_budget_mib
+    fits_hard_cap = total_vram_mib <= safe_cap_mib
+
+    vram_reasons: List[str] = []
+    if not fits_hard_cap:
+        vram_status = "FAIL"
+        vram_reasons.append(
+            f"Total GPU VRAM ({total_vram_mib:.2f} MiB) exceeds {os_profile} hard cap ({safe_cap_mib:.0f} MiB)"
+        )
+    elif not fits_with_margin:
+        vram_status = "WARN"
+        vram_reasons.append(
+            f"Total GPU VRAM ({total_vram_mib:.2f} MiB) encroaches on {SAFETY_MARGIN_MIB:.0f} MiB safety margin "
+            f"(effective budget {effective_budget_mib:.0f} MiB, headroom {headroom_mib:.2f} MiB)"
+        )
+    else:
+        vram_status = "PASS"
+
+    check_vram_headroom: Dict[str, Any] = {
+        "status": vram_status,
+        "os_profile": os_profile,
+        "os_safe_cap_mib": int(safe_cap_mib),
+        "safety_margin_mib": int(SAFETY_MARGIN_MIB),
+        "effective_budget_mib": int(effective_budget_mib),
+        "file_size_bytes": file_size_bytes,
+        "file_size_mib": round(file_size_mib, 4),
+        "gpu_vram_bytes": gpu_vram_bytes,
+        "gpu_vram_mib": round(gpu_vram_mib, 4),
+        "fp16_equiv_vram_mib": round(fp16_equiv_mib, 4),
+        "base_model_mib": round(BASE_MODEL_MIB, 3),
+        "runtime_mib": round(RUNTIME_FIXED_MIB, 3),
+        "kv_cache_32k_fp16_mib": round(kv_32k_fp16_mib, 3),
+        "total_vram_mib": round(total_vram_mib, 3),
+        "headroom_mib": round(headroom_mib, 3),
+        "fits_with_margin": fits_with_margin,
+        "fits_hard_cap": fits_hard_cap,
+        "reasons": vram_reasons,
+    }
+
+    # ------------------------------------------------------------------
+    # Check 3: Per-Layer Norm Distribution & Spike Detection
+    # ------------------------------------------------------------------
+    def _layer_sort_key(lkey: str) -> Tuple[int, int, str]:
+        if lkey.startswith("blk.") and lkey[4:].isdigit():
+            return (0, int(lkey[4:]), lkey)
+        return (1, 0, lkey)
+
+    per_layer_norms_map: Dict[str, float] = {}
+    finite_layer_norms: List[float] = []
+    norm_spikes: List[Dict[str, Any]] = []
+
+    for lkey in sorted(layer_norm_sq.keys(), key=_layer_sort_key):
+        nsq = layer_norm_sq[lkey]
+        lnorm = math.sqrt(nsq) if math.isfinite(nsq) and nsq >= 0.0 else float("nan")
+        per_layer_norms_map[lkey] = round(lnorm, 6) if math.isfinite(lnorm) else lnorm
+        if math.isfinite(lnorm):
+            finite_layer_norms.append(lnorm)
+            if lnorm > max_norm_spike:
+                norm_spikes.append({
+                    "layer": lkey,
+                    "norm": round(lnorm, 6),
+                    "max_norm_spike": max_norm_spike,
+                })
+
+    if finite_layer_norms:
+        sorted_ln = sorted(finite_layer_norms)
+        mid = len(sorted_ln) // 2
+        median_ln = (
+            sorted_ln[mid]
+            if len(sorted_ln) % 2 == 1
+            else 0.5 * (sorted_ln[mid - 1] + sorted_ln[mid])
+        )
+        min_ln = sorted_ln[0]
+        max_ln = sorted_ln[-1]
+        mean_ln = sum(sorted_ln) / len(sorted_ln)
+    else:
+        min_ln = 0.0
+        max_ln = 0.0
+        mean_ln = 0.0
+        median_ln = 0.0
+
+    norm_reasons: List[str] = []
+    if total_nan > 0 or total_inf > 0:
+        norm_status = "FAIL"
+        norm_reasons.append("Per-layer norm computation contains non-finite values")
+    elif norm_spikes:
+        norm_status = "FAIL"
+        spike_desc = ", ".join(f"{s['layer']}={s['norm']:.3f}" for s in norm_spikes[:5])
+        norm_reasons.append(
+            f"Detected {len(norm_spikes)} layer norm spike(s) exceeding --max-norm-spike={max_norm_spike:g}: {spike_desc}"
+        )
+    else:
+        norm_status = "PASS"
+
+    check_per_layer_norms: Dict[str, Any] = {
+        "status": norm_status,
+        "max_norm_spike": max_norm_spike,
+        "layer_count": len(per_layer_norms_map),
+        "min_layer_norm": round(min_ln, 6),
+        "mean_layer_norm": round(mean_ln, 6),
+        "median_layer_norm": round(median_ln, 6),
+        "max_layer_norm": round(max_ln, 6),
+        "per_layer_norms": per_layer_norms_map,
+        "norm_spikes": norm_spikes,
+        "reasons": norm_reasons,
+    }
+
+    # ------------------------------------------------------------------
+    # Check 4: Source Retention (when --sources provided)
+    # ------------------------------------------------------------------
+    source_specs = [str(s).strip() for s in (sources or ()) if str(s).strip()]
+    retention_entries: List[Dict[str, Any]] = []
+    retention_reasons: List[str] = []
+
+    if not source_specs:
+        check_source_retention: Dict[str, Any] = {
+            "status": "SKIPPED",
+            "source_count": 0,
+            "sources": [],
+            "reasons": [],
+        }
+    else:
+        worst_ret_status = "PASS"
+        for raw_spec in source_specs:
+            src_path, src_scale = parse_lora_spec(raw_spec)
+            src_loaded = merge_mod.read_gguf_lora(src_path)
+            src_pairs: Dict[str, Dict[str, Any]] = src_loaded["pairs"]
+            overlap_bases = sorted(set(pairs.keys()) & set(src_pairs.keys()))
+
+            total_ip = 0.0
+            total_m_sq = 0.0
+            total_s_sq = 0.0
+            pair_cosines: List[float] = []
+
+            for base in overlap_bases:
+                mp = pairs[base]
+                sp = src_pairs[base]
+                if (
+                    int(mp["k_in"]) != int(sp["k_in"])
+                    or int(mp["n_out"]) != int(sp["n_out"])
+                    or int(mp["n_exp"]) != int(sp["n_exp"])
+                ):
+                    continue
+                ip = _pair_delta_inner_product(merge_mod, mp, 1.0, sp, src_scale)
+                m_sq = max(0.0, _pair_delta_inner_product(merge_mod, mp, 1.0, mp, 1.0))
+                s_sq = max(0.0, _pair_delta_inner_product(merge_mod, sp, src_scale, sp, src_scale))
+                total_ip += ip
+                total_m_sq += m_sq
+                total_s_sq += s_sq
+                denom = math.sqrt(m_sq * s_sq)
+                if denom > 0.0:
+                    cos_val = max(-1.0, min(1.0, ip / denom))
+                    pair_cosines.append(cos_val)
+
+            global_denom = math.sqrt(total_m_sq * total_s_sq)
+            global_cos = max(-1.0, min(1.0, total_ip / global_denom)) if global_denom > 0.0 else 0.0
+            mean_cos = (sum(pair_cosines) / len(pair_cosines)) if pair_cosines else 0.0
+            min_cos = min(pair_cosines) if pair_cosines else 0.0
+            coverage_ratio = (len(overlap_bases) / len(src_pairs)) if src_pairs else 0.0
+
+            if len(overlap_bases) == 0 or global_cos <= 0.0:
+                src_status = "FAIL"
+                retention_reasons.append(
+                    f"Source {os.path.basename(src_path)} failed retention "
+                    f"(overlap={len(overlap_bases)}/{len(src_pairs)}, cosine={global_cos:.4f})"
+                )
+            elif global_cos < 0.15:
+                src_status = "WARN"
+                retention_reasons.append(
+                    f"Source {os.path.basename(src_path)} has low cosine retention ({global_cos:.4f} < 0.15)"
+                )
+            else:
+                src_status = "PASS"
+
+            if src_status == "FAIL":
+                worst_ret_status = "FAIL"
+            elif src_status == "WARN" and worst_ret_status == "PASS":
+                worst_ret_status = "WARN"
+
+            retention_entries.append({
+                "source": raw_spec,
+                "path": src_path,
+                "label": _match_catalog_key(src_path) or os.path.basename(src_path),
+                "scale": src_scale,
+                "status": src_status,
+                "source_pair_count": len(src_pairs),
+                "overlap_pair_count": len(overlap_bases),
+                "coverage_ratio": round(coverage_ratio, 4),
+                "global_cosine_retention": round(global_cos, 6),
+                "mean_cosine_retention": round(mean_cos, 6),
+                "min_cosine_retention": round(min_cos, 6),
+            })
+
+        check_source_retention = {
+            "status": worst_ret_status,
+            "source_count": len(retention_entries),
+            "sources": retention_entries,
+            "reasons": retention_reasons,
+        }
+
+    # ------------------------------------------------------------------
+    # Aggregate Overall Quality Certificate Status
+    # ------------------------------------------------------------------
+    checks: Dict[str, Dict[str, Any]] = {
+        "format_integrity": check_format_integrity,
+        "vram_headroom": check_vram_headroom,
+        "per_layer_norms": check_per_layer_norms,
+        "source_retention": check_source_retention,
+    }
+    active_statuses = [
+        c["status"] for c in checks.values() if c["status"] != "SKIPPED"
+    ]
+    if "FAIL" in active_statuses:
+        overall_status = "FAIL"
+    elif "WARN" in active_statuses:
+        overall_status = "WARN"
+    else:
+        overall_status = "PASS"
+
+    return {
+        "command": "verify-super-lora",
+        "certificate_type": "super_lora_quality_certificate",
+        "target_model": MODEL_TARGET,
+        "merged_path": merged_path,
+        "os_profile": os_profile,
+        "status": overall_status,
+        "exit_code": 0 if overall_status in ("PASS", "WARN") else 1,
+        "checks": checks,
+    }
+
+
+def format_verify_super_lora_text(cert: Dict[str, Any]) -> str:
+    checks = cert["checks"]
+    fi = checks["format_integrity"]
+    vr = checks["vram_headroom"]
+    pn = checks["per_layer_norms"]
+    sr = checks["source_retention"]
+
+    lines: List[str] = []
+    lines.append(f"=== strata-mix Super-LoRA Quality Certificate [{cert['status']}] ===")
+    lines.append(f"Merged GGUF : {cert['merged_path']}")
+    lines.append(f"Target Model: {cert['target_model']} | OS Profile: {cert['os_profile']}")
+    lines.append("")
+
+    dtypes_str = ", ".join(f"{k}:{v}" for k, v in fi["dtypes"].items()) or "none"
+    lines.append(
+        f"[1] Format & Integrity : {fi['status']} "
+        f"(GGUF v{fi['gguf_version']}, pairs={fi['total_pairs']} "
+        f"[2D={fi['active_2d_pairs']}, 3D-MoE={fi['active_3d_moe_pairs']}], "
+        f"NaN={fi['nan_count']}, Inf={fi['inf_count']}, "
+        f"zero_norm={len(fi['zero_norm_tensors'])}, dtypes={dtypes_str})"
+    )
+    if fi["recorded_q8_snr_db"] is not None:
+        lines.append(
+            f"      Q8_0 SNR         : {fi['recorded_q8_snr_db']:.2f} dB (min {fi['min_snr_db']:.2f} dB)"
+        )
+    for r in fi["reasons"]:
+        lines.append(f"      ! {r}")
+
+    lines.append(
+        f"[2] RX 7800 XT VRAM    : {vr['status']} "
+        f"(file={vr['file_size_mib']:.2f} MiB, GPU={vr['gpu_vram_mib']:.2f} MiB, "
+        f"total={vr['total_vram_mib']:.2f} / {vr['effective_budget_mib']} MiB safe "
+        f"[{vr['os_safe_cap_mib']} - {vr['safety_margin_mib']} MiB margin], "
+        f"headroom={vr['headroom_mib']:+.2f} MiB)"
+    )
+    for r in vr["reasons"]:
+        lines.append(f"      ! {r}")
+
+    lines.append(
+        f"[3] Per-Layer Norms    : {pn['status']} "
+        f"(layers={pn['layer_count']}, min={pn['min_layer_norm']:.4f}, "
+        f"median={pn['median_layer_norm']:.4f}, max={pn['max_layer_norm']:.4f}, "
+        f"limit={pn['max_norm_spike']:g}, spikes={len(pn['norm_spikes'])})"
+    )
+    for r in pn["reasons"]:
+        lines.append(f"      ! {r}")
+
+    if sr["status"] == "SKIPPED":
+        lines.append("[4] Source Retention   : SKIPPED (no --sources provided)")
+    else:
+        lines.append(
+            f"[4] Source Retention   : {sr['status']} ({sr['source_count']} source(s))"
+        )
+        for item in sr["sources"]:
+            lines.append(
+                f"      - {item['label']:24s} | {item['status']:4s} | "
+                f"cosine={item['global_cosine_retention']:.4f} "
+                f"(mean={item['mean_cosine_retention']:.4f}, min={item['min_cosine_retention']:.4f}) | "
+                f"overlap={item['overlap_pair_count']}/{item['source_pair_count']}"
+            )
+        for r in sr["reasons"]:
+            lines.append(f"      ! {r}")
+
+    lines.append("")
+    lines.append(f"Overall Verdict: {cert['status']} (exit_code={cert['exit_code']})")
+    return "\n".join(lines)
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2175,6 +3567,172 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     p_score.add_argument("--markdown", action="store_true", dest="as_markdown", help="Emit Markdown output (default)")
 
+    p_dl = sub.add_parser(
+        "download",
+        help="Download curated GGUF LoRA adapters from HuggingFace (optionally quantizing to Q8_0).",
+    )
+    p_dl.add_argument("adapters", nargs="*", metavar="adapter_id", help="Catalog adapter IDs to download")
+    p_dl.add_argument(
+        "--preset",
+        choices=tuple(_PRESETS_BY_ID.keys()),
+        default=None,
+        help="Curated preset stack name (mutually exclusive with adapter IDs)",
+    )
+    p_dl.add_argument(
+        "-o",
+        "--output-dir",
+        default=".",
+        help="Destination directory for downloaded GGUF LoRA files (default: current directory)",
+    )
+    p_dl.add_argument(
+        "--quantize-q8",
+        action="store_true",
+        help="Quantize downloaded/cached FP16/BF16 GGUF LoRAs to native Q8_0 (<stem>-q8_0.gguf) and emit Q8_0 STRATA_MIX_LORAS",
+    )
+    p_dl.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve HuggingFace URLs, target paths, and STRATA_MIX_LORAS without downloading or writing files",
+    )
+    p_dl.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download and re-quantize even if target files already exist locally",
+    )
+    p_dl.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_super = sub.add_parser(
+        "build-super-lora",
+        help="Download/reuse preset adapters (or local --lora files) and merge into a single Super-LoRA GGUF.",
+    )
+    p_super.add_argument(
+        "--preset",
+        choices=tuple(_PRESETS_BY_ID.keys()),
+        default="all_in_one_super_lora",
+        help="Curated preset stack name (default: all_in_one_super_lora)",
+    )
+    p_super.add_argument(
+        "--lora",
+        action="append",
+        dest="loras",
+        default=None,
+        metavar="path@scale",
+        help="Optional repeatable local LoRA path@scale override (skips preset download)",
+    )
+    p_super.add_argument(
+        "--dir",
+        "--cache-dir",
+        dest="cache_dir",
+        default="./loras",
+        help="Directory for downloaded source LoRAs (default: ./loras)",
+    )
+    p_super.add_argument(
+        "-o",
+        "--output",
+        dest="output",
+        default=None,
+        help="Output merged GGUF path (default: <dir>/qwen4-35b-a3b-super-lora-<preset>-<out_dtype>.gguf)",
+    )
+    p_super.add_argument(
+        "--method",
+        choices=SUPER_LORA_METHODS,
+        default="knots",
+        help="LoRA merge algorithm (default: knots)",
+    )
+    p_super.add_argument(
+        "--svd-energy",
+        type=float,
+        default=0.99,
+        help="SVD cumulative energy retention ratio in (0, 1] (default: 0.99)",
+    )
+    p_super.add_argument(
+        "--svd-rank",
+        type=int,
+        default=None,
+        help="Optional explicit maximum SVD rank cap (default: None)",
+    )
+    p_super.add_argument(
+        "--norm-cap-ratio",
+        type=float,
+        default=1.35,
+        help="Per-tensor Frobenius norm cap ratio vs dominant source adapter (default: 1.35; 0 to disable)",
+    )
+    p_super.add_argument(
+        "--sparse-layer-boost",
+        type=float,
+        default=1.15,
+        help="Gain multiplier for sparse single-adapter layers (default: 1.15)",
+    )
+    p_super.add_argument(
+        "--rank-budget-mib",
+        type=float,
+        default=None,
+        help="Optional global VRAM rank budget cap in MiB (default: None)",
+    )
+    p_super.add_argument(
+        "--no-q8-equalize",
+        action="store_true",
+        help="Disable Q8_0 A/B Frobenius norm equalization before quantization",
+    )
+    p_super.add_argument(
+        "--q8-refine-iters",
+        type=int,
+        default=2,
+        help="Alternating Q8_0 quantization-aware refinement iterations (default: 2; 0 to disable)",
+    )
+    p_super.add_argument(
+        "--prune-threshold",
+        type=float,
+        default=1e-4,
+        help="Singular-value / rank pruning threshold (default: 1e-4; 0 to disable)",
+    )
+    p_super.add_argument(
+        "--out-dtype",
+        choices=SUPER_LORA_OUT_DTYPES,
+        default="q8_0",
+        help="Output GGUF tensor dtype (default: q8_0)",
+    )
+    p_super.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print download + merge plan, VRAM estimates, and STRATA_MIX_LORAS without network calls or file writes",
+    )
+    p_super.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_verify = sub.add_parser(
+        "verify-super-lora",
+        help="Verify a merged Super-LoRA GGUF (integrity, RX 7800 XT VRAM headroom, layer norms, source retention).",
+    )
+    p_verify.add_argument("merged", help="Path to merged Super-LoRA .gguf file")
+    p_verify.add_argument(
+        "--sources",
+        action="extend",
+        nargs="+",
+        default=None,
+        metavar="path[@scale]",
+        help="Optional repeatable source LoRA path[@scale] specs for cosine retention verification",
+    )
+    p_verify.add_argument(
+        "--os-profile",
+        dest="os_profile",
+        choices=tuple(VERIFY_OS_PROFILE_CAPS_MIB.keys()),
+        default="ubuntu_2404_display",
+        help="RX 7800 XT Dual-OS VRAM profile (default: ubuntu_2404_display)",
+    )
+    p_verify.add_argument(
+        "--max-norm-spike",
+        type=float,
+        default=50.0,
+        help="Maximum allowed per-layer Frobenius norm before flagging a spike (default: 50.0)",
+    )
+    p_verify.add_argument(
+        "--min-snr-db",
+        type=float,
+        default=20.0,
+        help="Minimum acceptable Q8_0 SNR in dB when recorded in GGUF metadata (default: 20.0)",
+    )
+    p_verify.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
     return parser
 
 
@@ -2243,6 +3801,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 print(format_scorecard_markdown(result))
             return 0
+
+        if args.command == "download":
+            result = download_loras(
+                args.adapters or None,
+                preset=args.preset,
+                output_dir=args.output_dir,
+                quantize_q8=args.quantize_q8,
+                dry_run=args.dry_run,
+                force=args.force,
+            )
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_download_text(result))
+            return 0
+
+        if args.command == "build-super-lora":
+            result = build_super_lora(
+                preset=args.preset,
+                loras=args.loras,
+                cache_dir=args.cache_dir,
+                output_path=args.output,
+                method=args.method,
+                svd_energy=args.svd_energy,
+                svd_rank=args.svd_rank,
+                norm_cap_ratio=args.norm_cap_ratio,
+                sparse_layer_boost=args.sparse_layer_boost,
+                rank_budget_mib=args.rank_budget_mib,
+                q8_equalize=not args.no_q8_equalize,
+                q8_refine_iters=args.q8_refine_iters,
+                prune_threshold=args.prune_threshold,
+                out_dtype=args.out_dtype,
+                dry_run=args.dry_run,
+            )
+            if args.as_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_build_super_lora_text(result))
+            return 0
+
+        if args.command == "verify-super-lora":
+            cert = verify_super_lora(
+                args.merged,
+                sources=args.sources,
+                os_profile=args.os_profile,
+                max_norm_spike=args.max_norm_spike,
+                min_snr_db=args.min_snr_db,
+            )
+            if args.as_json:
+                print(json.dumps(cert, indent=2))
+            else:
+                print(format_verify_super_lora_text(cert))
+            return int(cert["exit_code"])
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

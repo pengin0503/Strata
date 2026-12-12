@@ -1853,6 +1853,88 @@ void test_compute_cosine_overlap_native_q8_0(const std::string& dir) {
                 cos_q8_id, cos_q8_neg, cos_q8_orth, cos_mixed, cos_moe_id);
 }
 
+// ============================================================================
+// Test 12: STRATA_MIX_LORA_LAYER_SCALES parsing and GgufLoraHost::apply_layer_scale_spec
+// ============================================================================
+void test_layer_scale_spec_parsing() {
+    using strata::mix::GgufLoraHost;
+    using strata::mix::parse_mix_lora_layer_scales;
+
+    // 1. Direct parser verification: single-layer, range, whitespace, multi-segment, negative scale
+    {
+        std::vector<std::tuple<int, int, float>> ranges;
+        parse_mix_lora_layer_scales(" 8 : 0.5 ; 27-39 : 1.2 ; 30 : -0.25 ", ranges);
+        assert(ranges.size() == 3);
+        assert(std::get<0>(ranges[0]) == 8 && std::get<1>(ranges[0]) == 8 &&
+               std::fabs(std::get<2>(ranges[0]) - 0.5f) < 1e-6f);
+        assert(std::get<0>(ranges[1]) == 27 && std::get<1>(ranges[1]) == 39 &&
+               std::fabs(std::get<2>(ranges[1]) - 1.2f) < 1e-6f);
+        assert(std::get<0>(ranges[2]) == 30 && std::get<1>(ranges[2]) == 30 &&
+               std::fabs(std::get<2>(ranges[2]) - (-0.25f)) < 1e-6f);
+
+        // Reusing output vector must clear prior entries
+        parse_mix_lora_layer_scales("", ranges);
+        assert(ranges.empty());
+    }
+
+    // 2. Invalid/malformed/non-finite segments ignored safely while valid neighbors survive
+    {
+        std::vector<std::tuple<int, int, float>> ranges;
+        parse_mix_lora_layer_scales(
+            " ; bad ; :1.0 ; 5: ; 0:nan ; 1:inf ; 2:-inf ; 3:abc ; 4:1.0extra ; "
+            "-1:0.5 ; 10-5:0.5 ; 1-2-3:0.5 ; 0:1.0:2.0 ; 99999999999999999999:1.0 ; 6:0.75 ; 12-14:0.0 ",
+            ranges);
+        assert(ranges.size() == 2);
+        assert(std::get<0>(ranges[0]) == 6 && std::get<1>(ranges[0]) == 6 &&
+               std::fabs(std::get<2>(ranges[0]) - 0.75f) < 1e-6f);
+        assert(std::get<0>(ranges[1]) == 12 && std::get<1>(ranges[1]) == 14 &&
+               std::fabs(std::get<2>(ranges[1]) - 0.0f) < 1e-6f);
+    }
+
+    // 3. GgufLoraHost::apply_layer_scale_spec single-layer & range & multi-segment
+    {
+        constexpr int kLayers = 40;
+        GgufLoraHost host;
+        host.layers.resize(static_cast<size_t>(kLayers));
+        host.layer_scales.assign(static_cast<size_t>(kLayers), 1.0f);
+
+        // Single-layer
+        host.apply_layer_scale_spec("8:0.5");
+        assert(std::fabs(host.get_layer_scale(7) - 1.0f) < 1e-6f);
+        assert(std::fabs(host.get_layer_scale(8) - 0.5f) < 1e-6f);
+        assert(std::fabs(host.get_layer_scale(9) - 1.0f) < 1e-6f);
+
+        // Multi-segment ranges covering full 0..39 stack
+        host.apply_layer_scale_spec("18-39:1.0;0-17:0.0");
+        for (int il = 0; il <= 17; ++il) {
+            assert(std::fabs(host.get_layer_scale(il) - 0.0f) < 1e-6f);
+        }
+        for (int il = 18; il <= 39; ++il) {
+            assert(std::fabs(host.get_layer_scale(il) - 1.0f) < 1e-6f);
+        }
+
+        // Mixed single + range + later override + whitespace + out-of-bounds upper clamp
+        host.apply_layer_scale_spec(" 8 : 0.5 ; 27 - 39 : 1.2 ; 30 : 0.25 ; 38-99:0.75 ");
+        assert(host.layer_scales.size() == static_cast<size_t>(kLayers));
+        assert(std::fabs(host.get_layer_scale(8) - 0.5f) < 1e-6f);
+        for (int il = 27; il <= 37; ++il) {
+            const float expected = (il == 30) ? 0.25f : 1.2f;
+            assert(std::fabs(host.get_layer_scale(il) - expected) < 1e-6f);
+        }
+        assert(std::fabs(host.get_layer_scale(38) - 0.75f) < 1e-6f);
+        assert(std::fabs(host.get_layer_scale(39) - 0.75f) < 1e-6f);
+
+        // Invalid inputs leave existing layer scales untouched
+        const std::vector<float> snapshot = host.layer_scales;
+        host.apply_layer_scale_spec("");
+        host.apply_layer_scale_spec(" ; ; ");
+        host.apply_layer_scale_spec("invalid;0:nan;1:inf;2:-inf;-3:0.5;20-10:0.5;5:abc;7:1.0:2.0");
+        assert(host.layer_scales == snapshot);
+    }
+
+    std::printf("[PASS] test_layer_scale_spec_parsing\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1872,6 +1954,7 @@ int main() {
     test_compute_cosine_overlap(dir);
     test_moe_gate_and_moe_up_targets(dir);
     test_compute_cosine_overlap_native_q8_0(dir);
+    test_layer_scale_spec_parsing();
 
     fs::remove_all(dir);
     std::printf("ALL C++ LORA Q8_0 & INSPECT TESTS PASSED\n");

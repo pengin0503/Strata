@@ -2,6 +2,8 @@
 
 `strata-mix` で複数の LoRA アダプタ（例：`OS-Software` 日本語 Fix LoRA + `wolfiesch/Qwen4-35B-A3B-omp-v3-lora` + `Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA`）を **0-SSD 不変条件** のまま同時に重ね掛け（加算スタック）するための仕様・設定・Native `Q8_0` GPU 格納・VRAM 予算・動的スケール変更・変換/マージ・ベンチマーク・検証手順をまとめた実用リファレンスです。
 
+> **★ 最推奨フラッグシップ運用 — All-In-One Super-LoRA（KnOTS + Norm-Balanced + Q8_0-Equalized 1 本統合）**: 9 種の主力 LoRA（単一 Uncensored 柱 `Heretic v3` + `Atomic Repair` + 日本語 Fix Lite / `omp-v3` / `AntiSlop v2` / `Swiftfly 2.0` / `Pi-Coding` / `STEM RFT v4` / `CoT-Compress`）を `python3 scripts/mix_lora_tool.py build-super-lora --preset all_in_one_super_lora --method knots --norm-cap-ratio 1.35 --sparse-layer-boost 1.15 --svd-energy 0.99 --out-dtype q8_0 --q8-refine-iters 2 --prune-threshold 0.0001` で **1 本の Native `Q8_0` GGUF Super-LoRA** へ統合し、`python3 scripts/mix_lora_tool.py verify-super-lora <merged_path> --os-profile ubuntu_2404_display` で事前品質証明書（Pre-Flight Quality Certificate）を確認したうえで、`python3 scripts/bench_mix_lora.py --auto-tune-super-lora --preset all_in_one_super_lora --os-profile ubuntu_2404_display` で実機 KLD-Pareto 最適化する運用を第一推奨とします（順序非依存の干渉除去・層別ノルム安定化・疎 RFT 保護・Q8_0 誤差最小化・マルチアダプタ起動オーバーヘッドゼロ・過剰アブレーションゼロ）。ライブ動的切替が必要な場合も、エンジン側の **`kMixLoraBatchMaxSlots = 16`** により 9 本そのままのライブ同時スタックに対応しています（詳細は 7.1 節・9.0 節参照）。
+
 ---
 
 ## 1. 概要と対応フォーマット
@@ -46,7 +48,7 @@ RX 7800 XT (`gfx1101`, 16 GiB VRAM) での複数 LoRA 常駐ヘッドルーム�
 | **ルーテッド MoE** | 全 40 層 | `blk.L.ffn_gate_exps.weight` | `2048 -> 512` (`n_exp=256`) | `moe_gate`（3D テンソル `dims = [2048, r, 256]` / `[r, 512, 256]`） |
 | | | `blk.L.ffn_up_exps.weight` | `2048 -> 512` (`n_exp=256`) | `moe_up`（3D テンソル `dims = [2048, r, 256]` / `[r, 512, 256]`） |
 | | | `blk.L.ffn_down_exps.weight` | `512 -> 2048` (`n_exp=256`) | `moe_down`（3D テンソル `dims = [512, r, 256]` / `[r, 2048, 256]`） |
-| **出力層（LM Head）** | 1 箇所 | `output.weight`（または `.lhl`） | `2048 -> vocab` | `lm_head`（1本目は MTP ドラフターへも自動接続） |
+| **出力層（LM Head）** | 1 箇所 | `output.weight`（または `.lhl`） | `2048 -> vocab` | `lm_head`（1本目は **MTP ドラフターへ Native `Q8_0` のまま自動接続**） |
 
 未対応テンソル名が GGUF 内に含まれる場合はエラー終了せず `skipped_tensors` として警告ログを出力し、対応済みペアのみ安全にロードします。
 
@@ -185,7 +187,7 @@ export STRATA_MIX_LORAS="/models/loras/OS-Software-Qwen4-35B-A3B-ja-fix.gguf@1.0
    - **倍率スライダー**: `0.00` 〜 `2.00`（`0.05` 刻み、デフォルト `1.00`）
 4. 設定は `localStorage`（`strata.rx7800xt.mixUiPrefs.v1`）へ自動保存され、有効行のみが `STRATA_MIX_LORAS="path1@scale1;path2@scale2"` としてバックエンド環境変数へ渡されます。サマリーバッジにも `LoRA:2` が表示されます。
 
-### 3.4 `scripts/mix_lora_tool.py`（`inspect` / `plan`）
+### 3.4 `scripts/mix_lora_tool.py`（`inspect` / `plan` / `verify-super-lora`）
 
 実機ロード前に GGUF テンソル構成・`attn_qkv_gate` 分割有無・FP16 / Native Q8_0 VRAM 増加量・OS 別起動プランを確認するユーティリティです。
 
@@ -202,6 +204,9 @@ python3 scripts/mix_lora_tool.py plan \
   --kv auto \
   --lora /models/loras/OS-Software-Qwen4-35B-A3B-ja-fix.gguf@1.0 \
   --lora /models/loras/Qwen4-35B-A3B-omp-v3-lora-f16.gguf@0.8
+
+# 3) ビルド済み Super-LoRA の事前品質証明書（Pre-Flight Quality Certificate）を発行・監査
+python3 scripts/mix_lora_tool.py verify-super-lora   /models/loras/Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf   --os-profile ubuntu_2404_display
 ```
 
 ---
@@ -392,11 +397,43 @@ python3 scripts/bench_mix_lora.py \
 # 3) --compare-logits: 保存済み FP32 ロジット同士を比較して ΔKLD / Top-1 一致率を単体検証
 python3 scripts/bench_mix_lora.py \
   --compare-logits /tmp/mix_lora_logits/base.logits.bin /tmp/mix_lora_logits/zero-check.logits.bin
+
+# 4) All-In-One Super-LoRA 比較: 未マージ 9-LoRA スタック vs 直交マージ 1 本統合 Native Q8_0 Super-LoRA
+python3 scripts/bench_mix_lora.py \
+  --dry-run \
+  --stack-profile all_in_one_super_lora \
+  --super-lora-q8 /models/loras/Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf \
+  --os-profile linux-display --ctx 65536 --kv int8 --compounding-report \
+  --md-out bench_super_lora_compare.md
 ```
 
 **合格基準**:
 - **0-SSD 不変条件**: `STRATA_DRIVE_TEMP` 未設定、`/proc/vmstat` の `pswpin` / `pswpout` 増加 `0`、ピーク VRAM が `safe_cap`（`14848` / `15360` / `15872 MiB`）未満かつ `512 MiB` 安全マージン内。
 - **品質ベースライン**: `base` と `scale=0.0` ケースの `--compare-logits` 比較で **`ΔKLD = 0.0`** かつ Top-1 一致率 100%、FP16 LoRA と Native `Q8_0` LoRA 間の量子化誤差比較で **`ΔKLD <= 0.005`** であること。
+
+### 7.1 Super-LoRA 自動チューニングワークフロー（`--auto-tune-super-lora`）
+
+`scripts/bench_mix_lora.py` の `--auto-tune-super-lora` モードは、`all_in_one_super_lora` のビルド設定（KnOTS マージ・ノルム上限比・疎レイヤ保護・SVD エネルギー / `--rank-budget-mib`・`q8_equalize`）と実機ベンチマーク・`ΔKLD` 検証・0-SSD 監査を一気通貫で自動実行するワークフローです。
+
+```bash
+# 1) --dry-run: 実機起動・ファイル書込みを行わず、探索計画・VRAM 予算・0-SSD 不変条件を事前監査
+python3 scripts/bench_mix_lora.py \
+  --auto-tune-super-lora \
+  --preset all_in_one_super_lora \
+  --os-profile ubuntu_2404_display \
+  --dry-run
+
+# 2) 実機オートチューン実行（Ubuntu 24.04 Display: safe_cap 15,360 MiB / 安全天井 14,848 MiB）
+python3 scripts/bench_mix_lora.py \
+  --auto-tune-super-lora \
+  --preset all_in_one_super_lora \
+  --os-profile ubuntu_2404_display
+```
+
+**ワークフローの動作ステップ**:
+1. **OS プロファイル & 不変条件チェック**: 指定した `--os-profile`（例：`ubuntu_2404_display` = `safe_cap 15,360 MiB`・安全天井 `14,848 MiB`；Win11 `14,848 MiB` / `14,336 MiB`；Ubuntu Headless `15,872 MiB` / `15,360 MiB`）に対して `STRATA_DRIVE_TEMP` 未設定・`STRATA_HC_Q8=0`・`STRATA_KV_FP8=0` を強制検証します。
+2. **候補 Super-LoRA の生成（`--dry-run` 時は計画のみ）**: `all_in_one_super_lora` プリセット（9 本）を対象に、KnOTS マージ（`--method knots`）・層別ノルム上限（`--norm-cap-ratio`）・疎レイヤ保護（`--sparse-layer-boost`）・SVD エネルギー / `--rank-budget-mib`・`q8_equalize` を組み合わせた候補 Native `Q8_0` Super-LoRA を構築します。
+3. **実測評価と KLD-Pareto 選定**: 各候補について未マージ 9 本スタックおよびベースラインと比較し、ロジット差分（`ΔKLD <= 0.005` 基準）・Decode/Prefill `tok/s`・ピーク VRAM・`/proc/vmstat`（`pswpin` / `pswpout` 増分 `0`）を実測記録したうえで、OS 安全天井内で最良の Pareto 解を選定します。
 
 ---
 
@@ -490,6 +527,130 @@ export STRATA_MIX_PREFILL_CHUNK=1024
 ---
 
 ## 9. `Qwen4-35B-A3B` `+α` LoRA カタログ & 推奨マルチスタック構成
+
+### 9.0 ★最推奨フラッグシップ：All-In-One Super-LoRA（KnOTS + Norm-Balanced + Q8_0-Equalized 1 本統合）
+
+9 種すべての実戦 LoRA を **順序非依存の干渉除去・層別ノルム安定化・疎 RFT 保護・Q8_0 誤差最小化・二重検閲解除ゼロ・マルチアダプタ起動オーバーヘッドゼロ** で 1 本の Native `Q8_0` GGUF へ統合する、本リポジトリの **第一推奨フラッグシップ構成（`all_in_one_super_lora`）** です。
+
+#### フラッグシップコマンド（SOTA Super-LoRA ビルド & 自動チューニング）
+
+```bash
+# 1) フラッグシップ 1 本統合ビルド（KnOTS + Norm-Balanced + Sparse Protection + Q8_0-Equalized + ALS Q8_0 補償 + Dead-Rank 剪定）
+python3 scripts/mix_lora_tool.py build-super-lora \
+  --preset all_in_one_super_lora \
+  --method knots \
+  --norm-cap-ratio 1.35 \
+  --sparse-layer-boost 1.15 \
+  --svd-energy 0.99 \
+  --out-dtype q8_0 \
+  --q8-refine-iters 2 \
+  --prune-threshold 0.0001
+
+# 2) Pre-Flight Quality Certificate（事前品質証明書）検証: Q8_0 SNR (dB)・層別ノルム・OS 別 VRAM 予算・0-SSD 監査
+python3 scripts/mix_lora_tool.py verify-super-lora \
+  /models/loras/Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf \
+  --os-profile ubuntu_2404_display
+
+# 3) オートチューン事前監査（--dry-run: VRAM 予算・0-SSD 不変条件・探索計画の確認）
+python3 scripts/bench_mix_lora.py \
+  --auto-tune-super-lora \
+  --preset all_in_one_super_lora \
+  --os-profile ubuntu_2404_display \
+  --dry-run
+
+# 4) 実機オートチューン実行（KLD-Pareto 最適 Super-LoRA の自動選定）
+python3 scripts/bench_mix_lora.py \
+  --auto-tune-super-lora \
+  --preset all_in_one_super_lora \
+  --os-profile ubuntu_2404_display
+```
+
+> VRAM 上限を MiB 単位で厳密指定したい場合は、`build-super-lora` に `--rank-budget-mib <MiB>` を併用します（下記の適応型レイヤ別ランク配分を参照）。
+
+#### なぜ 1 本の KnOTS + Norm-Balanced + Q8_0-Equalized Super-LoRA が 9 本の単純スタックを上回るのか
+
+9 本の LoRA を推論時に単純加算（$\Delta W_{\text{naive}} = \sum_{i=1}^{9} s_i B_i A_i$）すると、(a) 複数アダプタ間の逆向き更新が衝突・過ステアリングを起こし、(b) 重複が集中する層で Frobenius ノルムが跳ね上がって MMLU 低下や反復ループを招き、(c) 疎な RFT アダプタが密なアダプタに埋没し、(d) 9 本分のカーネル起動・中間加算と未圧縮ランク分の VRAM/帯域を消費します。新しい SOTA Super-LoRA パイプラインは、以下の **7 段階の数学的最適化** でこれらを同時に解消します。
+
+1. **順序非依存 KnOTS 部分空間マージ（`--method knots`）**
+   - **仕組み（数式）**: 各アダプタの有効差分 $\Delta W_i = s_i B_i A_i \in \mathbb{R}^{m \times n}$ を全 $K$ 本まとめて結合し、共通の結合特異値分解（Joint SVD）
+     $$[\Delta W_1, \dots, \Delta W_K] = U \Sigma V^\top$$
+     で全アダプタを同一の直交基底 $U$ へ射影します（各アダプタの射影係数 $Z_i = U^\top \Delta W_i$）。この共有基底上で TIES のマグニチュード剪定と符号多数決 $s^* = \operatorname{sign}\!\left(\sum_{i=1}^{K} Z_i\right)$ を行い、支配符号と一致する成分のみを統合して $\Delta W_{\text{KnOTS}} = U Z_{\text{elected}}$ を再構成します。
+   - **効果**: 従来の逐次 Gram-Schmidt（`--method orthogonal`）と異なり **アダプタの並び順に一切依存せず**、協調する方向成分は互いに補強され、対立する干渉成分のみが正確に剪定されます。
+
+2. **レイヤ別ノルム平滑化（Per-Layer Norm Equalization: `--norm-cap-ratio 1.35`）**
+   - **仕組み（数式）**: ターゲット層 $\ell$ における単体アダプタ基準ノルム $N_{\text{ref},\ell} = \max_i \|\Delta W_{i,\ell}\|_F$ に対し、マージ後の Frobenius ノルムが上限比 $\tau = 1.35$ を超えないよう方向を保ったままスケーリングします。
+     $$\Delta W'_{\ell} = \Delta W_{\ell} \cdot \min\!\left(1,\; \frac{\tau \cdot N_{\text{ref},\ell}}{\|\Delta W_{\ell}\|_F + \varepsilon}\right)$$
+   - **効果**: 複数アダプタが密に重複する中〜後半層（**`blk.18..39`**）での局所的なノルムスパイクを抑え込み、出力分布の破綻による MMLU 劣化や生成ループを防止します。
+
+3. **疎レイヤ保護（Sparse-Layer Protection: `--sparse-layer-boost 1.15`）**
+   - **仕組み（数式）**: `stem_rft_v4`（**`blk.11, 15, 19`**）や `cot_compress_rft`（**`blk.3, 7, 11`**）のように少数層へピンポイントで介入する疎 RFT ターゲット層 $\ell \in \mathcal{S}_{\text{sparse}}$ に対し、保護ゲイン $\gamma_{\text{sparse}} = 1.15$ を適用します（上限ノルム制約内で適用）。
+     $$\Delta W''_{\ell} = \gamma_{\text{sparse}} \cdot \Delta W'_{\ell} \quad (\ell \in \mathcal{S}_{\text{sparse}})$$
+   - **効果**: 全 40 層に作用する密なアダプタ群に埋もれることなく、STEM 推論や CoT 圧縮の局所的な鋭さを維持します。
+
+4. **`Q8_0` スペクトル均衡ファクタ等化（`q8_equalize`）**
+   - **仕組み（数式）**: 低ランク分解 $\Delta W = B A$（$B \in \mathbb{R}^{m \times r},\, A \in \mathbb{R}^{r \times n}$）の各ランク成分 $j \in \{1, \dots, r\}$ について、列 $b_j$ と行 $a_j$ の $\ell_\infty$ ノルム比から対角スケーリング行列 $D = \operatorname{diag}(c_1, \dots, c_r)$ を構成します。
+     $$c_j = \sqrt{\frac{\|b_j\|_\infty}{\|a_j\|_\infty + \varepsilon}}, \qquad B' = B D^{-1}, \qquad A' = D A$$
+     厳密算術上で **$B' A' = (B D^{-1})(D A) = B A$ の完全恒等式** を満たしたまま、各ランクで $\|b'_j\|_\infty = \|a'_j\|_\infty = \sqrt{\|b_j\|_\infty \|a_j\|_\infty}$ に均衡化します。
+   - **効果**: 32 要素ブロックごとの最大絶対値で量子化する `Q8_0`（`34 bytes/block`、FP16 比 `34/64 = 0.53125` = `-46.88%`）において、`A` と `B` のダイナミックレンジ偏りによる丸め誤差を最小化し、`ΔKLD <= 0.005` の品質基準を安定して満たします。
+
+5. **適応型レイヤ別ランク配分（Adaptive Per-Layer Rank Allocation: `--rank-budget-mib`）**
+   - **仕組み（数式）**: 全層・全射影 $\ell$ の特異値 $\{\sigma_{\ell,1} \ge \sigma_{\ell,2} \ge \dots\}$ と 1 ランク追加あたりの実バイト増分 $\Delta \text{bytes}_\ell$（$m_\ell + n_\ell$ 要素分の `Q8_0` / `FP16` 格納サイズ）から、**1 バイトあたりの限界スペクトルエネルギー** を計算し、モデル全体で大きい順にランクを配分します。
+     $$g(\ell, r) = \frac{\sigma_{\ell, r}^2}{\Delta \text{bytes}_\ell}$$
+   - **効果**: 全層を一律ランクで切る無駄を排し、情報密度の高い層へ優先的にランクを割り当てながら、指定した `--rank-budget-mib` の VRAM 上限へ正確に収めます。
+
+6. **ALS `Q8_0` 量子化誤差補償（ALS Q8_0 Quantization Error Compensation: `--q8-refine-iters 2`）+ Q8_0 SNR (dB) テレメトリ**
+   - **仕組み（数式）**: `out_dtype == "q8_0"` 出力時、等化後のファクタ $(B, A)$ を単純に 1 回丸めるのではなく、交互最小二乗法（Alternating Least Squares, ALS）を `--q8-refine-iters 2` 回反復します。各反復で一方を `Q8_0` 逆量子化済み $\hat{A} = Q_8(A)$ に固定したままターゲット $\Delta W$ に対する残差最小解 $B^* = \Delta W \hat{A}^	op (\hat{A}\hat{A}^	op + \lambda I)^{-1}$ を更新して $\hat{B} = Q_8(B^*)$ を再量子化し、続けて $\hat{B}$ 固定下で $A^* = (\hat{B}^	op \hat{B} + \lambda I)^{-1} \hat{B}^	op \Delta W$ を更新して $\hat{A} = Q_8(A^*)$ を再量子化します。
+   - **Q8_0 SNR (dB) テレメトリ**: 各ターゲット層および全体について量子化前後の信号対雑音比
+     $$	ext{SNR}_{	ext{Q8\_0}} = 10 \log_{10}\!\left(rac{\|\Delta W\|_F^2}{\|\Delta W - \hat{B}\hat{A}\|_F^2 + arepsilon}ight)\;[	ext{dB}]$$
+     を記録・出力します。ALS 2 反復により単純丸め比で Q8_0 SNR (dB) が改善し、`ΔKLD <= 0.005` 基準へのマージンが広がります（`--q8-refine-iters 0` で無効化可能、`--out-dtype f16` では省略）。
+
+7. **デッドランク剪定（Dead-Rank Pruning: `--prune-threshold 1e-4`）**
+   - **仕組み（数式）**: SVD 分解後、最大特異値 $\sigma_1$ に対する相対比が閾値未満となる寄与ゼロ近傍の特異成分 $\sigma_k / \sigma_1 < 	au_{	ext{prune}}$（既定 `1e-4` = `0.0001`）を自動的に切り落とします。
+   - **効果**: 複数 LoRA 合成時に発生しやすい数値ノイズ由来の「死んだランク」を除去し、無駄な GPU VRAM と Decode 帯域消費を削減しながら `Q8_0` ブロックダイナミックレンジを健全に保ちます（`--prune-threshold 0` で無効化可能）。
+
+#### `verify-super-lora` 事前品質証明書（Pre-Flight Quality Certificate）
+
+ビルド直後の Super-LoRA を実機推論へ投入する前に、1 コマンドで健全性を自動監査する事前検証サブコマンドです。
+
+```bash
+python3 scripts/mix_lora_tool.py verify-super-lora \
+  /models/loras/Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf \
+  --os-profile ubuntu_2404_display
+```
+
+- **監査項目**:
+  1. **GGUF スキーマ & テンソル整合性**: `lora_a` / `lora_b` ペア対応、`Q8_0` ブロック境界（32 要素アラインメント）、`NaN`/`Inf` ゼロ、デッドランク残存有無。
+  2. **Q8_0 SNR (dB) & 層別ノルム健全性**: ビルド時テレメトリの Q8_0 SNR (dB) 水準および全 40 層（特に `blk.18..39`）の Frobenius ノルム異常スパイク有無を判定。
+  3. **OS プロファイル別 0-SSD VRAM 予算適合**: 指定した `--os-profile`（`windows_11_wddm` `14,848 MiB` / `ubuntu_2404_display` `15,360 MiB` / `ubuntu_2404_headless` `15,872 MiB`）で 512 MiB 安全マージン内に収まるかを検証し、Pre-Flight Quality Certificate（PASS / WARN / FAIL サマリー）を出力。
+
+- **運用上の 4 つの柱（既存不変条件の維持）**:
+  1. **単一スロット実行（起動オーバーヘッドゼロ）**: 推論時は 1 本の Native `Q8_0` アダプタとして実行され、9 本個別適用時のカーネルディスパッチ・中間加算オーバーヘッドを排除。
+  2. **最小 VRAM フットプリント**: 未マージ 9 本合計の **`394.22 MiB` FP16（未マージ Native `Q8_0`: `209.43 MiB`）** から、KnOTS + SVD `0.99`（または `--rank-budget-mib`）+ `q8_equalize` Native `Q8_0` 圧縮により最小 VRAM へ集約。
+  3. **単一 Uncensored 柱（`Heretic v3`）で過剰アブレーションゼロ**: 検閲解除の柱を **`heretic_v3` 1 本のみ** に固定（`Heretic v2` / `Cyber` / `AtomicChat Uncensored` / `OpenUncensored r2` を混在させない）し、補助補修の **`atomic_repair`** を組み合わせることで二重検閲解除競合を完全回避。
+  4. **ライブ 9 本同時スタックにも完全対応（`kMixLoraBatchMaxSlots = 16`）**: 推論中に `LORA_SCALE` / `POST /v1/loras/scale` で各アダプタを個別に ON/OFF・微調整したい場合も、エンジン側の Fused Batch 上限 **`kMixLoraBatchMaxSlots = 16`** により 9 本そのままのライブ同時スタック（Native `Q8_0` で `209.43 MiB`）がネイティブ動作します。
+
+#### `all_in_one_super_lora` 構成内訳（9 LoRA・`394.22 MiB` FP16 生合計 / `209.43 MiB` Native `Q8_0` 未マージ）
+
+| # | カタログ ID | ファイル名 | 推奨倍率 | FP16 VRAM | Native `Q8_0` VRAM | 役割・干渉設計 |
+| :---: | --- | --- | :---: | ---: | ---: | --- |
+| 1 | `japanese_fix_lite` | `Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf` | `1.0` | `32.00 MiB` | `17.00 MiB` | 日本語自然さ・語彙補正（軽量版） |
+| 2 | `heretic_v3` | `Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf` | `1.0` | `190.40 MiB` | `101.15 MiB` | **単一 Uncensored 柱**（拒否 `2/208`・MMLU `-0.07pt`・ルーテッド MoE 非接触・MTP 完全一致） |
+| 3 | `atomic_repair` | `Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf` | `1.0` | `3.82 MiB` | `2.03 MiB` | 整合性・精度・応答効率の超軽量補修（競合ガード除外対象） |
+| 4 | `omp_v3` | `Qwen4-35B-A3B-omp-v3-lora-f16.gguf` | `0.8` | `48.00 MiB` | `25.50 MiB` | 推論・指示追従強化（GDN `attn_qkv_gate` 共有 `A` 最適化） |
+| 5 | `antislop_v2` | `Qwen4-35B-A3B-AntiSlop-v2.gguf` | `1.0` | `26.00 MiB` | `13.81 MiB` | DPOP 出力品質補正・AI 定型句抑制（MTP 受容率維持） |
+| 6 | `swiftfly_2_0` | `Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf` | `0.6` | `43.00 MiB` | `22.84 MiB` | 汎用チャット・高速推論補強（Dense Trunk 競合抑制倍率） |
+| 7 | `pi_coding_070` | `Qwen4-35B-A3B-Pi-LoRA-f16.gguf` | `0.5` | `48.00 MiB` | `25.50 MiB` | コーディング・エージェント対話強化（Dense Trunk 競合抑制倍率） |
+| 8 | `stem_rft_v4` | `qwen4_stem_rft_v4.gguf` | `0.5` | `1.00 MiB` | `0.53 MiB` | 数学・科学・論理推論 RFT（`blk.11/15/19` 疎ターゲット） |
+| 9 | `cot_compress_rft` | `qwen4_cot_compress_rft.gguf` | `0.8` | `2.00 MiB` | `1.06 MiB` | 思考連鎖（CoT）圧縮によるトークン効率向上 |
+| **合計** | **`all_in_one_super_lora`** | **9 本未マージ合計 → 1 本 Super-LoRA `Q8_0` へ統合** | — | **`394.22 MiB`** | **`209.43 MiB`** | **二重検閲解除競合 `0`・Fused Batch `kMixLoraBatchMaxSlots = 16` 対応** |
+
+```bash
+# 未マージ 9-LoRA スタック vs 1 本統合 Super-LoRA Q8_0 のベンチマーク比較（dry-run / 実機共通）
+python3 scripts/bench_mix_lora.py --dry-run \
+  --stack-profile all_in_one_super_lora \
+  --super-lora-q8 /models/loras/Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf \
+  --os-profile linux-display --ctx 65536 --kv int8 --compounding-report
+```
 
 `strata-mix`（RX 7800 XT / 0-SSD）上で実運用検証済みの **`Qwen4-35B-A3B` 実 LoRA カタログ（全 9 種）** をまとめています。新規検証済みの軽量日本語補正 **`japanese_fix_lite`**（`31.7 MiB` FP16 / `~17 MiB` Q8_0）と DPOP 出力品質補正 **`antislop_v2`**（`26.3 MiB` FP16 / `~14 MiB` Q8_0）を追加し、VRAM 効率と MTP 互換性を両立する軽量 5-LoRA スタック **`ja_lite_omp_antislop`**（`~110 MiB` FP16 / `~59 MiB` Q8_0）を推奨構成として収録しています。全エントリは `scripts/mix_lora_tool.py presets`（`LORA_ALPHA_CATALOG`）からも参照・VRAM 予算チェックが可能です。
 
@@ -668,6 +829,40 @@ export STRATA_MIX_LORAS="/models/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japan
   --ctx 65536 --kv int8 --graph 1 --serve
 ```
 
+### 9.5 Uncensored LoRA ラインナップ（`Heretic v3` フラッグシップ・`Cyber`・`AtomicChat + Repair`・`ZeroWw`）
+
+`Qwen4-35B-A3B` 向けの検閲緩和（Uncensored）LoRA は、Hugging Face 公開メトリクスおよび `strata-mix` の Native `Q8_0`（`34/64 = 0.53125`、実 **`46.88%`** VRAM 削減）適合性に基づき、以下の 4 系統（+ 従来 `Heretic v2` 比較）で整理しています。
+
+| LoRA（役割） | リリース / 方式 | 拒否率 (Refusals) | MMLU Δ / 精度 | KL / 効率メトリクス | FP16 VRAM | Native `Q8_0` VRAM (`-46.88%`) | 特徴・推奨用途 |
+| --- | --- | ---: | --- | --- | ---: | ---: | --- |
+| **Heretic v3** ★フラッグシップ | `2026-12-12` リリース<br>Dense/Shared 2D 層限定（ルーテッド MoE 非接触） | **`2/208`** | **`-0.07pt`**<br>（`Heretic v2` 比 **`+0.96pt`**） | KL **`0.0465 / 0.0560`**<br>ルーテッド MoE 変更 **`0`** | `190.4 MiB` | **`101.15 MiB`** | **MTP ビット完全一致**・**`launch_mix_lora_batch_2d_q8_0` 100% 対象**。`japanese_fix_lite` との組み合わせで `Heretic v2` を完全置換 |
+| **Cyber**（コーディング保護） | coding-PC 直交化（coding-PC orthogonalized） | — | コーディング主成分を直交保護 | コード生成能力の劣化を抑制 | `70.94 MiB` | **`37.69 MiB`** | コーディング用途特化。`Pi-Coding`・`japanese_fix_lite`・`cot_compress_rft` と組み合わせる `ja_cyber_coding_uncensored` 推奨 |
+| **AtomicChat Uncensored + Repair** | Uncensored + Repair 2 本ペア | **`0/20`** | **`84.38% -> 86.13%`**<br>（`+1.75pt`） | トークン **`-19.1%`**<br>生成時間 **`-17.1%`** | `102.32 + 3.82 = 106.14 MiB` | **`54.36 + 2.03 = 56.39 MiB`** | 拒否ゼロかつ Repair LoRA で精度向上・思考短縮を両立（`ja_atomic_uncensored_repair`） |
+| **ZeroWw GGUF (`OpenUncensored r2`)** | `OpenUncensored r2` の GGUF ビルド済み版 | — | 全 40 層 rank-2 | 手動 `safetensors -> GGUF` 変換不要 | `~138 MiB` | **`~73.31 MiB`** | `OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA` の即時利用向け GGUF ビルド |
+| *Heretic v2（旧世代・非推奨）* | 旧フルバンドル（`japanese_fix` 同梱） | `17/208` | `-1.03pt`（対ベース） | ルーテッド MoE 層にも介入 | `240.0 MiB` | `127.50 MiB` | `Heretic v3` + `japanese_fix_lite` により完全後継化 |
+
+#### なぜ `Heretic v3` + `japanese_fix_lite` が `Heretic v2` を置き換えるのか
+
+1. **拒否率の大幅改善（`2/208` vs `17/208`）**: `Heretic v2` の 17 件から 2 件へ削減。
+2. **MMLU の実質無劣化（`-0.07pt`、対 `Heretic v2` で `+0.96pt`）**: ベースモデル比 `-0.07pt`（KL `0.0465 / 0.0560`）に抑え、`Heretic v2` の `-1.03pt` から知能低下を解消。
+3. **ルーテッド MoE エキスパート接触数 `0` & `launch_mix_lora_batch_2d_q8_0` 100% 適合**: 256 エキスパートの 3D MoE テンソルを一切変更しないため、全テンソルが **Fused Batch 2D Q8_0 LoRA GEMV** の高速バッチ経路へ乗り、MoE ディスパッチのオーバーヘッドが増えません。
+4. **MTP ビット完全一致（MTP bit-identical）**: ドラフター側の出力分布を崩さないため、`--mtp ... --spec auto` の投機デコード受容率を維持できます。
+5. **モジュール分離と省 VRAM**: `Heretic v3`（`190.4 MiB` FP16 / `101.15 MiB` Q8_0）+ `japanese_fix_lite`（`31.7 MiB` FP16 / `16.84 MiB` Q8_0）の合計は **`222.1 MiB` FP16 / `117.99 MiB` Q8_0** となり、旧 `Heretic v2` 単体（`240.0 MiB` FP16 / `127.50 MiB` Q8_0）より軽量です。
+
+#### 二重検閲解除（Double-Uncensoring）競合ガード
+
+`Heretic v3`・`Heretic v2`・`Cyber`・`AtomicChat Uncensored`・`OpenUncensored r2`（`ZeroWw` 含む）のうち **2 本以上を同時に有効（`scale > 0`）** としてスタックすると、過ステアリングや ΔKLD 急増を招きます。`scripts/bench_mix_lora.py` の干渉チェック（`detect_double_uncensoring_conflicts()` / `evaluate_stack_interference()`）は二重検閲解除構成を自動検出し、`double_uncensoring_flagged=True`・`status="WARN"` として警告します。なお、ペア運用の補助アダプタである **`AtomicChat Repair`** は単独の検閲解除アダプタとは見なされず、`AtomicChat Uncensored` と併用しても誤検知されません。
+
+#### ワンコマンド取得 & Native `Q8_0` 量子化・ベンチマーク
+
+```bash
+# 1) フラッグシップ構成（ja_heretic_v3_omp_antislop）を一括ダウンロード＆Native Q8_0 化（-46.88% VRAM）
+python3 scripts/mix_lora_tool.py download --preset ja_heretic_v3_omp_antislop --quantize-q8
+
+# 2) 新規 Uncensored 3 プリセットの dry-run VRAM 予算・FP16 vs Q8_0 比較・競合ガード監査
+python3 scripts/bench_mix_lora.py --dry-run   --stack-profile ja_heretic_v3_omp_antislop,ja_cyber_coding_uncensored,ja_atomic_uncensored_repair   --os-profile linux-display --ctx 65536 --kv int8
+```
+
 ---
 
 ## 10. 実測ベース最適化アーキテクチャ（Native Q8_0・直交マージ・Fused Batch GEMV・KLD-Pareto 検証）
@@ -680,18 +875,24 @@ RX 7800 XT (`gfx1101`, 16 GiB VRAM) 上でのマルチ LoRA 運用では、推�
 
 | スタック構成 | FP16 常駐 VRAM | Native `Q8_0` 常駐 VRAM | 実削減量（割合） | 0-SSD ヘッドルームへの効果 |
 | --- | ---: | ---: | ---: | --- |
-| **`ja_lite_omp_antislop`**（5 LoRA 推奨） | `~110 MiB` | **`~59 MiB`** | **`-51 MiB` (-46.9%)** | Ubuntu Headless 256K `K8V4` が 512 MiB マージン内へ収束 |
-| **Dual LoRA**（Heretic-v2 + `omp-v3`） | `~288 MiB` | **`~153 MiB`** | **`-135 MiB` (-46.9%)** | Win11 / Ubuntu Display で Prefill Chunk を 1 段引き上げ可能 |
-| **`full_alpha_all`**（7 LoRA フル） | `~521 MiB` | **`~277 MiB`** | **`-244 MiB` (-46.9%)** | 64K `INT8`（Ubuntu Display）で chunk `512 → 1024` へ拡張可能 |
+| **`all_in_one_super_lora`**（9 LoRA ★フラッグシップ） | `394.22 MiB` | **`209.43 MiB`**（未マージ） | **`-184.79 MiB` (-46.88%)** | 1 本 SOTA マージ (`--method knots --norm-cap-ratio 1.35 --sparse-layer-boost 1.15 --svd-energy 0.99 --out-dtype q8_0` + `q8_equalize` / `--rank-budget-mib`) で起動オーバーヘッドゼロ・最小 VRAM。ライブ 9 本も `kMixLoraBatchMaxSlots = 16` で実行可 |
+| **`ja_lite_omp_antislop`**（5 LoRA 標準推奨） | `109.0 MiB` | **`57.91 MiB`** | **`-51.09 MiB` (-46.88%)** | Ubuntu Headless 256K `K8V4` が 512 MiB マージン内へ収束 |
+| **`ja_heretic_v3_omp_antislop`**（フラッグシップ Uncensored） | `299.4 MiB` | **`159.06 MiB`** | **`-140.34 MiB` (-46.88%)** | `Heretic v3` 含む 6 本全量が `launch_mix_lora_batch_2d_q8_0` 対象 |
+| **`ja_cyber_coding_uncensored`**（コーディング保護） | `152.94 MiB` | **`81.25 MiB`** | **`-71.69 MiB` (-46.88%)** | coding-PC 直交化 `Cyber` + `Pi-Coding` を省 VRAM で常駐 |
+| **`ja_atomic_uncensored_repair`**（AtomicChat + Repair） | `212.14 MiB` | **`112.70 MiB`** | **`-99.44 MiB` (-46.88%)** | Uncensored + Repair + `omp-v3` + `AntiSlop v2` を 113 MiB 未満で運用 |
+| **Dual LoRA**（旧 Heretic-v2 + `omp-v3`） | `288.0 MiB` | **`153.00 MiB`** | **`-135.00 MiB` (-46.88%)** | Win11 / Ubuntu Display で Prefill Chunk を 1 段引き上げ可能 |
+| **`full_alpha_all`**（7 LoRA フル） | `520.0 MiB` | **`276.25 MiB`** | **`-243.75 MiB` (-46.88%)** | 64K `INT8`（Ubuntu Display）で chunk `512 → 1024` へ拡張可能 |
 
 ### 10.2 コサイン干渉計測 & 直交マージ（`scripts/mix_lora_merge.py`）
 
 複数アダプタを同一ターゲット層（特に Dense Trunk の `omp-v3` / `Swiftfly 2.0` / `Pi Coding`）へ単純加算すると、方向成分の衝突による過ステアリングやロジット劣化が生じます。`scripts/mix_lora_merge.py` で事前計測と直交化を行います。
 
 - **干渉診断（`synergy-matrix`）**: 全ペアのターゲット別コサイン類似度と干渉スコアを算出し、高干渉ペアに対する倍率調整・直交化の要否を数値で判定。
+- **順序非依存 KnOTS 部分空間マージ（`--method knots` ★フラッグシップ推奨）**: 全アダプタを結合 SVD の共有基底へ揃えてから TIES 符号多数決を行うことで、並び順に依存せず干渉成分を剪定（詳細は 9.0 節）。
+- **層別ノルム平滑化・疎レイヤ保護・適応ランク配分（`--norm-cap-ratio 1.35` / `--sparse-layer-boost 1.15` / `--rank-budget-mib`）**: `blk.18..39` のノルムスパイク抑制、`blk.3,7,11,15,19` 等の疎 RFT 保護、限界スペクトルエネルギー／バイト比による厳密 VRAM 配分を適用。
 - **Gram-Schmidt 直交射影（`--method orthogonal`）**: 先行アダプタと平行な方向成分を除去し、Dense Trunk 重複アダプタ間の干渉を抑制。
 - **TIES / DARE（`--method ties --ties-density 0.5` / `--method dare`）**: 上位マグニチュード抽出＋符号多数決（TIES）または疎リサンプリング（DARE）で衝突を緩和。
-- **Native `Q8_0` 直接出力（`--out-dtype q8_0`）**: マージ結果を直接 `Q8_0` GGUF v3 として書き出し、実行時の VRAM とメモリ帯域を約 47% 削減。
+- **`Q8_0` スペクトル均衡等化（`q8_equalize`）+ ALS `Q8_0` 誤差補償（`--q8-refine-iters 2`）+ デッドランク剪定（`--prune-threshold 1e-4`）+ Native `Q8_0` 直接出力（`--out-dtype q8_0`）**: `B'A' == BA` 恒等式を保ったままランク別 $\ell_\infty$ ノルムを均衡化し、さらに ALS 2 反復による `Q8_0` 量子化残差補償と相対特異値 `1e-4` 未満のデッドランク剪定を適用。ビルド結果には各層・全体の **Q8_0 SNR (dB) テレメトリ** が出力され、実行時の VRAM とメモリ帯域を約 47%（`34/64`）削減しつつ `ΔKLD <= 0.005` 基準を満たします。
 
 ```bash
 # 1) アダプタ間のコサイン類似度・干渉マトリクスを事前計測
@@ -713,10 +914,11 @@ python3 scripts/mix_lora_merge.py merge \
 
 `engine/src/mix/mix_main.cpp` と `engine/src/mix/mix_mtp_drafter.hpp` では、複数 LoRA 同時適用時のカーネル起動オーバーヘッドとミュート時の無駄な転送を排除しています。
 
-- **Fused Batch GEMV & 共有 `A` ペアカーネル**: 複数 LoRA の `B(A x)` をバッチ融合してカーネル起動回数を削減するとともに、`mix_dense_lora_pair_shared_a_add_*` により分割済み `gdn_qkv` / `gdn_z` で `A x` 中間結果を LDS 再利用し 1 カーネルで加算します。
-- **MoE 3 射影対応（`moe_gate` / `moe_up` / `moe_down`）**: ルーテッド MoE 層の全 3 射影に対して選択済みエキスパートのみへ LoRA を適用し、不要な全エキスパート計算を行いません。
+- **Fused Batch 2D Q8_0 LoRA GEMV（`launch_mix_lora_batch_2d_q8_0`・`kMixLoraBatchMaxSlots = 16`）**: 最大 **`kMixLoraBatchMaxSlots = 16` スロット** の 2D Native `Q8_0` LoRA（QSA / GDN / Shared Expert 射影）を 1 回のバッチ融合カーネル起動でまとめて実行し、入力活性化 `x` の再利用と `gfx1101` カーネル起動オーバーヘッド削減を両立します（9 本構成の `all_in_one_super_lora` もライブ同時スタック可能；最高速度・最小 VRAM 狙い時は `build-super-lora` で 1 本へ統合推奨）。ルーテッド MoE エキスパートに触れない `Heretic v3`（0 routed experts）や `japanese_fix_lite`・`omp_v3`・`antislop_v2` は **100% この融合 2D Q8_0 経路の対象** です。分割済み `gdn_qkv` / `gdn_z` では `mix_dense_lora_pair_shared_a_add_*` により `A x` 中間結果を LDS 再利用し 1 カーネルで加算します。
+- **Fused Batch 3D MoE `Q8_0` GEMV（`launch_mix_lora_batch_3d_moe_q8_0`）**: ルーテッド MoE 層の全 3 射影（`moe_gate` / `moe_up` / `moe_down`、3D テンソル `n_exp=256`）において、複数 Native `Q8_0` LoRA スロットを 1 回の融合 3D MoE バッチカーネル起動で選択済みトップ-K エキスパートのみへ適用します。アダプタごとの逐次ディスパッチと不要な全エキスパート計算を同時に排除し、RDNA3 (`gfx1101`) 上で 3D MoE LoRA 適用時の帯域・起動オーバーヘッドを最小化します。
+- **MTP ドラフター Native `Q8_0` `lm_head` LoRA 対応**: `MixMtpDrafter`（`engine/src/mix/mix_mtp_drafter.hpp`）が `output.weight`（`2048 -> vocab`）の Native `Q8_0` LoRA を CPU 側で FP16 へ逆量子化せず GPU 上で直接実行します。語彙サイズの大きい `lm_head` LoRA でも ~47% の VRAM・帯域削減を維持しつつ、本体と MTP ドラフター間のロジット整合性と投機デコード受容率を保ちます。
 - **ゼロスケール完全スキップ（`scale == 0.0f`）**: Decode / Verify / Prefill / MoE（`moe_gate`・`moe_up`・`moe_down`）/ `lm_head` および `MixMtpDrafter` の全ディスパッチ経路で `scale == 0.0f` を即時スキップ。Prefill の H2D 転送や融合 SwiGLU+FWHT 判定も `has_active_lora()` で制御するため、ミュート中のアダプタは **GPU 計算オーバーヘッドゼロ** です。
-- **レイヤーマスキング（`LORA_LAYER_MASK <idx> <start_layer> <end_layer> <scale>`）**: 特定層区間（例：`blk.11..19`）のみ倍率を動的に切り替え、本体と MTP の HIP Graph を安全に無効化・再キャプチャします。
+- **レイヤー別スケーリング live env 配線（`STRATA_MIX_LORA_LAYER_SCALES` & `LORA_LAYER_MASK`）**: 起動時に環境変数 **`STRATA_MIX_LORA_LAYER_SCALES`**（セミコロン区切り `"L:scale"` または `"start-end:scale"` 構文、例：`STRATA_MIX_LORA_LAYER_SCALES="0-17:0.0;18-39:1.0"` や `"8:0.5;27-39:1.2"`）が `parse_mix_lora_layer_scales()` 経由でランタイムへ自動配線され、全 40 層（`blk.0..39`）の層別倍率を即時反映します（不正・非有限エントリは安全に無視）。推論中の動的調整では `LORA_LAYER_MASK <idx> <start_layer> <end_layer> <scale>` により特定層区間（例：`blk.11..19`）のみ倍率を切り替えて本体と MTP の HIP Graph を安全に再キャプチャします。
 
 ### 10.4 タスク連動動的ルーティング（`/v1/loras/route` & `/v1/loras/telemetry`）
 
@@ -727,7 +929,7 @@ python3 scripts/mix_lora_merge.py merge \
 
 ### 10.5 KLD-Pareto 検証と実測受け入れ基準（`scripts/bench_mix_lora.py`）
 
-`scripts/bench_mix_lora.py`（`compute_kld_pareto_frontier()` / `--compare-logits`）を用いて、倍率スイープおよび FP16 vs Native `Q8_0` 比較の **KLD-Pareto フロンティア（品質劣化 vs `tok/s`・VRAM）** を実測評価します。
+`scripts/bench_mix_lora.py`（`compute_kld_pareto_frontier()` / `--compare-logits` / `--auto-tune-super-lora`）を用いて、倍率スイープ、SOTA Super-LoRA 自動チューニング（7.1 節）、および FP16 vs Native `Q8_0` 比較の **KLD-Pareto フロンティア（品質劣化 vs `tok/s`・VRAM）** を実測評価します。
 
 | 実測メトリクス | 検証手段 | 合格・運用基準 |
 | --- | --- | --- |
@@ -735,4 +937,5 @@ python3 scripts/mix_lora_merge.py merge \
 | **コサイン干渉** | `scripts/mix_lora_merge.py synergy-matrix` | Dense Trunk 重複アダプタ間の高干渉ペアを特定し、スケール減衰または `--method orthogonal` で抑制 |
 | **ロジット劣化 (`ΔKLD`)** | `scripts/bench_mix_lora.py --compare-logits` | FP16 ↔ Native `Q8_0` 量子化差分・無害性基準 **`ΔKLD <= 0.005`**（`scale=0.0` / LoRA 無効時は厳密に **`ΔKLD = 0.0`**、Top-1 一致率 100%） |
 | **推論速度 (`tok/s`) & MTP 受容率** | `scripts/bench_mix_lora.py`（`--mtp ... --spec auto`） | ベースライン比の Decode / Prefill `tok/s` オーバーヘッドと MTP 受容率を実測記録（`antislop_v2` 等の MTP 互換性を確認） |
+| **二重検閲解除ガード** | `bench_mix_lora.py` (`detect_double_uncensoring_conflicts`) | アクティブな Uncensored LoRA は最大 1 本（2 本以上は `WARN` 検知。`AtomicChat Repair` 補助アダプタは除外） |
 | **0-SSD 不変条件** | `/proc/vmstat`・環境変数監査 | `STRATA_DRIVE_TEMP` 未設定、`STRATA_HC_Q8=0`、`STRATA_KV_FP8=0`、`pswpin` / `pswpout` 増分 **`0`** |

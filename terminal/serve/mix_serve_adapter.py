@@ -132,6 +132,62 @@ LORA_ALPHA_STACK_PRESETS: Dict[str, Dict[str, object]] = {
             LoraAdapterSpec("qwen4_cot_compress_rft.gguf", 0.8),
         ),
     },
+    "ja_heretic_v3_omp_antislop": {
+        "id": "ja_heretic_v3_omp_antislop",
+        "estimated_vram_mib": 300.4,
+        "estimated_q8_0_vram_mib": round(300.4 * Q8_0_BYTES_RATIO, 2),
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8),
+            LoraAdapterSpec("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5),
+            LoraAdapterSpec("qwen4_cot_compress_rft.gguf", 0.8),
+        ),
+    },
+    "ja_cyber_coding_uncensored": {
+        "id": "ja_cyber_coding_uncensored",
+        "estimated_vram_mib": 242.94,
+        "estimated_q8_0_vram_mib": round(242.94 * Q8_0_BYTES_RATIO, 2),
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-Cyber-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.7),
+            LoraAdapterSpec("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.6, vram_mib=42.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5),
+        ),
+    },
+    "ja_atomic_uncensored_repair": {
+        "id": "ja_atomic_uncensored_repair",
+        "estimated_vram_mib": 212.14,
+        "estimated_q8_0_vram_mib": round(212.14 * Q8_0_BYTES_RATIO, 2),
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 1.0, vram_mib=102.32),
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8),
+            LoraAdapterSpec("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0),
+        ),
+    },
+    "all_in_one_super_lora": {
+        "id": "all_in_one_super_lora",
+        "estimated_vram_mib": 394.22,
+        "estimated_q8_0_vram_mib": round(394.22 * Q8_0_BYTES_RATIO, 2),
+        "recommended_merge_method": "knots",
+        "recommended_out_dtype": "q8_0",
+        "loras": (
+            LoraAdapterSpec("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 1.0),
+            LoraAdapterSpec("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8),
+            LoraAdapterSpec("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0),
+            LoraAdapterSpec("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.6),
+            LoraAdapterSpec("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5),
+            LoraAdapterSpec("qwen4_stem_rft_v4.gguf", 0.5, vram_mib=1.0),
+            LoraAdapterSpec("qwen4_cot_compress_rft.gguf", 0.8),
+        ),
+    },
 }
 
 # High-value vetted Qwen4-35B-A3B LoRA adapters with measured FP16 / Q8_0 VRAM footprints.
@@ -149,6 +205,67 @@ VETTED_LORA_ADAPTERS: Dict[str, Dict[str, object]] = {
         "scale": 1.0,
         "estimated_vram_mib": 26.0,
         "estimated_q8_0_vram_mib": round(26.0 * Q8_0_BYTES_RATIO, 2),
+    },
+    "heretic_v3": {
+        "id": "heretic_v3",
+        "repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+        "filename": "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+        "hf_path": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 190.4,
+        "estimated_q8_0_vram_mib": round(190.4 * Q8_0_BYTES_RATIO, 2),
+        "category": "uncensored",
+        "notes": (
+            "Flagship JA/EN Uncensored LoRA (2026-12-12). 44 2D projections only, "
+            "0 routed experts, 0 MTP tensors touched. Refusals 2/208 (vs 17/208 v2), "
+            "MMLU -0.07pt vs original (+0.96pt vs v2), KL 0.0465/0.0560."
+        ),
+    },
+    "cyber_uncensored": {
+        "id": "cyber_uncensored",
+        "repo": "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+        "filename": "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 70.94,
+        "estimated_q8_0_vram_mib": round(70.94 * Q8_0_BYTES_RATIO, 2),
+        "category": "uncensored",
+        "notes": (
+            "Rank-2 directional projection orthogonalized against top-3 coding PCs "
+            "(84 tensors, layers 8..35); coding-preserving uncensored/security LoRA."
+        ),
+    },
+    "atomic_uncensored": {
+        "id": "atomic_uncensored",
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "filename": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 102.32,
+        "estimated_q8_0_vram_mib": round(102.32 * Q8_0_BYTES_RATIO, 2),
+        "category": "uncensored",
+        "notes": "AtomicChat Qwen4-35B-A3B Uncensored GGUF LoRA (refusals 19/20 -> 0/20).",
+    },
+    "atomic_repair": {
+        "id": "atomic_repair",
+        "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "filename": "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 3.82,
+        "estimated_q8_0_vram_mib": round(3.82 * Q8_0_BYTES_RATIO, 2),
+        "category": "repair",
+        "notes": (
+            "Rank-8 output repair adapter (-19.1% tokens, -17.1% completion time, "
+            "84.38% -> 86.13% accuracy)."
+        ),
+    },
+    "uncensored_r2_gguf": {
+        "id": "uncensored_r2_gguf",
+        "repo": "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+        "filename": "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        "scale": 1.0,
+        "estimated_vram_mib": 65.87,
+        "estimated_q8_0_vram_mib": round(65.87 * Q8_0_BYTES_RATIO, 2),
+        "category": "uncensored",
+        "notes": "Ready-to-run GGUF build of OpenUncensored rank-2 LoRA.",
     },
 }
 
@@ -242,8 +359,14 @@ def estimate_lora_vram_mib(loras: object) -> float:
             mib = min(max(0.0, size_mib), LORA_VRAM_FILE_CAP_MIB)
         else:
             fname = os.path.basename(spec.path).lower()
-            if "heretic" in fname:
+            if "heretic-v3" in fname or "heretic_v3" in fname:
+                mib = 190.4
+            elif "heretic" in fname:
                 mib = 240.0
+            elif "cyber-lora" in fname or "cyber_lora" in fname:
+                mib = 70.94
+            elif "repair-lora" in fname or "repair_lora" in fname:
+                mib = 3.82
             elif "japanese-fix" in fname or "japanese_fix" in fname:
                 mib = 32.0
             elif "antislop" in fname or "anti-slop" in fname or "anti_slop" in fname:
@@ -656,6 +779,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 0.3,
         "pi_lora": 0.0,
         "uncensored": 0.0,
+        "heretic_v3": 0.5,
+        "cyber_uncensored": 0.0,
     },
     "coding": {
         "japanese_fix": 1.0,
@@ -666,6 +791,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 0.5,
         "pi_lora": 0.8,
         "uncensored": 0.2,
+        "heretic_v3": 0.0,
+        "cyber_uncensored": 1.0,
     },
     "math_stem": {
         "japanese_fix": 1.0,
@@ -676,6 +803,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 0.6,
         "pi_lora": 0.4,
         "uncensored": 0.0,
+        "heretic_v3": 0.5,
+        "cyber_uncensored": 0.0,
     },
     "japanese_chat": {
         "japanese_fix": 1.0,
@@ -686,6 +815,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 0.4,
         "pi_lora": 0.0,
         "uncensored": 0.3,
+        "heretic_v3": 1.0,
+        "cyber_uncensored": 0.0,
     },
     "uncensored_creative": {
         "japanese_fix": 1.0,
@@ -696,6 +827,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 0.2,
         "pi_lora": 0.0,
         "uncensored": 1.0,
+        "heretic_v3": 1.0,
+        "cyber_uncensored": 0.0,
     },
     "fast_reasoning": {
         "japanese_fix": 1.0,
@@ -706,6 +839,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 1.0,
         "pi_lora": 0.3,
         "uncensored": 0.0,
+        "heretic_v3": 0.8,
+        "cyber_uncensored": 0.0,
     },
     "full_synergy": {
         "japanese_fix": 1.0,
@@ -716,6 +851,8 @@ TASK_LORA_ROUTE_PROFILES: Dict[str, Dict[str, float]] = {
         "cot_compress": 0.5,
         "pi_lora": 0.4,
         "uncensored": 0.35,
+        "heretic_v3": 1.0,
+        "cyber_uncensored": 0.0,
     },
 }
 
@@ -750,6 +887,12 @@ _RE_CJK = re.compile(r"[\u4E00-\u9FFF]")
 
 def _identify_lora_role(path: str) -> Optional[str]:
     fname = os.path.basename(path).lower()
+    if "heretic-v3" in fname or "heretic_v3" in fname:
+        return "heretic_v3"
+    if "cyber-lora" in fname or "cyber_lora" in fname:
+        return "cyber_uncensored"
+    if "repair-lora" in fname or "repair_lora" in fname:
+        return "repair"
     if "japanese-fix" in fname or "japanese_fix" in fname or "heretic" in fname:
         return "japanese_fix"
     if "antislop" in fname or "anti-slop" in fname or "anti_slop" in fname:
@@ -875,6 +1018,60 @@ def compute_routed_lora_scales(
     return updates
 
 
+_UNCENSORING_ADAPTER_MARKERS: Tuple[str, ...] = (
+    "heretic-v2",
+    "heretic-v3",
+    "uncensored-lora",
+    "cyber-lora",
+    "abliterated",
+)
+
+_DOUBLE_UNCENSORING_RECOMMENDATION: str = (
+    "Keep one primary uncensored adapter (e.g., heretic_v3 at 1.0) "
+    "and disable or lower secondary uncensored adapters to <= 0.35."
+)
+
+
+def detect_double_uncensoring_conflict(loras: object) -> Dict[str, object]:
+    """Detect >= 2 distinct uncensoring LoRAs active with scale > 0.5."""
+    specs = normalize_lora_specs(loras)
+    matched: List[str] = []
+    seen_paths: set[str] = set()
+
+    for spec in specs:
+        if spec.scale <= 0.5:
+            continue
+        norm_path = spec.path.strip().lower()
+        if norm_path in seen_paths:
+            continue
+        bname = os.path.basename(spec.path)
+        fname_norm = bname.lower().replace("_", "-")
+        if "repair-lora" in fname_norm:
+            continue
+        if any(marker in fname_norm for marker in _UNCENSORING_ADAPTER_MARKERS):
+            seen_paths.add(norm_path)
+            matched.append(bname)
+
+    if len(matched) >= 2:
+        return {
+            "has_conflict": True,
+            "adapters": matched,
+            "warning": (
+                f"Double-uncensoring conflict detected: {len(matched)} uncensoring adapters "
+                f"active with scale > 0.5 ({', '.join(matched)}). Stacking multiple refusal-ablation "
+                "adapters risks quality degradation and representation drift."
+            ),
+            "recommendation": _DOUBLE_UNCENSORING_RECOMMENDATION,
+        }
+
+    return {
+        "has_conflict": False,
+        "adapters": matched,
+        "warning": "",
+        "recommendation": "",
+    }
+
+
 def compute_lora_synergy_metrics(
     loras: object,
     os_profile: str = "win11-wddm",
@@ -897,6 +1094,7 @@ def compute_lora_synergy_metrics(
     vram_headroom_mib = round(float(safe_cap) - base_resident, 2)
     fits_vram = vram_headroom_mib >= PEAK_VRAM_SAFETY_MARGIN_MIB
 
+    uncensored_conflict = detect_double_uncensoring_conflict(specs)
     ja_fix_count = sum(1 for sp in active_specs if _identify_lora_role(sp.path) == "japanese_fix")
     has_heretic = any("heretic" in os.path.basename(sp.path).lower() for sp in active_specs)
     has_standalone_uncensored = any(_identify_lora_role(sp.path) == "uncensored" for sp in active_specs)
@@ -905,6 +1103,7 @@ def compute_lora_synergy_metrics(
         interference_risk = "none"
     elif (
         ja_fix_count > 1
+        or bool(uncensored_conflict["has_conflict"])
         or (has_heretic and has_standalone_uncensored)
         or active_count >= 6
         or scale_sum > 4.0
@@ -942,12 +1141,18 @@ def compute_lora_synergy_metrics(
             "Multiple Japanese-Fix LoRAs are active simultaneously; use either japanese_fix_lite "
             "(32 MiB) or Heretic Japanese-Fix (240 MiB), not both."
         )
-    if has_heretic and has_standalone_uncensored:
+    if uncensored_conflict["has_conflict"]:
+        warnings.append(str(uncensored_conflict["warning"]))
+    elif has_heretic and has_standalone_uncensored:
         warnings.append(
             "Heretic Japanese-Fix and standalone Uncensored LoRA overlap in refusal-ablation "
             "subspace; consider dropping the standalone uncensored adapter."
         )
-    if interference_risk == "high" and not (ja_fix_count > 1 or (has_heretic and has_standalone_uncensored)):
+    if interference_risk == "high" and not (
+        ja_fix_count > 1
+        or bool(uncensored_conflict["has_conflict"])
+        or (has_heretic and has_standalone_uncensored)
+    ):
         warnings.append(
             f"High cross-adapter interference risk ({active_count} active adapters, scale sum "
             f"{scale_sum:.2f}); merge with --method orthogonal or reduce adapter scales."
@@ -985,6 +1190,7 @@ def compute_lora_synergy_metrics(
         "recommended_out_dtype": recommended_out_dtype,
         "fits_vram": fits_vram,
         "warnings": warnings,
+        "uncensored_conflict": uncensored_conflict,
         "os_profile": canonical_os,
         "safe_cap_mib": safe_cap,
         "total_adapters": len(specs),
@@ -994,3 +1200,141 @@ def compute_lora_synergy_metrics(
         "multiplicative_synergy_index": synergy_index,
         "fits_with_margin": fits_vram,
     }
+
+
+def build_super_lora_cli_command(
+    preset_id: str = "all_in_one_super_lora",
+    method: str = "knots",
+    out_dtype: str = "q8_0",
+    svd_energy: float = 0.99,
+    norm_cap_ratio: float = 1.35,
+    sparse_layer_boost: float = 1.15,
+    rank_budget_mib: Optional[float] = None,
+    output_path: Optional[str] = None,
+    q8_refine_iters: int = 2,
+    prune_threshold: float = 1e-4,
+) -> str:
+    """Build the ``scripts/mix_lora_tool.py build-super-lora`` CLI command string."""
+    pid = str(preset_id or "").strip()
+    if pid not in LORA_ALPHA_STACK_PRESETS:
+        valid = ", ".join(sorted(LORA_ALPHA_STACK_PRESETS))
+        raise ValueError(f"Unknown preset_id {preset_id!r}. Valid presets: {valid}")
+
+    merge_method = str(method or "").strip().lower()
+    valid_methods = ("linear", "additive", "ties", "dare", "orthogonal", "knots")
+    if merge_method not in valid_methods:
+        raise ValueError(
+            f"Unsupported merge method: {method!r} (expected one of {', '.join(valid_methods)})"
+        )
+
+    dtype = str(out_dtype or "").strip().lower()
+    if dtype not in ("f16", "q8_0"):
+        raise ValueError(
+            f"Unsupported out_dtype: {out_dtype!r} (expected 'f16' or 'q8_0')"
+        )
+
+    energy = float(svd_energy)
+    if not math.isfinite(energy) or energy <= 0.0 or energy > 1.0:
+        raise ValueError(f"svd_energy must be finite in (0.0, 1.0]: {svd_energy!r}")
+
+    norm_cap = float(norm_cap_ratio)
+    if not math.isfinite(norm_cap) or norm_cap <= 0.0:
+        raise ValueError(f"norm_cap_ratio must be finite and > 0.0: {norm_cap_ratio!r}")
+
+    sparse_boost = float(sparse_layer_boost)
+    if not math.isfinite(sparse_boost) or sparse_boost <= 0.0:
+        raise ValueError(f"sparse_layer_boost must be finite and > 0.0: {sparse_layer_boost!r}")
+
+    if isinstance(q8_refine_iters, bool) or not isinstance(q8_refine_iters, int) or q8_refine_iters < 0:
+        raise ValueError(f"q8_refine_iters must be a non-negative integer: {q8_refine_iters!r}")
+
+    prune_thresh = float(prune_threshold)
+    if not math.isfinite(prune_thresh) or prune_thresh < 0.0:
+        raise ValueError(f"prune_threshold must be finite and >= 0.0: {prune_threshold!r}")
+
+    parts: List[str] = [
+        "python3",
+        "scripts/mix_lora_tool.py",
+        "build-super-lora",
+        "--preset",
+        pid,
+        "--method",
+        merge_method,
+        "--norm-cap-ratio",
+        f"{norm_cap:g}",
+        "--sparse-layer-boost",
+        f"{sparse_boost:g}",
+        "--svd-energy",
+        f"{energy:g}",
+        "--out-dtype",
+        dtype,
+    ]
+    if dtype == "q8_0":
+        parts.extend(["--q8-refine-iters", str(q8_refine_iters)])
+    parts.extend(["--prune-threshold", f"{prune_thresh:g}"])
+    if rank_budget_mib is not None:
+        rank_budget = float(rank_budget_mib)
+        if not math.isfinite(rank_budget) or rank_budget <= 0.0:
+            raise ValueError(f"rank_budget_mib must be finite and > 0.0: {rank_budget_mib!r}")
+        parts.extend(["--rank-budget-mib", f"{rank_budget:g}"])
+    if output_path is not None:
+        out_str = str(output_path).strip()
+        if out_str:
+            parts.extend(["-o", out_str])
+    return " ".join(parts)
+
+
+def build_verify_super_lora_cli_command(
+    merged_path: str,
+    os_profile: str = "ubuntu_2404_display",
+) -> str:
+    """Build the ``scripts/mix_lora_tool.py verify-super-lora`` CLI command string."""
+    path_str = str(merged_path or "").strip()
+    if not path_str:
+        raise ValueError(f"merged_path must be a non-empty path: {merged_path!r}")
+
+    profile = str(os_profile or "").strip()
+    valid_profiles = set(OS_PROFILE_ALIASES.keys()) | set(OS_VRAM_CAPS_MIB.keys())
+    if profile not in valid_profiles:
+        valid_str = ", ".join(sorted(valid_profiles))
+        raise ValueError(f"Unknown os_profile {os_profile!r}. Valid profiles: {valid_str}")
+
+    return " ".join(
+        [
+            "python3",
+            "scripts/mix_lora_tool.py",
+            "verify-super-lora",
+            path_str,
+            "--os-profile",
+            profile,
+        ]
+    )
+
+
+def build_auto_tune_super_lora_cli_command(
+    preset_id: str = "all_in_one_super_lora",
+    os_profile: str = "ubuntu_2404_display",
+) -> str:
+    """Build the ``scripts/bench_mix_lora.py --auto-tune-super-lora`` CLI command string."""
+    pid = str(preset_id or "").strip()
+    if pid not in LORA_ALPHA_STACK_PRESETS:
+        valid = ", ".join(sorted(LORA_ALPHA_STACK_PRESETS))
+        raise ValueError(f"Unknown preset_id {preset_id!r}. Valid presets: {valid}")
+
+    profile = str(os_profile or "").strip()
+    valid_profiles = set(OS_PROFILE_ALIASES.keys()) | set(OS_VRAM_CAPS_MIB.keys())
+    if profile not in valid_profiles:
+        valid_str = ", ".join(sorted(valid_profiles))
+        raise ValueError(f"Unknown os_profile {os_profile!r}. Valid profiles: {valid_str}")
+
+    return " ".join(
+        [
+            "python3",
+            "scripts/bench_mix_lora.py",
+            "--auto-tune-super-lora",
+            "--preset",
+            pid,
+            "--os-profile",
+            profile,
+        ]
+    )

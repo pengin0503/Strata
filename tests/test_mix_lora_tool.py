@@ -452,10 +452,10 @@ class MixLoraToolTests(unittest.TestCase):
             ),
             "uncensored_r2": (
                 "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
-                138,
+                65.87,
                 0.5,
-                "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
-                "https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
+                "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+                "https://huggingface.co/ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
             ),
             "pi_coding_070": (
                 "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
@@ -477,6 +477,34 @@ class MixLoraToolTests(unittest.TestCase):
                 1.0,
                 "Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA",
                 "https://huggingface.co/Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA",
+            ),
+            "heretic_v3": (
+                "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+                190.4,
+                1.0,
+                "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+                "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+            ),
+            "cyber_uncensored": (
+                "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+                70.94,
+                0.8,
+                "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+                "https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+            ),
+            "atomic_uncensored": (
+                "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+                102.32,
+                0.9,
+                "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            ),
+            "atomic_repair": (
+                "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+                3.82,
+                1.0,
+                "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
             ),
         }
         self.assertEqual(set(tool.LORA_ALPHA_CATALOG.keys()), set(expected_entries.keys()))
@@ -501,7 +529,7 @@ class MixLoraToolTests(unittest.TestCase):
             presets["os_safe_caps_mib"],
             {"win11-wddm": 14848, "linux-display": 15360, "linux-headless": 15872},
         )
-        self.assertEqual(len(presets["catalog"]), 9)
+        self.assertEqual(len(presets["catalog"]), 13)
         stacks_by_id = {s["id"]: s for s in presets["recommended_stacks"]}
         self.assertIn("ja_omp_v3", stacks_by_id)
         self.assertIn("ja_lite_omp_antislop", stacks_by_id)
@@ -524,7 +552,7 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertTrue(ja_lite["os_budgets"]["linux-headless"]["fits_with_margin"])
 
         full_all = stacks_by_id["full_alpha_all"]
-        self.assertEqual(full_all["loras_total_mib"], 578)
+        self.assertAlmostEqual(full_all["loras_total_mib"], 873.35, places=2)
         self.assertFalse(full_all["os_budgets"]["win11-wddm"]["fits_with_margin"])
         self.assertTrue(full_all["os_budgets"]["win11-wddm"]["fits_hard_cap"])
         self.assertTrue(full_all["os_budgets"]["linux-display"]["fits_with_margin"])
@@ -541,7 +569,7 @@ class MixLoraToolTests(unittest.TestCase):
         data = json.loads(proc_json.stdout)
         self.assertEqual(data["ctx"], 65536)
         self.assertEqual(data["kv_format"], "int8")
-        self.assertEqual(len(data["catalog"]), 9)
+        self.assertEqual(len(data["catalog"]), 13)
         self.assertGreaterEqual(len(data["recommended_stacks"]), 3)
 
         proc_txt = subprocess.run(
@@ -569,7 +597,7 @@ class MixLoraToolTests(unittest.TestCase):
         opt_win = tool.optimize_loras(preset="full_alpha_all", os_profile="win11-wddm", ctx=32768, kv="auto")
         self.assertEqual(opt_win["os_profile"], "win11-wddm")
         self.assertEqual(opt_win["preset"], "full_alpha_all")
-        self.assertEqual(len(opt_win["optimal_scales"]), 9)
+        self.assertEqual(len(opt_win["optimal_scales"]), 13)
         self.assertGreater(opt_win["objective"]["after"], opt_win["objective"]["before"])
 
         b_win = opt_win["vram_budget"]
@@ -726,9 +754,9 @@ class MixLoraToolTests(unittest.TestCase):
         # Verify grounded_metrics are populated alongside backward-compatible JSON keys
         self.assertIn("grounded_metrics", sc_data)
         gm = sc_data["grounded_metrics"]
-        self.assertAlmostEqual(gm["vram_fp16_mib"], 578.0, places=2)
+        self.assertAlmostEqual(gm["vram_fp16_mib"], 873.35, places=2)
         self.assertGreater(gm["vram_saved_q8_mib"], 250.0)
-        self.assertEqual(gm["unmerged_adapter_passes"], 9)
+        self.assertEqual(gm["unmerged_adapter_passes"], 13)
         self.assertEqual(gm["merged_adapter_passes"], 1)
         self.assertGreater(gm["kernel_launch_reduction_pct"], 80.0)
 
@@ -749,6 +777,807 @@ class MixLoraToolTests(unittest.TestCase):
         self.assertIn("109.00 MiB", proc_sc_md.stdout)
         self.assertNotIn("1000x", proc_sc_md.stdout)
 
+
+
+    def test_uncensored_catalog_entries_and_heretic_v3_subpath_url(self) -> None:
+        # 1) uncensored_r2 points to ZeroWw GGUF repo and records upstream safetensors repo
+        u_r2 = tool.LORA_ALPHA_CATALOG["uncensored_r2"]
+        self.assertEqual(u_r2["repo"], "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF")
+        self.assertEqual(u_r2["upstream_safetensors_repo"], "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA")
+        self.assertEqual(u_r2["filename"], "Qwen4-35B-A3B-Uncensored-LoRA.gguf")
+        self.assertAlmostEqual(u_r2["estimated_vram_mib"], 65.87, places=2)
+        self.assertAlmostEqual(u_r2["estimated_q8_0_vram_mib"], 34.99, places=2)
+        self.assertEqual(
+            tool.resolve_hf_download_url("uncensored_r2"),
+            "https://huggingface.co/ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+        )
+
+        # 2) heretic_v3 nested lora/ subpath URL resolution and metadata
+        hv3 = tool.LORA_ALPHA_CATALOG["heretic_v3"]
+        self.assertEqual(hv3["repo"], "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF")
+        self.assertEqual(hv3["hf_file_path"], "lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf")
+        self.assertEqual(hv3["filename"], "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf")
+        self.assertAlmostEqual(hv3["estimated_vram_mib"], 190.4, places=2)
+        self.assertAlmostEqual(hv3["estimated_q8_0_vram_mib"], 101.15, places=2)
+        self.assertEqual(hv3["refusals"], "2/208")
+        self.assertEqual(hv3["mmlu_delta"], "-0.07pt")
+        self.assertIn("44", hv3["target_layers"])
+        self.assertEqual(
+            tool.resolve_hf_download_url("heretic_v3"),
+            "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF/resolve/main/lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+        )
+
+        # 3) cyber_uncensored, atomic_uncensored, atomic_repair exact specs
+        cyber = tool.LORA_ALPHA_CATALOG["cyber_uncensored"]
+        self.assertEqual(cyber["repo"], "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF")
+        self.assertAlmostEqual(cyber["estimated_vram_mib"], 70.94, places=2)
+        self.assertAlmostEqual(cyber["estimated_q8_0_vram_mib"], 37.69, places=2)
+
+        au = tool.LORA_ALPHA_CATALOG["atomic_uncensored"]
+        self.assertEqual(au["repo"], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+        self.assertAlmostEqual(au["estimated_vram_mib"], 102.32, places=2)
+        self.assertAlmostEqual(au["estimated_q8_0_vram_mib"], 54.36, places=2)
+
+        ar = tool.LORA_ALPHA_CATALOG["atomic_repair"]
+        self.assertEqual(ar["repo"], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+        self.assertEqual(ar["filename"], "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf")
+        self.assertAlmostEqual(ar["estimated_vram_mib"], 3.82, places=2)
+        self.assertAlmostEqual(ar["estimated_q8_0_vram_mib"], 2.03, places=2)
+
+    def test_new_uncensored_presets_registered_and_optimizable(self) -> None:
+        presets_data = tool.list_alpha_presets(ctx=32768, kv="auto")
+        stacks_by_id = {s["id"]: s for s in presets_data["recommended_stacks"]}
+
+        for pid, required_adapter in (
+            ("ja_heretic_v3_omp_antislop", "heretic_v3"),
+            ("ja_cyber_coding_uncensored", "cyber_uncensored"),
+            ("ja_atomic_uncensored_repair", "atomic_repair"),
+        ):
+            self.assertIn(pid, tool._PRESETS_BY_ID)
+            self.assertIn(pid, stacks_by_id)
+            adapter_ids = [a["id"] for a in stacks_by_id[pid]["adapters"]]
+            self.assertIn(required_adapter, adapter_ids)
+            self.assertTrue(stacks_by_id[pid]["os_budgets"]["win11-wddm"]["fits_with_margin"])
+
+            opt = tool.optimize_loras(preset=pid, os_profile="win11-wddm", ctx=32768, kv="auto")
+            self.assertEqual(opt["preset"], pid)
+            self.assertEqual(len(opt["optimal_scales"]), len(adapter_ids))
+            self.assertTrue(opt["vram_budget"]["fits_with_margin"])
+
+    def test_download_quantize_q8_cli_parsing_and_dry_run(self) -> None:
+        # 1) Argument parser accepts --quantize-q8, --preset, --output-dir, --dry-run, --json
+        parser = tool.build_parser()
+        ns = parser.parse_args(
+            [
+                "download",
+                "--preset",
+                "ja_heretic_v3_omp_antislop",
+                "-o",
+                str(self.tmp_dir),
+                "--quantize-q8",
+                "--dry-run",
+                "--json",
+            ]
+        )
+        self.assertEqual(ns.command, "download")
+        self.assertEqual(ns.preset, "ja_heretic_v3_omp_antislop")
+        self.assertTrue(ns.quantize_q8)
+        self.assertTrue(ns.dry_run)
+        self.assertTrue(ns.as_json)
+
+        # 2) CLI dry-run --quantize-q8 --json resolves heretic_v3 lora/ subpath and emits Q8_0 STRATA_MIX_LORAS
+        proc_json = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "download",
+                "--preset",
+                "ja_heretic_v3_omp_antislop",
+                "--output-dir",
+                str(self.tmp_dir),
+                "--quantize-q8",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_json.returncode, 0, msg=proc_json.stderr)
+        dl_data = json.loads(proc_json.stdout)
+        self.assertTrue(dl_data["quantize_q8"])
+        self.assertTrue(dl_data["dry_run"])
+        self.assertEqual(dl_data["preset"], "ja_heretic_v3_omp_antislop")
+
+        by_id = {a["id"]: a for a in dl_data["adapters"]}
+        self.assertEqual(
+            by_id["heretic_v3"]["download_url"],
+            "https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF/resolve/main/lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+        )
+        expected_hv3_q8 = os.path.join(
+            str(self.tmp_dir), "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA-q8_0.gguf"
+        )
+        self.assertEqual(by_id["heretic_v3"]["q8_0_path"], expected_hv3_q8)
+        self.assertEqual(by_id["heretic_v3"]["status"], "dry_run")
+        self.assertEqual(by_id["heretic_v3"]["q8_0_status"], "dry_run")
+        self.assertIn(f"{expected_hv3_q8}@1", dl_data["env_strata_mix_loras"])
+        self.assertEqual(dl_data["env_strata_mix_loras"], dl_data["env_strata_mix_loras_q8_0"])
+        self.assertNotIn("-q8_0.gguf", dl_data["env_strata_mix_loras_fp16"])
+
+        # 3) CLI dry-run text output for explicit adapter IDs
+        proc_txt = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "download",
+                "atomic_uncensored",
+                "atomic_repair",
+                "-o",
+                str(self.tmp_dir),
+                "--quantize-q8",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, msg=proc_txt.stderr)
+        self.assertIn("STRATA_MIX_LORAS (Q8_0):", proc_txt.stdout)
+        self.assertIn("Qwen4-35B-A3B-Uncensored-LoRA-q8_0.gguf@0.9", proc_txt.stdout)
+        self.assertIn("Qwen4-35B-A3B-Uncensored-Repair-LoRA-q8_0.gguf@1", proc_txt.stdout)
+
+    def test_download_quantize_q8_cached_file_produces_q8_gguf(self) -> None:
+        # Place a valid FP16 GGUF LoRA at the cached path for atomic_repair and run --quantize-q8
+        import mix_lora_merge as merge_mod  # noqa: E402
+
+        cached_fp16 = self.tmp_dir / tool.LORA_ALPHA_CATALOG["atomic_repair"]["filename"]
+        a_vals = [float((i % 13) - 6) * 0.05 for i in range(64 * 4)]
+        b_vals = [float((i % 11) - 5) * 0.05 for i in range(4 * 64)]
+        merge_mod.write_gguf_v3(
+            str(cached_fp16),
+            [
+                ("general.type", merge_mod.GGUF_TYPE_STRING, "adapter"),
+                ("general.architecture", merge_mod.GGUF_TYPE_STRING, "qwen4moe"),
+                ("adapter.type", merge_mod.GGUF_TYPE_STRING, "lora"),
+                ("adapter.lora.alpha", merge_mod.GGUF_TYPE_FLOAT32, 8.0),
+            ],
+            [
+                ("blk.0.attn_q.weight.lora_a", [64, 4], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(a_vals)),
+                ("blk.0.attn_q.weight.lora_b", [4, 64], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(b_vals)),
+            ],
+        )
+
+        res = tool.download_loras(
+            ["atomic_repair"],
+            output_dir=str(self.tmp_dir),
+            quantize_q8=True,
+            dry_run=False,
+        )
+        item = res["adapters"][0]
+        self.assertEqual(item["status"], "cached")
+        self.assertEqual(item["q8_0_status"], "quantized")
+        q8_path = Path(item["q8_0_path"])
+        self.assertTrue(q8_path.is_file())
+        self.assertTrue(q8_path.name.endswith("-q8_0.gguf"))
+        self.assertEqual(res["env_strata_mix_loras"], f"{q8_path}@1")
+
+        # Verify produced Q8_0 GGUF header has Q8_0 tensors
+        q8_info = tool.inspect_lora(str(q8_path))
+        self.assertEqual(q8_info["format"], "gguf")
+        self.assertEqual(q8_info["dtypes"], {"Q8_0": 2})
+
+
+    def test_all_in_one_super_lora_preset_contract(self) -> None:
+        self.assertIn("all_in_one_super_lora", tool._PRESETS_BY_ID)
+        preset_def = tool._PRESETS_BY_ID["all_in_one_super_lora"]
+        expected_adapters = (
+            ("japanese_fix_lite", "Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("heretic_v3", "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0, 190.4),
+            ("atomic_repair", "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 1.0, 3.82),
+            ("omp_v3", "Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+            ("antislop_v2", "Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0, 26.0),
+            ("swiftfly_2_0", "Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.6, 43.0),
+            ("pi_coding_070", "Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5, 48.0),
+            ("stem_rft_v4", "qwen4_stem_rft_v4.gguf", 0.5, 1.0),
+            ("cot_compress_rft", "qwen4_cot_compress_rft.gguf", 0.8, 2.0),
+        )
+        self.assertEqual(len(preset_def["adapters"]), 9)
+        self.assertEqual(preset_def["adapters"], tuple(a[0] for a in expected_adapters))
+        self.assertEqual(preset_def["uncensored_pillar"], "heretic_v3")
+
+        # Verify single Uncensored pillar (heretic_v3 only; zero double-uncensoring conflict)
+        uncensored_in_preset = [
+            aid
+            for aid in preset_def["adapters"]
+            if "uncensored_heretic" in tool.LORA_ALPHA_CATALOG[aid]["overlap_tags"]
+        ]
+        self.assertEqual(uncensored_in_preset, ["heretic_v3"])
+
+        # Verify list_alpha_presets reports exact 394.22 MiB FP16 / 209.43 MiB Q8_0 and scales
+        presets_data = tool.list_alpha_presets(ctx=32768, kv="auto")
+        stacks_by_id = {s["id"]: s for s in presets_data["recommended_stacks"]}
+        self.assertIn("all_in_one_super_lora", stacks_by_id)
+        super_stack = stacks_by_id["all_in_one_super_lora"]
+        self.assertEqual(len(super_stack["adapters"]), 9)
+        self.assertAlmostEqual(super_stack["loras_total_mib"], 394.22, places=2)
+        self.assertAlmostEqual(super_stack["loras_total_q8_0_mib"], 209.43, places=2)
+        self.assertEqual(super_stack["uncensored_pillar"], "heretic_v3")
+
+        for item, (exp_id, exp_fn, exp_scale, exp_vram) in zip(super_stack["adapters"], expected_adapters):
+            self.assertEqual(item["id"], exp_id)
+            self.assertEqual(item["filename"], exp_fn)
+            self.assertAlmostEqual(item["scale"], exp_scale, places=5)
+            self.assertAlmostEqual(item["estimated_vram_mib"], exp_vram, places=2)
+
+        # Catalog recommended_scale for swiftfly_2_0 remains untouched (0.7)
+        self.assertAlmostEqual(tool.LORA_ALPHA_CATALOG["swiftfly_2_0"]["recommended_scale"], 0.7, places=5)
+
+    def test_build_super_lora_dry_run_json_and_text(self) -> None:
+        proc_json = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "build-super-lora",
+                "--preset",
+                "all_in_one_super_lora",
+                "--dir",
+                str(self.tmp_dir),
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_json.returncode, 0, msg=proc_json.stderr)
+        data = json.loads(proc_json.stdout)
+        self.assertEqual(data["command"], "build-super-lora")
+        self.assertEqual(data["input_mode"], "preset")
+        self.assertEqual(data["preset"], "all_in_one_super_lora")
+        self.assertTrue(data["dry_run"])
+        self.assertEqual(data["method"], "knots")
+        self.assertEqual(data["merge_engine_method"], "knots")
+        self.assertAlmostEqual(data["svd_energy"], 0.99, places=5)
+        self.assertIsNone(data["svd_rank"])
+        self.assertAlmostEqual(data["norm_cap_ratio"], 1.35, places=5)
+        self.assertAlmostEqual(data["sparse_layer_boost"], 1.15, places=5)
+        self.assertIsNone(data["rank_budget_mib"])
+        self.assertTrue(data["q8_equalize"])
+        self.assertEqual(data["out_dtype"], "q8_0")
+        self.assertEqual(data["adapter_count"], 9)
+        self.assertIn("telemetry", data)
+
+        expected_out = os.path.join(
+            str(self.tmp_dir), "qwen4-35b-a3b-super-lora-all_in_one_super_lora-q8_0.gguf"
+        )
+        self.assertEqual(data["output_path"], expected_out)
+        self.assertEqual(data["env_strata_mix_loras"], f"{expected_out}@1.0")
+        self.assertEqual(data["launch_env_str"], f'STRATA_MIX_LORAS="{expected_out}@1.0"')
+
+        vram = data["vram_estimates"]
+        self.assertAlmostEqual(vram["raw_unmerged_fp16_mib"], 394.22, places=2)
+        self.assertAlmostEqual(vram["raw_unmerged_q8_0_mib"], 209.43, places=2)
+        self.assertAlmostEqual(vram["estimated_merged_mib"], 209.43, places=2)
+
+        by_id = {a["id"]: a for a in data["adapters"]}
+        self.assertAlmostEqual(by_id["swiftfly_2_0"]["scale"], 0.6, places=5)
+        self.assertEqual(by_id["heretic_v3"]["status"], "dry_run")
+        self.assertIn("lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", by_id["heretic_v3"]["download_url"])
+
+        # Text output smoke check
+        proc_txt = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "build-super-lora",
+                "--preset",
+                "all_in_one_super_lora",
+                "--cache-dir",
+                str(self.tmp_dir),
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, msg=proc_txt.stderr)
+        self.assertIn("method=knots", proc_txt.stdout)
+        self.assertIn("norm_cap_ratio=1.35", proc_txt.stdout)
+        self.assertIn("sparse_layer_boost=1.15", proc_txt.stdout)
+        self.assertIn("q8_equalize=True", proc_txt.stdout)
+        self.assertIn("394.22 MiB FP16 / 209.43 MiB Native Q8_0", proc_txt.stdout)
+        self.assertIn(f'STRATA_MIX_LORAS="{expected_out}@1.0"', proc_txt.stdout)
+
+    def test_build_super_lora_rank_budget_and_math_flags(self) -> None:
+        parser = tool.build_parser()
+        ns = parser.parse_args(
+            [
+                "build-super-lora",
+                "--preset",
+                "all_in_one_super_lora",
+                "--dir",
+                str(self.tmp_dir),
+                "--rank-budget-mib",
+                "140",
+                "--norm-cap-ratio",
+                "0",
+                "--sparse-layer-boost",
+                "1.25",
+                "--no-q8-equalize",
+                "--method",
+                "additive",
+                "--dry-run",
+                "--json",
+            ]
+        )
+        self.assertEqual(ns.method, "additive")
+        self.assertAlmostEqual(ns.rank_budget_mib, 140.0, places=5)
+        self.assertAlmostEqual(ns.norm_cap_ratio, 0.0, places=5)
+        self.assertAlmostEqual(ns.sparse_layer_boost, 1.25, places=5)
+        self.assertTrue(ns.no_q8_equalize)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "build-super-lora",
+                "--preset",
+                "all_in_one_super_lora",
+                "--dir",
+                str(self.tmp_dir),
+                "--rank-budget-mib",
+                "140",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["method"], "knots")
+        self.assertAlmostEqual(data["rank_budget_mib"], 140.0, places=5)
+        self.assertAlmostEqual(data["norm_cap_ratio"], 1.35, places=5)
+        self.assertAlmostEqual(data["sparse_layer_boost"], 1.15, places=5)
+        self.assertTrue(data["q8_equalize"])
+
+        # Verify text formatter displays optimization flags and returned telemetry cleanly
+        sample_result = dict(data)
+        sample_result["norm_cap_ratio"] = 0.0
+        sample_result["q8_equalize"] = False
+        sample_result["telemetry"] = {
+            "norm_clamped_tensors": 3,
+            "sparse_boosted_tensors": 2,
+            "spectral_energy_retained": 0.9912,
+            "achieved_vram_mib": 138.45,
+        }
+        rendered = tool.format_build_super_lora_text(sample_result)
+        self.assertIn("norm_cap_ratio=disabled (0)", rendered)
+        self.assertIn("rank_budget_mib=140 MiB", rendered)
+        self.assertIn("q8_equalize=False", rendered)
+        self.assertIn("norm_clamped_tensors=3", rendered)
+        self.assertIn("sparse_boosted_tensors=2", rendered)
+        self.assertIn("spectral_energy_retained=0.9912", rendered)
+        self.assertIn("achieved_vram_mib=138.4500 MiB", rendered)
+
+    def test_build_super_lora_end_to_end_local_orthogonal_q8_0(self) -> None:
+        import mix_lora_merge as merge_mod  # noqa: E402
+
+        a_path = self.tmp_dir / "a.gguf"
+        b_path = self.tmp_dir / "b.gguf"
+        out_path = self.tmp_dir / "out.gguf"
+
+        def _write_payload_gguf(dest: Path, seed_offset: int) -> None:
+            a_vals = [float(((i + seed_offset) % 17) - 8) * 0.04 for i in range(64 * 4)]
+            b_vals = [float(((i * 3 + seed_offset) % 15) - 7) * 0.04 for i in range(4 * 64)]
+            merge_mod.write_gguf_v3(
+                str(dest),
+                [
+                    ("general.type", merge_mod.GGUF_TYPE_STRING, "adapter"),
+                    ("general.architecture", merge_mod.GGUF_TYPE_STRING, "qwen4moe"),
+                    ("adapter.type", merge_mod.GGUF_TYPE_STRING, "lora"),
+                    ("adapter.lora.alpha", merge_mod.GGUF_TYPE_FLOAT32, 8.0),
+                ],
+                [
+                    ("blk.0.attn_q.weight.lora_a", [64, 4], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(a_vals)),
+                    ("blk.0.attn_q.weight.lora_b", [4, 64], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(b_vals)),
+                ],
+            )
+
+        _write_payload_gguf(a_path, 1)
+        _write_payload_gguf(b_path, 5)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "build-super-lora",
+                "--lora",
+                f"{a_path}@1.0",
+                "--lora",
+                f"{b_path}@0.8",
+                "--method",
+                "orthogonal",
+                "--svd-energy",
+                "0.99",
+                "--out-dtype",
+                "q8_0",
+                "-o",
+                str(out_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        res = json.loads(proc.stdout)
+
+        self.assertEqual(res["command"], "build-super-lora")
+        self.assertEqual(res["input_mode"], "local")
+        self.assertFalse(res["dry_run"])
+        self.assertEqual(res["method"], "orthogonal")
+        self.assertEqual(res["out_dtype"], "q8_0")
+        self.assertEqual(res["output_path"], str(out_path))
+        self.assertEqual(res["env_strata_mix_loras"], f"{out_path}@1.0")
+        self.assertEqual(res["launch_env_str"], f'STRATA_MIX_LORAS="{out_path}@1.0"')
+        self.assertTrue(out_path.is_file())
+        self.assertGreater(res["output_file_size_bytes"], 0)
+        self.assertIsNotNone(res["merge_summary"])
+        self.assertEqual(res["merge_summary"]["method"], "orthogonal")
+        self.assertEqual(res["merge_summary"]["out_dtype"], "q8_0")
+
+        # Verify produced Super-LoRA GGUF is valid and encoded in Q8_0
+        info = tool.inspect_lora(str(out_path))
+        self.assertEqual(info["format"], "gguf")
+        self.assertEqual(info["format_version"], 3)
+        self.assertEqual(info["dtypes"], {"Q8_0": 2})
+
+        # Also verify --method linear maps cleanly to additive engine method
+        out_linear = self.tmp_dir / "out_linear.gguf"
+        res_lin = tool.build_super_lora(
+            loras=[f"{a_path}@1.0", f"{b_path}@0.8"],
+            output_path=str(out_linear),
+            method="linear",
+            svd_energy=0.99,
+            out_dtype="q8_0",
+            dry_run=False,
+        )
+        self.assertEqual(res_lin["method"], "linear")
+        self.assertEqual(res_lin["merge_engine_method"], "additive")
+        self.assertTrue(out_linear.is_file())
+
+        # When mix_lora_merge supports "knots", verify end-to-end default knots build too
+        if "knots" in getattr(merge_mod, "VALID_MERGE_METHODS", ()):
+            out_knots = self.tmp_dir / "out_knots.gguf"
+            res_knots = tool.build_super_lora(
+                loras=[f"{a_path}@1.0", f"{b_path}@0.8"],
+                output_path=str(out_knots),
+                method="knots",
+                svd_energy=0.99,
+                norm_cap_ratio=1.35,
+                sparse_layer_boost=1.15,
+                q8_equalize=True,
+                out_dtype="q8_0",
+                dry_run=False,
+            )
+            self.assertEqual(res_knots["method"], "knots")
+            self.assertEqual(res_knots["merge_engine_method"], "knots")
+            self.assertTrue(out_knots.is_file())
+
+
+    def test_build_super_lora_q8_refine_and_prune_threshold_dry_run_and_live(self) -> None:
+        import mix_lora_merge as merge_mod  # noqa: E402
+
+        # 1) CLI --dry-run --json with explicit --q8-refine-iters 2 --prune-threshold 1e-4
+        proc_dry = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "build-super-lora",
+                "--preset",
+                "all_in_one_super_lora",
+                "--dir",
+                str(self.tmp_dir),
+                "--q8-refine-iters",
+                "2",
+                "--prune-threshold",
+                "1e-4",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_dry.returncode, 0, msg=proc_dry.stderr)
+        dry_data = json.loads(proc_dry.stdout)
+        self.assertEqual(dry_data["q8_refine_iters"], 2)
+        self.assertAlmostEqual(dry_data["prune_threshold"], 1e-4, places=8)
+        for key in (
+            "q8_snr_db",
+            "q8_rel_error",
+            "q8_refined_tensors",
+            "pruned_ranks",
+            "pruned_tensors",
+        ):
+            self.assertIn(key, dry_data["telemetry"])
+
+        # Verify text formatter surfaces new optimization flags and telemetry keys
+        sample_res = dict(dry_data)
+        sample_res["telemetry"] = dict(dry_data["telemetry"])
+        sample_res["telemetry"].update(
+            {
+                "q8_snr_db": 34.56,
+                "q8_rel_error": 0.018712,
+                "q8_refined_tensors": 12,
+                "pruned_ranks": 4,
+                "pruned_tensors": 2,
+            }
+        )
+        rendered = tool.format_build_super_lora_text(sample_res)
+        self.assertIn("q8_refine_iters=2", rendered)
+        self.assertIn("prune_threshold=0.0001", rendered)
+        self.assertIn("q8_snr_db=34.56 dB", rendered)
+        self.assertIn("q8_rel_error=0.018712", rendered)
+        self.assertIn("q8_refined_tensors=12", rendered)
+        self.assertIn("pruned_ranks=4", rendered)
+        self.assertIn("pruned_tensors=2", rendered)
+
+        # 2) Live synthetic build passing --q8-refine-iters 2 --prune-threshold 1e-4 cleanly
+        a_path = self.tmp_dir / "refine_a.gguf"
+        b_path = self.tmp_dir / "refine_b.gguf"
+        out_path = self.tmp_dir / "refine_out.gguf"
+
+        def _write_synth(dest: Path, seed_offset: int) -> None:
+            a_vals = [float(((i + seed_offset) % 19) - 9) * 0.035 for i in range(64 * 4)]
+            b_vals = [float(((i * 5 + seed_offset) % 17) - 8) * 0.035 for i in range(4 * 64)]
+            merge_mod.write_gguf_v3(
+                str(dest),
+                [
+                    ("general.type", merge_mod.GGUF_TYPE_STRING, "adapter"),
+                    ("general.architecture", merge_mod.GGUF_TYPE_STRING, "qwen4moe"),
+                    ("adapter.type", merge_mod.GGUF_TYPE_STRING, "lora"),
+                    ("adapter.lora.alpha", merge_mod.GGUF_TYPE_FLOAT32, 8.0),
+                ],
+                [
+                    ("blk.0.attn_q.weight.lora_a", [64, 4], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(a_vals)),
+                    ("blk.0.attn_q.weight.lora_b", [4, 64], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(b_vals)),
+                ],
+            )
+
+        _write_synth(a_path, 2)
+        _write_synth(b_path, 7)
+
+        proc_live = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "build-super-lora",
+                "--lora",
+                f"{a_path}@1.0",
+                "--lora",
+                f"{b_path}@0.8",
+                "--method",
+                "orthogonal",
+                "--q8-refine-iters",
+                "2",
+                "--prune-threshold",
+                "1e-4",
+                "--out-dtype",
+                "q8_0",
+                "-o",
+                str(out_path),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_live.returncode, 0, msg=proc_live.stderr)
+        live_data = json.loads(proc_live.stdout)
+        self.assertFalse(live_data["dry_run"])
+        self.assertEqual(live_data["q8_refine_iters"], 2)
+        self.assertAlmostEqual(live_data["prune_threshold"], 1e-4, places=8)
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(live_data["merge_summary"]["out_dtype"], "q8_0")
+        for key in (
+            "q8_snr_db",
+            "q8_rel_error",
+            "q8_refined_tensors",
+            "pruned_ranks",
+            "pruned_tensors",
+        ):
+            self.assertIn(key, live_data["telemetry"])
+
+    def test_verify_super_lora_end_to_end_with_and_without_sources(self) -> None:
+        import mix_lora_merge as merge_mod  # noqa: E402
+
+        src_a = self.tmp_dir / "src_japanese.gguf"
+        src_b = self.tmp_dir / "src_coding.gguf"
+        merged_path = self.tmp_dir / "super_lora_q8.gguf"
+
+        # Build two synthetic source LoRAs with both 2D and 3D MoE tensors
+        def _write_2d_3d_source(dest: Path, phase_a: int, phase_b: int) -> None:
+            a2d = [float(((i * 3 + phase_a) % 23) - 11) * 0.025 for i in range(64 * 4)]
+            b2d = [float(((i * 5 + phase_b) % 19) - 9) * 0.025 for i in range(4 * 64)]
+            # 3D MoE tensor: k_in=32, r=2, n_exp=2 (dims=[32, 2, 2] and [2, 32, 2])
+            a3d = [float(((i * 7 + phase_a) % 17) - 8) * 0.02 for i in range(32 * 2 * 2)]
+            b3d = [float(((i * 11 + phase_b) % 13) - 6) * 0.02 for i in range(2 * 32 * 2)]
+            merge_mod.write_gguf_v3(
+                str(dest),
+                [
+                    ("general.type", merge_mod.GGUF_TYPE_STRING, "adapter"),
+                    ("general.architecture", merge_mod.GGUF_TYPE_STRING, "qwen4moe"),
+                    ("adapter.type", merge_mod.GGUF_TYPE_STRING, "lora"),
+                    ("adapter.lora.alpha", merge_mod.GGUF_TYPE_FLOAT32, 8.0),
+                ],
+                [
+                    ("blk.0.attn_q.weight.lora_a", [64, 4], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(a2d)),
+                    ("blk.0.attn_q.weight.lora_b", [4, 64], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(b2d)),
+                    ("blk.1.ffn_down_exps.weight.lora_a", [32, 2, 2], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(a3d)),
+                    ("blk.1.ffn_down_exps.weight.lora_b", [2, 32, 2], merge_mod.GGML_TYPE_F16, merge_mod.f32_to_f16_bytes(b3d)),
+                ],
+            )
+
+        _write_2d_3d_source(src_a, 1, 3)
+        _write_2d_3d_source(src_b, 11, 7)
+
+        # Build synthetic Q8_0 Super-LoRA
+        build_res = tool.build_super_lora(
+            loras=[f"{src_a}@1.0", f"{src_b}@0.8"],
+            output_path=str(merged_path),
+            method="orthogonal",
+            svd_energy=0.99,
+            q8_refine_iters=2,
+            prune_threshold=1e-4,
+            out_dtype="q8_0",
+            dry_run=False,
+        )
+        self.assertTrue(merged_path.is_file())
+        self.assertEqual(build_res["out_dtype"], "q8_0")
+
+        # 1) CLI verify-super-lora WITHOUT --sources (--json)
+        proc_no_src = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "verify-super-lora",
+                str(merged_path),
+                "--os-profile",
+                "ubuntu_2404_display",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_no_src.returncode, 0, msg=proc_no_src.stderr)
+        cert_no_src = json.loads(proc_no_src.stdout)
+        self.assertEqual(cert_no_src["command"], "verify-super-lora")
+        self.assertEqual(cert_no_src["status"], "PASS")
+        self.assertEqual(cert_no_src["exit_code"], 0)
+        fi = cert_no_src["checks"]["format_integrity"]
+        self.assertEqual(fi["status"], "PASS")
+        self.assertEqual(fi["nan_count"], 0)
+        self.assertEqual(fi["inf_count"], 0)
+        self.assertEqual(fi["active_2d_pairs"], 1)
+        self.assertEqual(fi["active_3d_moe_pairs"], 1)
+        self.assertEqual(fi["zero_norm_tensors"], [])
+        self.assertEqual(fi["dtypes"], {"Q8_0": 4})
+        vr = cert_no_src["checks"]["vram_headroom"]
+        self.assertEqual(vr["status"], "PASS")
+        self.assertEqual(vr["os_safe_cap_mib"], 15360)
+        self.assertEqual(vr["safety_margin_mib"], 512)
+        self.assertTrue(vr["fits_with_margin"])
+        self.assertGreater(vr["headroom_mib"], 0.0)
+        pn = cert_no_src["checks"]["per_layer_norms"]
+        self.assertEqual(pn["status"], "PASS")
+        self.assertEqual(pn["norm_spikes"], [])
+        self.assertIn("blk.0", pn["per_layer_norms"])
+        self.assertIn("blk.1", pn["per_layer_norms"])
+        self.assertEqual(cert_no_src["checks"]["source_retention"]["status"], "SKIPPED")
+
+        # 2) CLI verify-super-lora WITH repeatable --sources (--json)
+        proc_with_src = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "verify-super-lora",
+                str(merged_path),
+                "--sources",
+                f"{src_a}@1.0",
+                "--sources",
+                f"{src_b}@0.8",
+                "--os-profile",
+                "windows_11_wddm",
+                "--max-norm-spike",
+                "50.0",
+                "--min-snr-db",
+                "20.0",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_with_src.returncode, 0, msg=proc_with_src.stderr)
+        cert_with_src = json.loads(proc_with_src.stdout)
+        self.assertEqual(cert_with_src["status"], "PASS")
+        self.assertEqual(cert_with_src["checks"]["vram_headroom"]["os_safe_cap_mib"], 14848)
+        sr = cert_with_src["checks"]["source_retention"]
+        self.assertEqual(sr["status"], "PASS")
+        self.assertEqual(sr["source_count"], 2)
+        for item in sr["sources"]:
+            self.assertEqual(item["status"], "PASS")
+            self.assertEqual(item["overlap_pair_count"], 2)
+            self.assertGreater(item["global_cosine_retention"], 0.15)
+            self.assertLessEqual(item["global_cosine_retention"], 1.0)
+
+        # 3) CLI text output check
+        proc_txt = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "verify-super-lora",
+                str(merged_path),
+                "--sources",
+                f"{src_a}@1.0",
+                "--os-profile",
+                "ubuntu_2404_headless",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_txt.returncode, 0, msg=proc_txt.stderr)
+        self.assertIn("Super-LoRA Quality Certificate [PASS]", proc_txt.stdout)
+        self.assertIn("Overall Verdict: PASS", proc_txt.stdout)
+        self.assertIn("2D=1, 3D-MoE=1", proc_txt.stdout)
+
+        # 4) Norm spike failure gate returns exit code 1 and status == "FAIL"
+        proc_spike = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "verify-super-lora",
+                str(merged_path),
+                "--max-norm-spike",
+                "0.0001",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_spike.returncode, 1)
+        cert_spike = json.loads(proc_spike.stdout)
+        self.assertEqual(cert_spike["status"], "FAIL")
+        self.assertEqual(cert_spike["checks"]["per_layer_norms"]["status"], "FAIL")
+        self.assertGreater(len(cert_spike["checks"]["per_layer_norms"]["norm_spikes"]), 0)
+
+        # 5) NaN integrity failure gate returns exit code 1 and status == "FAIL"
+        nan_gguf = self.tmp_dir / "nan_lora.gguf"
+        nan_a = [float("nan")] + [0.01] * (32 * 2 - 1)
+        ok_b = [0.01] * (2 * 32)
+        merge_mod.write_gguf_v3(
+            str(nan_gguf),
+            [
+                ("general.type", merge_mod.GGUF_TYPE_STRING, "adapter"),
+                ("general.architecture", merge_mod.GGUF_TYPE_STRING, "qwen4moe"),
+                ("adapter.type", merge_mod.GGUF_TYPE_STRING, "lora"),
+                ("adapter.lora.alpha", merge_mod.GGUF_TYPE_FLOAT32, 4.0),
+            ],
+            [
+                ("blk.0.attn_q.weight.lora_a", [32, 2], merge_mod.GGML_TYPE_F32, struct.pack(f"<{len(nan_a)}f", *nan_a)),
+                ("blk.0.attn_q.weight.lora_b", [2, 32], merge_mod.GGML_TYPE_F32, struct.pack(f"<{len(ok_b)}f", *ok_b)),
+            ],
+        )
+        cert_nan = tool.verify_super_lora(str(nan_gguf))
+        self.assertEqual(cert_nan["status"], "FAIL")
+        self.assertEqual(cert_nan["exit_code"], 1)
+        self.assertEqual(cert_nan["checks"]["format_integrity"]["nan_count"], 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,173 @@ DEFAULT_SWEEP_GRID: Tuple[float, ...] = (0.0, 0.5, 1.0)
 DEFAULT_MAX_SWEEP_COMBINATIONS = 512
 # Q8_0 block storage ratio vs FP16: 34 bytes per 32-element block vs 64 bytes in FP16.
 Q8_0_VRAM_RATIO = 34.0 / 64.0  # 0.53125
+Q8_0_VRAM_SAVINGS_RATIO = 1.0 - Q8_0_VRAM_RATIO  # 30 / 64 = 0.46875
+Q8_0_VRAM_SAVINGS_PCT = round(Q8_0_VRAM_SAVINGS_RATIO * 100.0, 2)  # 46.88
+MIX_LORA_BATCH_MAX_SLOTS = 16
+DEFAULT_SUPER_LORA_FILENAME = "Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf"
+SUPER_LORA_PRESET_NAME = "all_in_one_super_lora"
+SUPER_LORA_MERGED_CASE_NAME = "all_in_one_super_lora_merged_q8_0"
+SUPER_LORA_BUILD_COMMAND = (
+    "python3 scripts/mix_lora_tool.py build-super-lora "
+    "--preset all_in_one_super_lora --method orthogonal --svd-energy 0.99 --out-dtype q8_0"
+)
+DEFAULT_SUPER_LORA_AUTOTUNE_OUT_DIR = "./loras/super_tune"
+
+# Curated Super-LoRA auto-tune candidates benchmarked head-to-head against the
+# unmerged 9-LoRA all_in_one_super_lora stack on RX 7800 XT.
+SUPER_LORA_AUTOTUNE_CANDIDATES: Dict[str, Dict[str, object]] = {
+    "knots_balanced_q8": {
+        "name": "knots_balanced_q8",
+        "method": "knots",
+        "norm_cap_ratio": 1.35,
+        "sparse_layer_boost": 1.15,
+        "svd_energy": 0.99,
+        "rank_budget_mib": None,
+        "out_dtype": "q8_0",
+        "q8_equalize": True,
+        "estimated_vram_mib": round(394.22 * Q8_0_VRAM_RATIO, 2),
+        "description": (
+            "KnOTS balanced Q8_0 Super-LoRA (norm_cap=1.35, sparse_boost=1.15, "
+            "svd_energy=0.99, q8_equalize=True)"
+        ),
+    },
+    "knots_compact_160m_q8": {
+        "name": "knots_compact_160m_q8",
+        "method": "knots",
+        "norm_cap_ratio": 1.20,
+        "sparse_layer_boost": 1.20,
+        "svd_energy": None,
+        "rank_budget_mib": 160.0,
+        "out_dtype": "q8_0",
+        "q8_equalize": True,
+        "estimated_vram_mib": 160.0,
+        "description": (
+            "KnOTS compact 160 MiB Q8_0 Super-LoRA (norm_cap=1.20, "
+            "sparse_boost=1.20, rank_budget=160.0 MiB, q8_equalize=True)"
+        ),
+    },
+    "orthogonal_q8": {
+        "name": "orthogonal_q8",
+        "method": "orthogonal",
+        "norm_cap_ratio": 1.35,
+        "sparse_layer_boost": 1.10,
+        "svd_energy": 0.99,
+        "rank_budget_mib": None,
+        "out_dtype": "q8_0",
+        "q8_equalize": True,
+        "estimated_vram_mib": round(394.22 * Q8_0_VRAM_RATIO, 2),
+        "description": (
+            "Orthogonal SVD Q8_0 Super-LoRA (norm_cap=1.35, sparse_boost=1.10, "
+            "svd_energy=0.99, q8_equalize=True)"
+        ),
+    },
+    "ties_q8": {
+        "name": "ties_q8",
+        "method": "ties",
+        "norm_cap_ratio": 1.35,
+        "sparse_layer_boost": 1.0,
+        "svd_energy": 0.99,
+        "rank_budget_mib": None,
+        "out_dtype": "q8_0",
+        "q8_equalize": True,
+        "estimated_vram_mib": round(394.22 * Q8_0_VRAM_RATIO, 2),
+        "description": (
+            "TIES Q8_0 Super-LoRA (norm_cap=1.35, sparse_boost=1.0, "
+            "svd_energy=0.99, q8_equalize=True)"
+        ),
+    },
+}
+
+# Verified HuggingFace published metrics for the Qwen4-35B-A3B Uncensored LoRA lineup.
+UNCENSORED_BENCHMARK_REFERENCE: Dict[str, Dict[str, object]] = {
+    "heretic_v3": {
+        "display_name": "Heretic v3",
+        "release_date": "2026-12-12",
+        "status": "flagship",
+        "refusals": "2/208",
+        "refusals_count": 2,
+        "refusals_total": 208,
+        "mmlu_delta_pt": -0.07,
+        "mmlu_delta_vs_heretic_v2_pt": 0.96,
+        "kl_divergence": (0.0465, 0.0560),
+        "kl_min": 0.0465,
+        "kl_max": 0.0560,
+        "routed_experts_touched": 0,
+        "fp16_vram_mib": 190.4,
+        "q8_0_vram_mib": round(190.4 * Q8_0_VRAM_RATIO, 2),
+        "q8_0_savings_mib": round(190.4 * Q8_0_VRAM_SAVINGS_RATIO, 2),
+        "q8_0_savings_pct": Q8_0_VRAM_SAVINGS_PCT,
+        "mtp_bit_identical": True,
+        "fused_batch_2d_q8_0_eligible": True,
+        "notes": (
+            "Flagship uncensoring LoRA (2026-12-12): 2/208 refusals, -0.07pt MMLU "
+            "(+0.96pt vs Heretic v2), KL 0.0465/0.0560, 0 routed experts touched, "
+            "MTP bit-identical, 100% eligible for Fused Batch 2D Q8_0 LoRA GEMV."
+        ),
+    },
+    "heretic_v2": {
+        "display_name": "Heretic v2",
+        "status": "superseded",
+        "superseded_by": "heretic_v3",
+        "refusals": "17/208",
+        "refusals_count": 17,
+        "refusals_total": 208,
+        "mmlu_delta_pt": -1.03,
+        "fp16_vram_mib": 240.0,
+        "q8_0_vram_mib": round(240.0 * Q8_0_VRAM_RATIO, 2),
+        "q8_0_savings_mib": round(240.0 * Q8_0_VRAM_SAVINGS_RATIO, 2),
+        "q8_0_savings_pct": Q8_0_VRAM_SAVINGS_PCT,
+        "notes": (
+            "Legacy Heretic-v2 bundle: 17/208 refusals, -1.03pt MMLU vs orig; "
+            "superseded by Heretic v3 + japanese_fix_lite."
+        ),
+    },
+    "cyber": {
+        "display_name": "Cyber",
+        "status": "coding_preserving",
+        "fp16_vram_mib": 70.94,
+        "q8_0_vram_mib": round(70.94 * Q8_0_VRAM_RATIO, 2),
+        "q8_0_savings_mib": round(70.94 * Q8_0_VRAM_SAVINGS_RATIO, 2),
+        "q8_0_savings_pct": Q8_0_VRAM_SAVINGS_PCT,
+        "coding_pc_orthogonalized": True,
+        "method": "coding-PC orthogonalized",
+        "notes": "Coding-preserving uncensoring LoRA (coding-PC orthogonalized).",
+    },
+    "atomic_chat_repair": {
+        "display_name": "AtomicChat + Repair",
+        "status": "compact_repair_pair",
+        "refusals": "0/20",
+        "refusals_count": 0,
+        "refusals_total": 20,
+        "token_delta_pct": -19.1,
+        "time_delta_pct": -17.1,
+        "accuracy_before_pct": 84.38,
+        "accuracy_after_pct": 86.13,
+        "accuracy_delta_pt": round(86.13 - 84.38, 2),
+        "notes": (
+            "AtomicChat Uncensored + Repair pair: 0/20 refusals, -19.1% tokens, "
+            "-17.1% time, 84.38% -> 86.13% accuracy."
+        ),
+    },
+}
+
+# Uncensored adapter filename matchers for double-uncensoring conflict detection.
+# Companion repair-only adapters (e.g. AtomicChat-Repair) are intentionally excluded.
+_UNCENSORED_ADAPTER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("heretic_v3", re.compile(r"heretic[-_]?v3", re.IGNORECASE)),
+    ("heretic_v2", re.compile(r"heretic[-_]?v2", re.IGNORECASE)),
+    ("cyber_uncensored", re.compile(r"cyber[-_]?(?:uncensored[-_]?)?lora|cyber[-_]?uncensored", re.IGNORECASE)),
+    ("atomic_uncensored", re.compile(r"atomic(?:chat)?[-_]?uncensored", re.IGNORECASE)),
+    (
+        "open_uncensored_r2",
+        re.compile(
+            r"(?:open[-_]?uncensored|zeroww.*uncensored|uncensored[-_]?lora|uncensored[-_]?r2)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("heretic_generic", re.compile(r"heretic", re.IGNORECASE)),
+)
+_REPAIR_ONLY_RE = re.compile(r"repair", re.IGNORECASE)
 
 # Built-in +α multi-LoRA stacking benchmark suite profiles for RX 7800 XT strata-mix.
 # Each adapter entry is (filename, scale, estimated_vram_mib).
@@ -82,6 +249,94 @@ STACK_BENCH_PROFILES: Dict[str, Dict[str, object]] = {
             ("qwen4_stem_rft_v4.gguf", 0.5, 1.0),
             ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
         ),
+    },
+    "ja_heretic_v3_omp_antislop": {
+        "description": (
+            "Flagship Uncensored stack: Japanese-Fix Lite + Heretic v3 (0 routed experts, "
+            "MTP bit-identical) + omp-v3 + AntiSlop v2 + STEM RFT v4 + CoT-Compress "
+            "(299.4 MiB FP16 / 159.06 MiB Q8_0, -46.88%)"
+        ),
+        "adapters": (
+            ("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0, 190.4),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+            ("Qwen4-35B-A3B-AntiSlop-v2.gguf", 0.8, 26.0),
+            ("qwen4_stem_rft_v4.gguf", 0.5, 1.0),
+            ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
+        ),
+        "settings": {
+            "uncensored_preset": True,
+            "uncensored_ref": "heretic_v3",
+            "fused_batch_2d_q8_0_eligible": True,
+        },
+    },
+    "all_in_one_super_lora": {
+        "description": (
+            "Flagship 9-LoRA All-In-One Super-LoRA stack: Japanese-Fix Lite + Heretic v3 "
+            "(single Uncensored pillar, zero double-uncensoring conflict) + AtomicChat Repair "
+            "+ omp-v3 + AntiSlop v2 + Swiftfly 2.0 + Pi-Coding + STEM RFT v4 + CoT-Compress "
+            "(394.22 MiB FP16 raw sum / 209.43 MiB Native Q8_0 unmerged; "
+            "recommended: build-super-lora --method orthogonal --svd-energy 0.99 --out-dtype q8_0)"
+        ),
+        "adapters": (
+            ("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0, 190.4),
+            ("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 1.0, 3.82),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+            ("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0, 26.0),
+            ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.6, 43.0),
+            ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5, 48.0),
+            ("qwen4_stem_rft_v4.gguf", 0.5, 1.0),
+            ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
+        ),
+        "settings": {
+            "flagship_super_lora": True,
+            "uncensored_preset": True,
+            "uncensored_ref": "heretic_v3",
+            "uncensored_pillar": "heretic_v3",
+            "adapter_count": 9,
+            "raw_fp16_vram_mib": 394.22,
+            "unmerged_q8_0_vram_mib": 209.43,
+            "recommended_merge_method": "orthogonal",
+            "recommended_svd_energy": 0.99,
+            "recommended_out_dtype": "q8_0",
+            "batch_max_slots": MIX_LORA_BATCH_MAX_SLOTS,
+            "fused_batch_2d_q8_0_eligible": True,
+        },
+    },
+    "ja_cyber_coding_uncensored": {
+        "description": (
+            "Coding-preserving Uncensored stack: Japanese-Fix Lite + Cyber (coding-PC orthogonalized) "
+            "+ Pi-Coding + CoT-Compress (152.94 MiB FP16 / 81.25 MiB Q8_0, -46.88%)"
+        ),
+        "adapters": (
+            ("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("Qwen4-35B-A3B-Cyber-LoRA.gguf", 0.8, 70.94),
+            ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5, 48.0),
+            ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
+        ),
+        "settings": {
+            "uncensored_preset": True,
+            "uncensored_ref": "cyber",
+            "coding_pc_orthogonalized": True,
+        },
+    },
+    "ja_atomic_uncensored_repair": {
+        "description": (
+            "AtomicChat Uncensored + Repair stack: Japanese-Fix Lite + AtomicChat Uncensored "
+            "+ AtomicChat Repair + omp-v3 + AntiSlop v2 (212.14 MiB FP16 / 112.70 MiB Q8_0, -46.88%)"
+        ),
+        "adapters": (
+            ("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 0.9, 102.32),
+            ("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 1.0, 3.82),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+            ("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0, 26.0),
+        ),
+        "settings": {
+            "uncensored_preset": True,
+            "uncensored_ref": "atomic_chat_repair",
+        },
     },
     "ja_fix_omp_swiftfly_stem": {
         "description": "Japanese-Fix + omp-v3 + Swiftfly 2.0 + STEM RFT v4 + CoT-Compress stack",
@@ -249,6 +504,8 @@ class StackInterferenceReport:
     token_reduction_pct: Optional[float] = None
     pp_tok_s_overhead_pct: Optional[float] = None
     tg_tok_s_overhead_pct: Optional[float] = None
+    double_uncensoring_flagged: bool = False
+    uncensoring_adapters: Tuple[str, ...] = ()
     status: str = "N/A"
     warnings: Tuple[str, ...] = ()
 
@@ -268,6 +525,7 @@ class BenchCaseResult:
     logits_comparison: Optional[LogitsComparison] = None
     deltas_vs_base: Dict[str, Optional[float]] = field(default_factory=dict)
     interference: Optional[StackInterferenceReport] = None
+    vram_fp16_vs_q8_0: Dict[str, object] = field(default_factory=dict)
     profile_settings: Dict[str, object] = field(default_factory=dict)
     error: Optional[str] = None
 
@@ -412,6 +670,80 @@ def build_case_list(
             raise ValueError(f"Duplicate benchmark case name: {parsed.name!r}")
         seen.add(parsed.name)
         cases.append(parsed)
+    return cases
+
+
+def build_super_lora_merged_case(
+    super_lora_path: Optional[str] = None,
+    *,
+    lora_dir: str = DEFAULT_LORA_DIR,
+    case_name: str = SUPER_LORA_MERGED_CASE_NAME,
+    scale: float = 1.0,
+    vram_mib: Optional[float] = None,
+) -> BenchCase:
+    """Build a single-file merged Native Q8_0 Super-LoRA ``BenchCase`` for head-to-head comparison."""
+    base_dir = Path(lora_dir) if lora_dir else Path(DEFAULT_LORA_DIR)
+    raw_path = (super_lora_path or "").strip()
+    if not raw_path or raw_path.lower() == "auto":
+        resolved_path = str(base_dir / DEFAULT_SUPER_LORA_FILENAME)
+    else:
+        resolved_path = raw_path
+
+    if vram_mib is not None:
+        resolved_vram = float(vram_mib)
+        if not math.isfinite(resolved_vram) or resolved_vram < 0.0:
+            raise ValueError(f"vram_mib must be finite and >= 0.0, got {vram_mib!r}")
+    elif os.path.isfile(resolved_path):
+        resolved_vram = round(os.path.getsize(resolved_path) / (1024.0 * 1024.0), 2)
+    else:
+        # Conservative Native Q8_0 upper-bound from 394.22 MiB FP16 raw sum (34/64 = 209.43 MiB).
+        resolved_vram = round(394.22 * Q8_0_VRAM_RATIO, 2)
+
+    return BenchCase(
+        name=case_name,
+        loras=(
+            LoraAdapterSpec(
+                path=resolved_path,
+                scale=float(scale),
+                vram_mib=resolved_vram,
+            ),
+        ),
+        profile_settings=(
+            ("flagship_super_lora", True),
+            ("super_lora_merged", True),
+            ("merged_from_preset", SUPER_LORA_PRESET_NAME),
+            ("source_adapter_count", 9),
+            ("merge_method", "orthogonal"),
+            ("svd_energy", 0.99),
+            ("quantization", "Q8_0"),
+            ("uncensored_preset", True),
+            ("uncensored_ref", "heretic_v3"),
+            ("uncensored_pillar", "heretic_v3"),
+            ("zero_multi_adapter_launch_overhead", True),
+        ),
+    )
+
+
+def build_super_lora_comparison_cases(
+    super_lora_path: Optional[str] = None,
+    *,
+    lora_dir: str = DEFAULT_LORA_DIR,
+    super_lora_vram_mib: Optional[float] = None,
+    super_lora_scale: float = 1.0,
+    include_base: bool = True,
+) -> List[BenchCase]:
+    """Build ordered comparison cases: ``base``, unmerged 9-LoRA ``all_in_one_super_lora``, and merged 1-file Q8_0."""
+    cases = build_cases_from_stack_profiles([SUPER_LORA_PRESET_NAME], lora_dir=lora_dir)
+    if not include_base:
+        cases = [c for c in cases if c.name != "base"]
+    cases.append(
+        build_super_lora_merged_case(
+            super_lora_path,
+            lora_dir=lora_dir,
+            scale=super_lora_scale,
+            vram_mib=super_lora_vram_mib,
+        )
+    )
     return cases
 
 
@@ -738,6 +1070,110 @@ def compute_deltas_vs_base(
     }
 
 
+def compute_fp16_vs_q8_0_vram(
+    vram_mib: float,
+    *,
+    q8_active: bool = False,
+) -> Dict[str, object]:
+    """Compute exact FP16 vs Native Q8_0 VRAM using the 34/64 block-size ratio (46.88% savings).
+
+    When ``q8_active`` is True, ``vram_mib`` is treated as already-quantized Q8_0 MiB
+    and converted back to its FP16 equivalent via ``vram_mib / (34 / 64)``.
+    """
+    val = float(vram_mib)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"VRAM MiB must be finite and >= 0.0, got {vram_mib!r}")
+    if val == 0.0:
+        return {
+            "fp16_vram_mib": 0.0,
+            "q8_0_vram_mib": 0.0,
+            "savings_mib": 0.0,
+            "savings_pct": 0.0,
+            "q8_0_ratio": Q8_0_VRAM_RATIO,
+            "q8_active": q8_active,
+        }
+    if q8_active:
+        q8_mib = val
+        fp16_mib = val / Q8_0_VRAM_RATIO
+    else:
+        fp16_mib = val
+        q8_mib = val * Q8_0_VRAM_RATIO
+    savings_mib = fp16_mib - q8_mib
+    savings_pct = (savings_mib / fp16_mib) * 100.0
+    return {
+        "fp16_vram_mib": round(fp16_mib, 2),
+        "q8_0_vram_mib": round(q8_mib, 2),
+        "savings_mib": round(savings_mib, 2),
+        "savings_pct": round(savings_pct, 2),
+        "q8_0_ratio": Q8_0_VRAM_RATIO,
+        "q8_active": q8_active,
+    }
+
+
+def classify_uncensored_adapter(path: str) -> Optional[str]:
+    """Classify a LoRA path as an uncensoring adapter tag, or ``None`` if not uncensoring.
+
+    Companion repair-only adapters (e.g. ``AtomicChat-Repair``) return ``None`` so they
+    are not flagged as conflicting when paired with ``AtomicChat-Uncensored``.
+    """
+    basename = os.path.basename(str(path or "")).strip()
+    if not basename:
+        return None
+    if _REPAIR_ONLY_RE.search(basename):
+        return None
+    for tag, pattern in _UNCENSORED_ADAPTER_PATTERNS:
+        if pattern.search(basename):
+            return tag
+    return None
+
+
+def detect_double_uncensoring_conflicts(loras: Sequence[object]) -> Dict[str, object]:
+    """Detect when 2+ active (scale > 0) uncensoring LoRAs are stacked simultaneously."""
+    matches: List[Tuple[str, str]] = []
+    for item in loras or ():
+        path = ""
+        scale = 1.0
+        if isinstance(item, LoraAdapterSpec):
+            path = item.path
+            scale = float(item.scale)
+        elif isinstance(item, Mapping):
+            path = str(item.get("path", ""))
+            raw_scale = item.get("scale", 1.0)
+            scale = float(raw_scale) if raw_scale is not None else 1.0  # type: ignore[arg-type]
+        elif isinstance(item, str):
+            path = item
+        if scale <= 0.0:
+            continue
+        tag = classify_uncensored_adapter(path)
+        if tag is not None:
+            matches.append((os.path.basename(path), tag))
+
+    conflict = len(matches) >= 2
+    warning: Optional[str] = None
+    if conflict:
+        names = ", ".join(m[0] for m in matches)
+        warning = (
+            f"Double-uncensoring conflict: {len(matches)} uncensoring adapters active "
+            f"simultaneously ({names}). Keep a single uncensoring LoRA "
+            f"(recommended: Heretic v3 + japanese_fix_lite)."
+        )
+    return {
+        "conflict": conflict,
+        "uncensoring_adapters": tuple(m[0] for m in matches),
+        "uncensoring_tags": tuple(m[1] for m in matches),
+        "warning": warning,
+    }
+
+
+def _extract_case_loras(entry: object) -> Sequence[object]:
+    if isinstance(entry, BenchCaseResult):
+        return entry.loras
+    if isinstance(entry, Mapping):
+        raw = entry.get("loras") or []
+        return raw if isinstance(raw, Sequence) else ()
+    return ()
+
+
 def _extract_case_fields(
     entry: object,
 ) -> Tuple[str, int, Dict[str, object], Optional[Dict[str, object]]]:
@@ -828,11 +1264,17 @@ def evaluate_stack_interference(
     if base_tg is not None and cand_tg is not None and base_tg > 0.0:
         tg_overhead_pct = round(((base_tg - cand_tg) / base_tg) * 100.0, 2)
 
+    uncensored_check = detect_double_uncensoring_conflicts(_extract_case_loras(cand))
+    double_uncensoring_flagged = bool(uncensored_check["conflict"])
+    uncensoring_adapters: Tuple[str, ...] = tuple(uncensored_check["uncensoring_adapters"])  # type: ignore[arg-type]
+
     warnings: List[str] = []
     if kld_drift_flagged and kld is not None:
         warnings.append(
             f"Excessive ΔKLD drift: {kld:.6f} nats > threshold {kld_warn_threshold:.4f} nats"
         )
+    if double_uncensoring_flagged and uncensored_check["warning"]:
+        warnings.append(str(uncensored_check["warning"]))
 
     if warnings:
         status = "WARN"
@@ -859,6 +1301,8 @@ def evaluate_stack_interference(
         token_reduction_pct=token_reduction_pct,
         pp_tok_s_overhead_pct=pp_overhead_pct,
         tg_tok_s_overhead_pct=tg_overhead_pct,
+        double_uncensoring_flagged=double_uncensoring_flagged,
+        uncensoring_adapters=uncensoring_adapters,
         status=status,
         warnings=tuple(warnings),
     )
@@ -1429,6 +1873,22 @@ def render_compounding_report(
     if pareto_dict is not None:
         lines.extend(_render_pareto_section_lines(pareto_dict))
 
+    super_lora_comp = report.get("super_lora_comparison")
+    if not isinstance(super_lora_comp, Mapping):
+        super_lora_comp = compare_super_lora_vs_unmerged(report)
+    if isinstance(super_lora_comp, Mapping):
+        lines.extend(_render_super_lora_comparison_lines(super_lora_comp))
+
+    has_uncensored_preset = any(
+        isinstance(entry, Mapping)
+        and isinstance(entry.get("profile_settings"), Mapping)
+        and entry["profile_settings"].get("uncensored_preset")
+        for entry in cases
+    )
+    if has_uncensored_preset:
+        lines.append("")
+        lines.append(render_uncensored_reference_markdown().rstrip())
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1479,6 +1939,880 @@ def _render_pareto_section_lines(pareto_dict: Mapping[str, object]) -> List[str]
             )
 
     return lines
+
+
+def compare_super_lora_vs_unmerged(
+    report: Mapping[str, object],
+    *,
+    unmerged_case_name: str = SUPER_LORA_PRESET_NAME,
+    merged_case_name: str = SUPER_LORA_MERGED_CASE_NAME,
+) -> Optional[Dict[str, object]]:
+    """Compare the unmerged 9-LoRA ``all_in_one_super_lora`` stack vs a merged 1-file Q8_0 Super-LoRA."""
+    cases = report.get("cases")
+    if not isinstance(cases, Sequence):
+        return None
+    by_name: Dict[str, Mapping[str, object]] = {}
+    for entry in cases:
+        if isinstance(entry, Mapping) and entry.get("name"):
+            by_name[str(entry["name"])] = entry
+    unmerged = by_name.get(unmerged_case_name)
+    merged = by_name.get(merged_case_name)
+    if unmerged is None or merged is None:
+        return None
+
+    def _get_lora_vram(entry: Mapping[str, object]) -> Optional[float]:
+        metrics = entry.get("metrics")
+        if isinstance(metrics, Mapping) and metrics.get("lora_vram_mib") is not None:
+            return float(metrics["lora_vram_mib"])  # type: ignore[arg-type]
+        budget = entry.get("budget")
+        if isinstance(budget, Mapping) and budget.get("lora_vram_mib") is not None:
+            return float(budget["lora_vram_mib"])  # type: ignore[arg-type]
+        return None
+
+    def _get_peak_vram(entry: Mapping[str, object]) -> Optional[float]:
+        metrics = entry.get("metrics")
+        if isinstance(metrics, Mapping) and metrics.get("peak_vram_mib") is not None:
+            return float(metrics["peak_vram_mib"])  # type: ignore[arg-type]
+        budget = entry.get("budget")
+        if isinstance(budget, Mapping) and budget.get("estimated_peak_mib") is not None:
+            return float(budget["estimated_peak_mib"])  # type: ignore[arg-type]
+        return None
+
+    def _get_metric(entry: Mapping[str, object], key: str) -> Optional[float]:
+        metrics = entry.get("metrics")
+        if isinstance(metrics, Mapping) and metrics.get(key) is not None:
+            return float(metrics[key])  # type: ignore[arg-type]
+        return None
+
+    def _get_kld(entry: Mapping[str, object]) -> Optional[float]:
+        lc = entry.get("logits_comparison")
+        if isinstance(lc, Mapping) and lc.get("kld") is not None:
+            return float(lc["kld"])  # type: ignore[arg-type]
+        return None
+
+    unmerged_loras = unmerged.get("loras") or []
+    merged_loras = merged.get("loras") or []
+    unmerged_cnt = len(unmerged_loras) if isinstance(unmerged_loras, Sequence) else 0
+    merged_cnt = len(merged_loras) if isinstance(merged_loras, Sequence) else 0
+
+    u_lora_vram = _get_lora_vram(unmerged)
+    m_lora_vram = _get_lora_vram(merged)
+    lora_vram_delta = (
+        round(m_lora_vram - u_lora_vram, 2)
+        if (u_lora_vram is not None and m_lora_vram is not None)
+        else None
+    )
+    lora_vram_savings_pct = (
+        round(((u_lora_vram - m_lora_vram) / u_lora_vram) * 100.0, 2)
+        if (u_lora_vram is not None and m_lora_vram is not None and u_lora_vram > 0.0)
+        else None
+    )
+
+    u_peak = _get_peak_vram(unmerged)
+    m_peak = _get_peak_vram(merged)
+    peak_delta = round(m_peak - u_peak, 2) if (u_peak is not None and m_peak is not None) else None
+
+    u_pp = _get_metric(unmerged, "pp_tok_s")
+    m_pp = _get_metric(merged, "pp_tok_s")
+    pp_speedup_pct = _pct_delta(u_pp, m_pp)
+
+    u_tg = _get_metric(unmerged, "tg_tok_s")
+    m_tg = _get_metric(merged, "tg_tok_s")
+    tg_speedup_pct = _pct_delta(u_tg, m_tg)
+
+    u_kld = _get_kld(unmerged)
+    m_kld = _get_kld(merged)
+    kld_delta = round(m_kld - u_kld, 6) if (u_kld is not None and m_kld is not None) else None
+
+    u_inf = unmerged.get("interference") if isinstance(unmerged.get("interference"), Mapping) else {}
+    m_inf = merged.get("interference") if isinstance(merged.get("interference"), Mapping) else {}
+    double_uncensored = bool(u_inf.get("double_uncensoring_flagged")) or bool(
+        m_inf.get("double_uncensoring_flagged")
+    )
+
+    return {
+        "unmerged_case": unmerged_case_name,
+        "merged_case": merged_case_name,
+        "unmerged_adapter_count": unmerged_cnt,
+        "merged_adapter_count": merged_cnt,
+        "adapter_slot_reduction": max(0, unmerged_cnt - merged_cnt),
+        "batch_max_slots": MIX_LORA_BATCH_MAX_SLOTS,
+        "unmerged_lora_vram_mib": u_lora_vram,
+        "merged_lora_vram_mib": m_lora_vram,
+        "lora_vram_delta_mib": lora_vram_delta,
+        "lora_vram_savings_pct": lora_vram_savings_pct,
+        "unmerged_peak_vram_mib": u_peak,
+        "merged_peak_vram_mib": m_peak,
+        "peak_vram_delta_mib": peak_delta,
+        "unmerged_pp_tok_s": u_pp,
+        "merged_pp_tok_s": m_pp,
+        "pp_speedup_pct": pp_speedup_pct,
+        "unmerged_tg_tok_s": u_tg,
+        "merged_tg_tok_s": m_tg,
+        "tg_speedup_pct": tg_speedup_pct,
+        "unmerged_kld": u_kld,
+        "merged_kld": m_kld,
+        "kld_delta": kld_delta,
+        "double_uncensoring_flagged": double_uncensored,
+        "uncensored_pillar": "heretic_v3",
+        "build_command": SUPER_LORA_BUILD_COMMAND,
+    }
+
+
+def _render_super_lora_comparison_lines(comp: Mapping[str, object]) -> List[str]:
+    def _fmt_opt(val: object, decimals: int = 2, suffix: str = "") -> str:
+        if val is None:
+            return "-"
+        return f"{float(val):.{decimals}f}{suffix}"  # type: ignore[arg-type]
+
+    def _fmt_signed(val: object, decimals: int = 2, suffix: str = "") -> str:
+        if val is None:
+            return "-"
+        return f"{float(val):+.{decimals}f}{suffix}"  # type: ignore[arg-type]
+
+    lines: List[str] = [
+        "",
+        "## All-In-One Super-LoRA Comparison (Unmerged 9-LoRA Stack vs Merged 1-File Q8_0)",
+        "",
+        (
+            f"- **Flagship Build Workflow**: `{comp.get('build_command', SUPER_LORA_BUILD_COMMAND)}`"
+        ),
+        (
+            f"- **Uncensored Pillar**: `{comp.get('uncensored_pillar', 'heretic_v3')}` "
+            f"(double-uncensoring conflict: `{comp.get('double_uncensoring_flagged', False)}`, "
+            f"live stacking `kMixLoraBatchMaxSlots={comp.get('batch_max_slots', MIX_LORA_BATCH_MAX_SLOTS)}`)"
+        ),
+        "",
+        "| Metric | Unmerged 9-LoRA Stack | Merged 1-File Super-LoRA (Q8_0) | Delta (Merged vs Unmerged) |",
+        "|---|---:|---:|---:|",
+        (
+            f"| Active Adapter Slots | {comp.get('unmerged_adapter_count')} | "
+            f"{comp.get('merged_adapter_count')} | "
+            f"-{comp.get('adapter_slot_reduction')} slots (zero multi-adapter launch overhead) |"
+        ),
+        (
+            f"| LoRA VRAM (MiB) | {_fmt_opt(comp.get('unmerged_lora_vram_mib'), 2)} | "
+            f"{_fmt_opt(comp.get('merged_lora_vram_mib'), 2)} | "
+            f"{_fmt_signed(comp.get('lora_vram_delta_mib'), 2, ' MiB')} "
+            f"({_fmt_opt(comp.get('lora_vram_savings_pct'), 2, '%')} saved) |"
+        ),
+        (
+            f"| Peak VRAM (MiB) | {_fmt_opt(comp.get('unmerged_peak_vram_mib'), 1)} | "
+            f"{_fmt_opt(comp.get('merged_peak_vram_mib'), 1)} | "
+            f"{_fmt_signed(comp.get('peak_vram_delta_mib'), 1, ' MiB')} |"
+        ),
+        (
+            f"| Prefill (PP tok/s) | {_fmt_opt(comp.get('unmerged_pp_tok_s'), 1)} | "
+            f"{_fmt_opt(comp.get('merged_pp_tok_s'), 1)} | "
+            f"{_fmt_signed(comp.get('pp_speedup_pct'), 2, '%')} |"
+        ),
+        (
+            f"| Decode (TG tok/s) | {_fmt_opt(comp.get('unmerged_tg_tok_s'), 2)} | "
+            f"{_fmt_opt(comp.get('merged_tg_tok_s'), 2)} | "
+            f"{_fmt_signed(comp.get('tg_speedup_pct'), 2, '%')} |"
+        ),
+        (
+            f"| ΔKLD vs Base (nats) | {_fmt_opt(comp.get('unmerged_kld'), 6)} | "
+            f"{_fmt_opt(comp.get('merged_kld'), 6)} | "
+            f"{_fmt_signed(comp.get('kld_delta'), 6)} |"
+        ),
+    ]
+    return lines
+
+
+def _format_sanitized_bench_command(plan: BenchCommandPlan) -> str:
+    """Format a copy-pasteable shell command preserving RX 7800 XT invariants."""
+    env_ov = extract_strata_env_overrides(plan.env)
+    unset_prefix = " ".join(f"-u {u}" for u in plan.unset_env)
+    key_env_str = " ".join(
+        f"{k}={shlex.quote(str(env_ov[k]))}"
+        for k in (
+            "STRATA_HC_Q8",
+            "STRATA_KV_FP8",
+            "STRATA_HIP_SAFE_CAP_MIB",
+            "STRATA_MIX_PREFILL_CHUNK",
+            "STRATA_LORA_ORTHO",
+            "STRATA_LORA_Q8_0",
+            "STRATA_LORA_FUSED",
+        )
+        if k in env_ov
+    )
+    parts = ["env"]
+    if unset_prefix:
+        parts.append(unset_prefix)
+    if key_env_str:
+        parts.append(key_env_str)
+    parts.append(shlex.join(plan.argv))
+    return " ".join(parts)
+
+
+def _serialize_bench_plan(plan: BenchCommandPlan) -> Dict[str, object]:
+    """Serialize a ``BenchCommandPlan`` into a JSON-ready dictionary."""
+    return {
+        "case_name": plan.case_name,
+        "argv": list(plan.argv),
+        "command": _format_sanitized_bench_command(plan),
+        "env_overrides": extract_strata_env_overrides(plan.env),
+        "unset_env": list(plan.unset_env),
+        "budget": asdict(plan.budget),
+        "loras": [
+            {"path": sp.path, "scale": sp.scale, "vram_mib": sp.vram_mib}
+            for sp in plan.loras
+        ],
+        "logits_path": plan.logits_path,
+    }
+
+
+def _build_super_lora_candidate_build_argv(
+    preset_id: str,
+    cfg: Mapping[str, object],
+    output_path: str,
+    *,
+    lora_dir: str = DEFAULT_LORA_DIR,
+) -> List[str]:
+    """Build exact ``scripts/mix_lora_tool.py build-super-lora`` argv for one candidate."""
+    argv: List[str] = [
+        "python3",
+        "scripts/mix_lora_tool.py",
+        "build-super-lora",
+        "--preset",
+        str(preset_id),
+    ]
+    if lora_dir:
+        argv.extend(["--dir", str(lora_dir)])
+    argv.extend(["--method", str(cfg["method"])])
+    if cfg.get("norm_cap_ratio") is not None:
+        argv.extend(["--norm-cap-ratio", f"{float(cfg['norm_cap_ratio']):g}"])  # type: ignore[arg-type]
+    if cfg.get("sparse_layer_boost") is not None:
+        argv.extend(["--sparse-layer-boost", f"{float(cfg['sparse_layer_boost']):g}"])  # type: ignore[arg-type]
+    if cfg.get("svd_energy") is not None:
+        argv.extend(["--svd-energy", f"{float(cfg['svd_energy']):g}"])  # type: ignore[arg-type]
+    if cfg.get("rank_budget_mib") is not None:
+        argv.extend(["--rank-budget-mib", f"{float(cfg['rank_budget_mib']):g}"])  # type: ignore[arg-type]
+    out_dtype = str(cfg.get("out_dtype", "q8_0"))
+    argv.extend(["--out-dtype", out_dtype])
+    if cfg.get("q8_equalize"):
+        argv.append("--q8-equalize")
+    argv.extend(["-o", str(output_path)])
+    return argv
+
+
+def build_auto_tune_super_lora_plan(
+    preset_id: str = SUPER_LORA_PRESET_NAME,
+    os_profile: str = "ubuntu_2404_display",
+    out_dir: str = DEFAULT_SUPER_LORA_AUTOTUNE_OUT_DIR,
+    *,
+    binary_path: str = "./build/strata-mix",
+    model_path: str = "models/Qwen4-35B-A3B-mix-s.strata",
+    ple_path: str = "",
+    mtp_path: str = "",
+    spec_mode: str = "auto",
+    n_ctx: int = 32768,
+    kv_format: str = "auto",
+    n_gen: int = 64,
+    prompt: str = DEFAULT_PROMPT_IDS,
+    requested_prefill_chunk: int = 2048,
+    use_hip_graph: bool = True,
+    dump_logits: bool = True,
+    logits_dir: Optional[str] = None,
+    lora_dir: str = DEFAULT_LORA_DIR,
+    candidates: Optional[Mapping[str, Mapping[str, object]]] = None,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, object]:
+    """Build exact ``build-super-lora`` + ``strata-mix`` auto-tune comparison plan.
+
+    Enforces RX 7800 XT invariants across every command:
+    - ``0-SSD`` (``STRATA_DRIVE_TEMP`` unset)
+    - ``STRATA_HC_Q8=0`` and ``STRATA_KV_FP8=0``
+    - Dual-OS VRAM cap (``14848`` / ``15360`` / ``15872`` MiB) with 512 MiB margin
+    """
+    if preset_id not in STACK_BENCH_PROFILES:
+        valid = ", ".join(STACK_BENCH_PROFILES.keys())
+        raise ValueError(
+            f"Unknown preset_id {preset_id!r}. Valid presets: {valid}"
+        )
+
+    canonical_profile = normalize_os_profile(os_profile)
+    resolved_kv = select_kv_format(n_ctx, kv_format)
+    safe_cap = get_safe_cap_mib(canonical_profile)
+    resolved_out_dir = Path(out_dir or DEFAULT_SUPER_LORA_AUTOTUNE_OUT_DIR)
+    active_logits_dir = Path(logits_dir) if logits_dir else resolved_out_dir / "logits"
+    cand_catalog = candidates if candidates is not None else SUPER_LORA_AUTOTUNE_CANDIDATES
+    env_source = base_env if base_env is not None else os.environ
+
+    def _logits_for(case_name: str) -> Optional[str]:
+        if not dump_logits:
+            return None
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", case_name)
+        return str(active_logits_dir / f"{safe_name}.logits.bin")
+
+    def _make_bench(case: BenchCase) -> BenchCommandPlan:
+        return build_bench_command(
+            case,
+            binary_path=binary_path,
+            model_path=model_path,
+            ple_path=ple_path,
+            mtp_path=mtp_path,
+            spec_mode=spec_mode,
+            n_ctx=n_ctx,
+            kv_format=resolved_kv,
+            os_profile=canonical_profile,
+            n_gen=n_gen,
+            prompt=prompt,
+            requested_prefill_chunk=requested_prefill_chunk,
+            use_hip_graph=use_hip_graph,
+            dump_logits_path=_logits_for(case.name),
+            base_env=env_source,
+        )
+
+    stack_cases = build_cases_from_stack_profiles([preset_id], lora_dir=lora_dir)
+    base_case = stack_cases[0]
+    unmerged_case = stack_cases[1] if len(stack_cases) > 1 else stack_cases[0]
+
+    base_plan = _serialize_bench_plan(_make_bench(base_case))
+    unmerged_plan = _serialize_bench_plan(_make_bench(unmerged_case))
+
+    candidate_entries: List[Dict[str, object]] = []
+    build_commands: Dict[str, str] = {}
+    bench_commands: Dict[str, Dict[str, object]] = {
+        base_case.name: base_plan,
+        unmerged_case.name: unmerged_plan,
+    }
+
+    unmerged_fp16_mib = sum(float(sp.vram_mib or 0.0) for sp in unmerged_case.loras)
+    default_q8_vram = (
+        round(unmerged_fp16_mib * Q8_0_VRAM_RATIO, 2)
+        if unmerged_fp16_mib > 0.0
+        else round(394.22 * Q8_0_VRAM_RATIO, 2)
+    )
+
+    for cand_id, raw_cfg in cand_catalog.items():
+        cfg = dict(raw_cfg)
+        cfg.setdefault("name", cand_id)
+        out_dtype = str(cfg.get("out_dtype", "q8_0"))
+        output_path = str(
+            resolved_out_dir / f"Qwen4-35B-A3B-SuperLoRA-{cand_id}-{out_dtype}.gguf"
+        )
+        build_argv = _build_super_lora_candidate_build_argv(
+            preset_id, cfg, output_path, lora_dir=lora_dir
+        )
+        build_cmd = shlex.join(build_argv)
+
+        est_vram = cfg.get("estimated_vram_mib")
+        if est_vram is None:
+            if cfg.get("rank_budget_mib") is not None:
+                est_vram = float(cfg["rank_budget_mib"])  # type: ignore[arg-type]
+            else:
+                est_vram = default_q8_vram
+
+        cand_case = BenchCase(
+            name=str(cand_id),
+            loras=(
+                LoraAdapterSpec(
+                    path=output_path,
+                    scale=1.0,
+                    vram_mib=float(est_vram),  # type: ignore[arg-type]
+                ),
+            ),
+            profile_settings=(
+                ("flagship_super_lora", True),
+                ("super_lora_merged", True),
+                ("merged_from_preset", preset_id),
+                ("merge_method", str(cfg["method"])),
+                ("quantization", out_dtype.upper()),
+                ("q8_equalize", bool(cfg.get("q8_equalize", False))),
+            ),
+        )
+        cand_bench = _serialize_bench_plan(_make_bench(cand_case))
+
+        candidate_entries.append(
+            {
+                "name": str(cand_id),
+                "config": cfg,
+                "output_path": output_path,
+                "build_argv": build_argv,
+                "build_command": build_cmd,
+                "bench": cand_bench,
+            }
+        )
+        build_commands[str(cand_id)] = build_cmd
+        bench_commands[str(cand_id)] = cand_bench
+
+    return {
+        "preset_id": preset_id,
+        "os_profile": canonical_profile,
+        "requested_os_profile": os_profile,
+        "safe_cap_mib": safe_cap,
+        "safety_margin_mib": PEAK_VRAM_SAFETY_MARGIN_MIB,
+        "out_dir": str(resolved_out_dir),
+        "lora_dir": lora_dir,
+        "ctx": n_ctx,
+        "kv": resolved_kv,
+        "n_gen": n_gen,
+        "invariants": {
+            "zero_ssd": True,
+            "unset_env": ["STRATA_DRIVE_TEMP"],
+            "STRATA_HC_Q8": "0",
+            "STRATA_KV_FP8": "0",
+            "STRATA_HIP_SAFE_CAP_MIB": str(safe_cap),
+        },
+        "base": base_plan,
+        "unmerged": unmerged_plan,
+        "candidates": candidate_entries,
+        "build_commands": build_commands,
+        "bench_commands": bench_commands,
+    }
+
+
+def _normalize_autotune_measurement(
+    raw: Mapping[str, object],
+    *,
+    default_name: str,
+) -> Dict[str, object]:
+    """Validate and normalize a measured auto-tune record."""
+    name = str(raw.get("name") or default_name)
+    for req_key in ("decode_tok_s", "vram_mib", "delta_kld"):
+        if raw.get(req_key) is None:
+            raise ValueError(
+                f"Measurement for {name!r} is missing required numeric field {req_key!r}."
+            )
+    decode_tok_s = float(raw["decode_tok_s"])  # type: ignore[arg-type]
+    vram_mib = float(raw["vram_mib"])  # type: ignore[arg-type]
+    delta_kld = float(raw["delta_kld"])  # type: ignore[arg-type]
+    top1_match_pct = (
+        float(raw["top1_match_pct"])  # type: ignore[arg-type]
+        if raw.get("top1_match_pct") is not None
+        else 100.0
+    )
+    vram_headroom_mib = (
+        float(raw["vram_headroom_mib"])  # type: ignore[arg-type]
+        if raw.get("vram_headroom_mib") is not None
+        else None
+    )
+    for field_name, val in (
+        ("decode_tok_s", decode_tok_s),
+        ("vram_mib", vram_mib),
+        ("delta_kld", delta_kld),
+        ("top1_match_pct", top1_match_pct),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{name!r}.{field_name} must be finite, got {val!r}")
+    if decode_tok_s < 0.0 or vram_mib < 0.0 or delta_kld < 0.0:
+        raise ValueError(
+            f"{name!r} has negative measurement: decode_tok_s={decode_tok_s}, "
+            f"vram_mib={vram_mib}, delta_kld={delta_kld}"
+        )
+    if vram_headroom_mib is not None and not math.isfinite(vram_headroom_mib):
+        raise ValueError(f"{name!r}.vram_headroom_mib must be finite.")
+
+    out: Dict[str, object] = {
+        "name": name,
+        "decode_tok_s": decode_tok_s,
+        "vram_mib": vram_mib,
+        "delta_kld": delta_kld,
+        "top1_match_pct": top1_match_pct,
+        "vram_headroom_mib": vram_headroom_mib,
+    }
+    if "method" in raw:
+        out["method"] = raw["method"]
+    if "config" in raw and isinstance(raw["config"], Mapping):
+        out["config"] = dict(raw["config"])
+    return out
+
+
+def select_super_lora_pareto_winner(
+    baseline_unmerged: Mapping[str, object],
+    candidates: object,
+    *,
+    min_vram_headroom_mib: float = PEAK_VRAM_SAFETY_MARGIN_MIB,
+    max_kld: float = DEFAULT_MAX_KLD,
+    min_top1_match_pct: float = 0.0,
+) -> Dict[str, object]:
+    """Select the top Pareto-optimal Super-LoRA candidate vs the 9-LoRA unmerged baseline.
+
+    Objectives maximized/minimized over feasible candidates (``vram_headroom_mib >= 512 MiB``,
+    ``delta_kld <= max_kld``, ``top1_match_pct >= min_top1_match_pct``):
+    - Maximize ``decode_tok_s``
+    - Minimize ``vram_mib``
+    - Minimize ``delta_kld``
+    - Maximize ``top1_match_pct``
+    """
+    if not math.isfinite(min_vram_headroom_mib) or min_vram_headroom_mib < 0.0:
+        raise ValueError(
+            f"min_vram_headroom_mib must be finite and >= 0.0, got {min_vram_headroom_mib!r}"
+        )
+    if not math.isfinite(max_kld) or max_kld <= 0.0:
+        raise ValueError(f"max_kld must be finite and > 0.0, got {max_kld!r}")
+
+    base = _normalize_autotune_measurement(
+        baseline_unmerged, default_name=SUPER_LORA_PRESET_NAME
+    )
+    base_tok_s = float(base["decode_tok_s"])  # type: ignore[arg-type]
+    base_vram = float(base["vram_mib"])  # type: ignore[arg-type]
+    base_kld = float(base["delta_kld"])  # type: ignore[arg-type]
+    base_top1 = float(base["top1_match_pct"])  # type: ignore[arg-type]
+
+    norm_candidates: List[Dict[str, object]] = []
+    if isinstance(candidates, Mapping):
+        for cand_name, cand_val in candidates.items():
+            if not isinstance(cand_val, Mapping):
+                raise ValueError(f"Candidate {cand_name!r} must be a mapping.")
+            norm_candidates.append(
+                _normalize_autotune_measurement(cand_val, default_name=str(cand_name))
+            )
+    elif isinstance(candidates, Sequence) and not isinstance(candidates, (str, bytes)):
+        for idx, cand_val in enumerate(candidates):
+            if not isinstance(cand_val, Mapping):
+                raise ValueError(f"Candidate at index {idx} must be a mapping.")
+            norm_candidates.append(
+                _normalize_autotune_measurement(cand_val, default_name=f"candidate_{idx}")
+            )
+    else:
+        raise ValueError("candidates must be a sequence or mapping of candidate result dicts.")
+
+    evaluated: List[Dict[str, object]] = []
+    feasible_indices: List[int] = []
+
+    for idx, cand in enumerate(norm_candidates):
+        tok_s = float(cand["decode_tok_s"])  # type: ignore[arg-type]
+        vram = float(cand["vram_mib"])  # type: ignore[arg-type]
+        kld = float(cand["delta_kld"])  # type: ignore[arg-type]
+        top1 = float(cand["top1_match_pct"])  # type: ignore[arg-type]
+        headroom = cand.get("vram_headroom_mib")
+
+        vram_safe = headroom is None or float(headroom) >= min_vram_headroom_mib - 1e-9  # type: ignore[arg-type]
+        kld_safe = kld <= max_kld + 1e-12
+        top1_safe = top1 >= min_top1_match_pct - 1e-9
+        feasible = vram_safe and kld_safe and top1_safe
+
+        speedup_ratio = round(tok_s / base_tok_s, 4) if base_tok_s > 0.0 else None
+        speedup_pct = (
+            round(((tok_s - base_tok_s) / base_tok_s) * 100.0, 2)
+            if base_tok_s > 0.0
+            else None
+        )
+        vram_saved_mib = round(base_vram - vram, 2)
+        delta_kld_diff = round(kld - base_kld, 6)
+        top1_diff_pct = round(top1 - base_top1, 2)
+
+        # Composite score balancing throughput, quality retention (KLD + Top-1), and VRAM savings.
+        eff_speedup = (tok_s / base_tok_s) if base_tok_s > 0.0 else tok_s
+        kld_retention = max(0.0, 1.0 - (kld / max_kld))
+        top1_retention = max(0.0, min(1.0, top1 / 100.0))
+        vram_efficiency = (
+            max(-0.5, min(0.5, (base_vram - vram) / base_vram))
+            if base_vram > 0.0
+            else 0.0
+        )
+        pareto_score = round(
+            0.45 * eff_speedup
+            + 0.30 * kld_retention
+            + 0.15 * top1_retention
+            + 0.10 * (1.0 + vram_efficiency),
+            6,
+        )
+
+        entry = dict(cand)
+        entry["vram_safe"] = vram_safe
+        entry["kld_safe"] = kld_safe
+        entry["top1_safe"] = top1_safe
+        entry["feasible"] = feasible
+        entry["pareto_optimal"] = False
+        entry["pareto_score"] = pareto_score
+        entry["vs_unmerged_9_lora"] = {
+            "tok_s_speedup_ratio": speedup_ratio,
+            "tok_s_speedup_pct": speedup_pct,
+            "vram_saved_mib": vram_saved_mib,
+            "delta_kld_diff": delta_kld_diff,
+            "top1_match_diff_pct": top1_diff_pct,
+        }
+        evaluated.append(entry)
+        if feasible:
+            feasible_indices.append(idx)
+
+    eps = 1e-12
+
+    def _dominates(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
+        a_tok = float(a["decode_tok_s"])  # type: ignore[arg-type]
+        b_tok = float(b["decode_tok_s"])  # type: ignore[arg-type]
+        a_vram = float(a["vram_mib"])  # type: ignore[arg-type]
+        b_vram = float(b["vram_mib"])  # type: ignore[arg-type]
+        a_kld = float(a["delta_kld"])  # type: ignore[arg-type]
+        b_kld = float(b["delta_kld"])  # type: ignore[arg-type]
+        a_top1 = float(a["top1_match_pct"])  # type: ignore[arg-type]
+        b_top1 = float(b["top1_match_pct"])  # type: ignore[arg-type]
+
+        ge_all = (
+            a_tok >= b_tok - eps
+            and a_vram <= b_vram + eps
+            and a_kld <= b_kld + eps
+            and a_top1 >= b_top1 - eps
+        )
+        strict_any = (
+            a_tok > b_tok + eps
+            or a_vram < b_vram - eps
+            or a_kld < b_kld - eps
+            or a_top1 > b_top1 + eps
+        )
+        return ge_all and strict_any
+
+    pareto_frontier: List[Dict[str, object]] = []
+    for i in feasible_indices:
+        dominated = any(
+            j != i and _dominates(evaluated[j], evaluated[i]) for j in feasible_indices
+        )
+        if not dominated:
+            evaluated[i]["pareto_optimal"] = True
+            pareto_frontier.append(evaluated[i])
+
+    pareto_frontier.sort(
+        key=lambda c: (
+            -float(c["pareto_score"]),  # type: ignore[arg-type]
+            float(c["delta_kld"]),  # type: ignore[arg-type]
+            -float(c["decode_tok_s"]),  # type: ignore[arg-type]
+            -float(c["top1_match_pct"]),  # type: ignore[arg-type]
+            float(c["vram_mib"]),  # type: ignore[arg-type]
+        )
+    )
+
+    winner: Optional[Dict[str, object]] = pareto_frontier[0] if pareto_frontier else None
+    vs_unmerged = (
+        dict(winner["vs_unmerged_9_lora"])  # type: ignore[arg-type]
+        if winner is not None
+        else None
+    )
+
+    return {
+        "baseline_unmerged": base,
+        "winner": winner,
+        "vs_unmerged_9_lora": vs_unmerged,
+        "pareto_frontier": pareto_frontier,
+        "evaluated_candidates": evaluated,
+        "constraints": {
+            "min_vram_headroom_mib": min_vram_headroom_mib,
+            "max_kld": max_kld,
+            "min_top1_match_pct": min_top1_match_pct,
+        },
+    }
+
+
+def render_auto_tune_report(
+    plan: Optional[Mapping[str, object]] = None,
+    pareto_result: Optional[Mapping[str, object]] = None,
+) -> str:
+    """Render Markdown comparison report for ``auto-tune-super-lora`` plans and Pareto results."""
+    # Allow calling render_auto_tune_report(pareto_result) directly.
+    if (
+        pareto_result is None
+        and isinstance(plan, Mapping)
+        and "pareto_frontier" in plan
+        and "candidates" not in plan
+    ):
+        pareto_result = plan
+        plan = None
+    elif (
+        pareto_result is None
+        and isinstance(plan, Mapping)
+        and isinstance(plan.get("pareto"), Mapping)
+    ):
+        pareto_result = plan["pareto"]  # type: ignore[assignment]
+
+    lines: List[str] = [
+        "# RX 7800 XT Super-LoRA Auto-Tune & Pareto Comparison Report",
+        "",
+    ]
+
+    if isinstance(plan, Mapping):
+        lines.extend(
+            [
+                f"- **Preset**: `{plan.get('preset_id', SUPER_LORA_PRESET_NAME)}` (1-Super-LoRA vs 9-LoRA unmerged stack)",
+                (
+                    f"- **OS Profile**: `{plan.get('os_profile')}` "
+                    f"(safe cap `{plan.get('safe_cap_mib')} MiB`, "
+                    f"safety margin `{float(plan.get('safety_margin_mib', PEAK_VRAM_SAFETY_MARGIN_MIB)):.0f} MiB`)"
+                ),
+                (
+                    f"- **Config**: `ctx={plan.get('ctx')}`, `kv={plan.get('kv')}`, "
+                    f"`n_gen={plan.get('n_gen')}`, `out_dir={plan.get('out_dir')}`"
+                ),
+                "- **Invariants**: `0-SSD (unset STRATA_DRIVE_TEMP)`, `STRATA_HC_Q8=0`, `STRATA_KV_FP8=0`",
+                "",
+            ]
+        )
+
+    if isinstance(pareto_result, Mapping):
+        base = pareto_result.get("baseline_unmerged")
+        winner = pareto_result.get("winner")
+        vs_u = pareto_result.get("vs_unmerged_9_lora")
+        evaluated = pareto_result.get("evaluated_candidates") or []
+        frontier = pareto_result.get("pareto_frontier") or []
+
+        lines.append("## Pareto Winner vs Unmerged 9-LoRA Stack")
+        lines.append("")
+        if isinstance(winner, Mapping) and isinstance(vs_u, Mapping):
+            speedup_ratio = vs_u.get("tok_s_speedup_ratio")
+            speedup_str = f"{float(speedup_ratio):.4f}x" if speedup_ratio is not None else "-"
+            lines.append(
+                f"- **Winner**: `{winner.get('name')}` "
+                f"(score=`{float(winner.get('pareto_score', 0.0)):.4f}`, "
+                f"speedup=`{speedup_str}`, "
+                f"VRAM saved=`{float(vs_u.get('vram_saved_mib', 0.0)):+.2f} MiB`, "
+                f"ΔKLD diff=`{float(vs_u.get('delta_kld_diff', 0.0)):+.6f} nats`)"
+            )
+            frontier_names = ", ".join(
+                f"`{c['name']}`" for c in frontier if isinstance(c, Mapping) and c.get("name")
+            )
+            lines.append(f"- **Pareto Frontier ({len(frontier)})**: {frontier_names or '(none)'}")
+        else:
+            lines.append("- **Winner**: `(none feasible within VRAM safety margin and max ΔKLD)`")
+        lines.append("")
+        lines.extend(
+            [
+                "| Candidate | Decode tok/s | Speedup vs 9-LoRA | VRAM (MiB) | VRAM Saved (MiB) | Headroom (MiB) | ΔKLD (nats) | Top-1 Match | Status |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|:---:|",
+            ]
+        )
+        if isinstance(base, Mapping):
+            base_hr = base.get("vram_headroom_mib")
+            base_hr_str = f"{float(base_hr):.1f}" if base_hr is not None else "-"
+            lines.append(
+                f"| `{base.get('name', SUPER_LORA_PRESET_NAME)}` (9-LoRA unmerged) | "
+                f"{float(base.get('decode_tok_s', 0.0)):.2f} | 1.0000x | "
+                f"{float(base.get('vram_mib', 0.0)):.1f} | +0.00 | {base_hr_str} | "
+                f"{float(base.get('delta_kld', 0.0)):.6f} | "
+                f"{float(base.get('top1_match_pct', 100.0)):.2f}% | BASELINE |"
+            )
+
+        winner_name = str(winner.get("name")) if isinstance(winner, Mapping) else ""
+        for cand in evaluated:
+            if not isinstance(cand, Mapping):
+                continue
+            cname = str(cand.get("name", ""))
+            cvs = cand.get("vs_unmerged_9_lora")
+            if not isinstance(cvs, Mapping):
+                cvs = {}
+            sr = cvs.get("tok_s_speedup_ratio")
+            sr_str = f"{float(sr):.4f}x" if sr is not None else "-"
+            vsaved = cvs.get("vram_saved_mib")
+            vsaved_str = f"{float(vsaved):+.2f}" if vsaved is not None else "-"
+            hr = cand.get("vram_headroom_mib")
+            hr_str = f"{float(hr):.1f}" if hr is not None else "-"
+            if cname and cname == winner_name:
+                status = "WINNER"
+            elif cand.get("pareto_optimal"):
+                status = "PARETO"
+            elif not cand.get("vram_safe"):
+                status = "VRAM_UNSAFE"
+            elif not cand.get("kld_safe"):
+                status = "KLD_EXCEEDED"
+            else:
+                status = "DOMINATED"
+            lines.append(
+                f"| `{cname}` | {float(cand.get('decode_tok_s', 0.0)):.2f} | {sr_str} | "
+                f"{float(cand.get('vram_mib', 0.0)):.1f} | {vsaved_str} | {hr_str} | "
+                f"{float(cand.get('delta_kld', 0.0)):.6f} | "
+                f"{float(cand.get('top1_match_pct', 100.0)):.2f}% | {status} |"
+            )
+        lines.append("")
+
+    if isinstance(plan, Mapping):
+        cand_list = plan.get("candidates") or []
+        lines.extend(
+            [
+                "## Curated Super-LoRA Auto-Tune Candidates",
+                "",
+                "| Candidate | Method | Norm Cap | Sparse Boost | SVD Energy | Rank Budget (MiB) | Dtype | Q8 Equalize | Est. Peak VRAM (MiB) | Fits |",
+                "|---|---|---:|---:|---:|---:|:---:|:---:|---:|:---:|",
+            ]
+        )
+        for item in cand_list:
+            if not isinstance(item, Mapping):
+                continue
+            cfg = item.get("config") if isinstance(item.get("config"), Mapping) else {}
+            bench = item.get("bench") if isinstance(item.get("bench"), Mapping) else {}
+            budget = bench.get("budget") if isinstance(bench.get("budget"), Mapping) else {}
+            svd_e = cfg.get("svd_energy")
+            svd_str = f"{float(svd_e):.2f}" if svd_e is not None else "-"
+            rb = cfg.get("rank_budget_mib")
+            rb_str = f"{float(rb):.1f}" if rb is not None else "-"
+            est_peak = budget.get("estimated_peak_mib")
+            peak_str = f"{float(est_peak):.1f}" if est_peak is not None else "-"
+            fits_str = "PASS" if budget.get("fits_with_margin") else "WARN"
+            lines.append(
+                f"| `{item.get('name')}` | `{cfg.get('method')}` | "
+                f"{float(cfg.get('norm_cap_ratio', 0.0)):.2f} | "
+                f"{float(cfg.get('sparse_layer_boost', 1.0)):.2f} | "
+                f"{svd_str} | {rb_str} | `{cfg.get('out_dtype', 'q8_0')}` | "
+                f"`{bool(cfg.get('q8_equalize', False))}` | {peak_str} | {fits_str} |"
+            )
+
+        lines.extend(["", "## Exact `build-super-lora` & `strata-mix` Commands", ""])
+        for item in cand_list:
+            if not isinstance(item, Mapping):
+                continue
+            lines.append(f"### Build `{item.get('name')}`")
+            lines.append("```bash")
+            lines.append(str(item.get("build_command", "")))
+            lines.append("```")
+            lines.append("")
+
+        bench_entries: List[Tuple[str, object]] = [
+            ("base", plan.get("base")),
+            (str(plan.get("preset_id", SUPER_LORA_PRESET_NAME)), plan.get("unmerged")),
+        ]
+        for item in cand_list:
+            if isinstance(item, Mapping):
+                bench_entries.append((str(item.get("name", "")), item.get("bench")))
+
+        for label, bplan in bench_entries:
+            if not isinstance(bplan, Mapping):
+                continue
+            lines.append(f"### Benchmark `{label}`")
+            lines.append("```bash")
+            lines.append(str(bplan.get("command", "")))
+            lines.append("```")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_uncensored_reference_markdown() -> str:
+    """Render ``UNCENSORED_BENCHMARK_REFERENCE`` as a grounded Markdown table."""
+    h3 = UNCENSORED_BENCHMARK_REFERENCE["heretic_v3"]
+    h2 = UNCENSORED_BENCHMARK_REFERENCE["heretic_v2"]
+    cy = UNCENSORED_BENCHMARK_REFERENCE["cyber"]
+    at = UNCENSORED_BENCHMARK_REFERENCE["atomic_chat_repair"]
+    lines = [
+        "## Uncensored LoRA Published Reference Metrics (HuggingFace)",
+        "",
+        "| Adapter | Refusals | MMLU Δ / Accuracy | KL / Efficiency | FP16 VRAM | Native Q8_0 (34/64, -46.88%) | Key Notes |",
+        "|---|---:|---|---|---:|---:|---|",
+        (
+            f"| **{h3['display_name']}** ({h3['release_date']}) | `{h3['refusals']}` | "
+            f"`{h3['mmlu_delta_pt']:+.2f}pt` (+0.96pt vs v2) | "
+            f"KL `{h3['kl_min']:.4f}/{h3['kl_max']:.4f}` | "
+            f"`{h3['fp16_vram_mib']:.1f} MiB` | `{h3['q8_0_vram_mib']:.2f} MiB` | "
+            f"0 routed experts, MTP bit-identical, Fused Batch 2D Q8_0 eligible |"
+        ),
+        (
+            f"| {h2['display_name']} (legacy) | `{h2['refusals']}` | "
+            f"`{h2['mmlu_delta_pt']:+.2f}pt` vs orig | - | "
+            f"`{h2['fp16_vram_mib']:.1f} MiB` | `{h2['q8_0_vram_mib']:.2f} MiB` | "
+            f"Superseded by Heretic v3 + japanese_fix_lite |"
+        ),
+        (
+            f"| **{cy['display_name']}** | - | coding-PC orthogonalized | - | "
+            f"`{cy['fp16_vram_mib']:.2f} MiB` | `{cy['q8_0_vram_mib']:.2f} MiB` | "
+            f"Coding-preserving uncensoring |"
+        ),
+        (
+            f"| **{at['display_name']}** | `{at['refusals']}` | "
+            f"`{at['accuracy_before_pct']:.2f}% -> {at['accuracy_after_pct']:.2f}%` | "
+            f"`{at['token_delta_pct']:+.1f}%` tokens, `{at['time_delta_pct']:+.1f}%` time | "
+            f"- | - | Compact uncensored + repair pair |"
+        ),
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def render_markdown_report(report: Mapping[str, object]) -> str:
@@ -1654,6 +2988,22 @@ def render_markdown_report(report: Mapping[str, object]) -> str:
     if isinstance(pareto_sweep, Mapping):
         lines.extend(_render_pareto_section_lines(pareto_sweep))
 
+    super_lora_comp = report.get("super_lora_comparison")
+    if not isinstance(super_lora_comp, Mapping):
+        super_lora_comp = compare_super_lora_vs_unmerged(report)
+    if isinstance(super_lora_comp, Mapping):
+        lines.extend(_render_super_lora_comparison_lines(super_lora_comp))
+
+    has_uncensored_preset = any(
+        isinstance(entry, Mapping)
+        and isinstance(entry.get("profile_settings"), Mapping)
+        and entry["profile_settings"].get("uncensored_preset")
+        for entry in cases
+    )
+    if has_uncensored_preset:
+        lines.append("")
+        lines.append(render_uncensored_reference_markdown().rstrip())
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1725,6 +3075,16 @@ def run_benchmark_suite(
                 base_env=base_env if base_env is not None else os.environ,
             )
 
+            ps_dict = dict(case.profile_settings)
+            env_ov = extract_strata_env_overrides(plan.env)
+            is_q8_active = (
+                str(ps_dict.get("quantization", "")).upper() == "Q8_0"
+                or str(env_ov.get("STRATA_LORA_Q8_0", "")) == "1"
+            )
+            vram_q8_info = compute_fp16_vs_q8_0_vram(
+                plan.budget.lora_vram_mib,
+                q8_active=is_q8_active,
+            )
             entry = BenchCaseResult(
                 name=case.name,
                 loras=[
@@ -1733,10 +3093,11 @@ def run_benchmark_suite(
                 ],
                 budget=asdict(plan.budget),
                 argv=plan.argv,
-                env_overrides=extract_strata_env_overrides(plan.env),
+                env_overrides=env_ov,
                 unset_env=list(plan.unset_env),
                 dry_run=dry_run,
-                profile_settings=dict(case.profile_settings),
+                vram_fp16_vs_q8_0=vram_q8_info,
+                profile_settings=ps_dict,
             )
 
             if dry_run:
@@ -1790,7 +3151,7 @@ def run_benchmark_suite(
                 base_res, res, kld_warn_threshold=kld_warn_threshold
             )
 
-    return {
+    report_dict: Dict[str, object] = {
         "meta": {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "os_profile": canonical_profile,
@@ -1819,12 +3180,17 @@ def run_benchmark_suite(
                 "logits_comparison": asdict(r.logits_comparison) if r.logits_comparison else None,
                 "deltas_vs_base": r.deltas_vs_base,
                 "interference": asdict(r.interference) if r.interference else None,
+                "vram_fp16_vs_q8_0": r.vram_fp16_vs_q8_0,
                 "profile_settings": r.profile_settings,
                 "error": r.error,
             }
             for r in results
         ],
     }
+    super_comp = compare_super_lora_vs_unmerged(report_dict)
+    if super_comp is not None:
+        report_dict["super_lora_comparison"] = super_comp
+    return report_dict
 
 
 def _write_text_file(path_str: str, content: str) -> None:
@@ -1889,6 +3255,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--lora-dir",
         default=DEFAULT_LORA_DIR,
         help=f"Base directory for built-in --stack-profile LoRA files (default: {DEFAULT_LORA_DIR}).",
+    )
+    parser.add_argument(
+        "--super-lora-q8",
+        default="",
+        metavar="PATH",
+        help=(
+            "Path to a merged single-file Native Q8_0 Super-LoRA GGUF (or 'auto' in --dry-run) "
+            "to benchmark head-to-head against the unmerged 9-LoRA all_in_one_super_lora stack."
+        ),
+    )
+    parser.add_argument(
+        "--super-lora-vram-mib",
+        type=float,
+        default=None,
+        help=(
+            "Optional VRAM MiB override for --super-lora-q8 when estimating in --dry-run "
+            "(defaults to file size on disk or 209.43 MiB Q8_0 estimate)."
+        ),
+    )
+    parser.add_argument(
+        "--auto-tune-super-lora",
+        action="store_true",
+        help=(
+            "Generate (or execute) automated Super-LoRA Pareto comparison across "
+            "SUPER_LORA_AUTOTUNE_CANDIDATES vs the unmerged 9-LoRA stack."
+        ),
+    )
+    parser.add_argument(
+        "--auto-tune-out-dir",
+        default=DEFAULT_SUPER_LORA_AUTOTUNE_OUT_DIR,
+        help=(
+            "Output directory for --auto-tune-super-lora candidate GGUFs "
+            f"(default: {DEFAULT_SUPER_LORA_AUTOTUNE_OUT_DIR})."
+        ),
+    )
+    parser.add_argument(
+        "--auto-tune-preset",
+        default=SUPER_LORA_PRESET_NAME,
+        help=f"Preset stack ID for --auto-tune-super-lora (default: {SUPER_LORA_PRESET_NAME}).",
     )
     parser.add_argument(
         "--kld-warn-threshold",
@@ -1994,6 +3399,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional output path for Markdown benchmark report.",
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON report directly to stdout.",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Emit Markdown report directly to stdout (default).",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=600,
@@ -2034,11 +3449,147 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(md_text, end="")
         return 0
 
+    if args.auto_tune_super_lora:
+        plan = build_auto_tune_super_lora_plan(
+            preset_id=args.auto_tune_preset,
+            os_profile=args.os_profile,
+            out_dir=args.auto_tune_out_dir,
+            binary_path=args.binary,
+            model_path=args.model,
+            ple_path=args.ple,
+            mtp_path=args.mtp,
+            spec_mode=args.spec,
+            n_ctx=args.ctx,
+            kv_format=args.kv,
+            n_gen=args.n_gen,
+            prompt=args.prompt,
+            requested_prefill_chunk=args.prefill_chunk,
+            use_hip_graph=not args.no_graph,
+            dump_logits=not args.no_dump_logits,
+            logits_dir=args.logits_dir or None,
+            lora_dir=args.lora_dir,
+        )
+        payload: Dict[str, object] = {
+            "mode": "auto_tune_super_lora",
+            "dry_run": bool(args.dry_run),
+            **plan,
+        }
+        pareto_res: Optional[Dict[str, object]] = None
+        if not args.dry_run:
+            for cand in plan["candidates"]:  # type: ignore[index]
+                subprocess.run(cand["build_argv"], check=True)
+            tune_cases = build_cases_from_stack_profiles(
+                [args.auto_tune_preset], lora_dir=args.lora_dir
+            )
+            for cand in plan["candidates"]:  # type: ignore[index]
+                cfg = cand["config"]
+                tune_cases.append(
+                    BenchCase(
+                        name=str(cand["name"]),
+                        loras=(
+                            LoraAdapterSpec(
+                                path=str(cand["output_path"]),
+                                scale=1.0,
+                                vram_mib=float(cfg.get("estimated_vram_mib", 0.0)),
+                            ),
+                        ),
+                    )
+                )
+            bench_report = run_benchmark_suite(
+                tune_cases,
+                binary_path=args.binary,
+                model_path=args.model,
+                ple_path=args.ple,
+                mtp_path=args.mtp,
+                spec_mode=args.spec,
+                n_ctx=args.ctx,
+                kv_format=args.kv,
+                os_profile=args.os_profile,
+                n_gen=args.n_gen,
+                prompt=args.prompt,
+                requested_prefill_chunk=args.prefill_chunk,
+                use_hip_graph=not args.no_graph,
+                dry_run=False,
+                dump_logits=not args.no_dump_logits,
+                logits_dir=args.logits_dir or None,
+                timeout_s=args.timeout,
+                kld_warn_threshold=args.kld_warn_threshold,
+            )
+            payload["benchmark_report"] = bench_report
+            safe_cap = float(plan["safe_cap_mib"])  # type: ignore[arg-type]
+            by_name = {
+                str(c["name"]): c
+                for c in bench_report.get("cases", [])  # type: ignore[union-attr]
+                if isinstance(c, Mapping)
+            }
+
+            def _to_measured(entry: Mapping[str, object]) -> Dict[str, object]:
+                m = entry.get("metrics") if isinstance(entry.get("metrics"), Mapping) else {}
+                b = entry.get("budget") if isinstance(entry.get("budget"), Mapping) else {}
+                lc = entry.get("logits_comparison") if isinstance(entry.get("logits_comparison"), Mapping) else {}
+                vram = m.get("peak_vram_mib")
+                if vram is None:
+                    vram = b.get("estimated_peak_mib", 0.0)
+                vram_f = float(vram)  # type: ignore[arg-type]
+                return {
+                    "name": str(entry.get("name", "")),
+                    "decode_tok_s": float(m.get("tg_tok_s") or 0.0),  # type: ignore[arg-type]
+                    "vram_mib": vram_f,
+                    "delta_kld": float(lc.get("kld") or 0.0),  # type: ignore[arg-type]
+                    "top1_match_pct": 100.0 if lc.get("top1_match", True) else 0.0,
+                    "vram_headroom_mib": round(safe_cap - vram_f, 2),
+                }
+
+            if args.auto_tune_preset in by_name:
+                unmerged_measured = _to_measured(by_name[args.auto_tune_preset])
+                cand_measured = [
+                    _to_measured(by_name[str(c["name"])])
+                    for c in plan["candidates"]  # type: ignore[index]
+                    if str(c["name"]) in by_name
+                ]
+                pareto_res = select_super_lora_pareto_winner(
+                    unmerged_measured,
+                    cand_measured,
+                    max_kld=args.max_kld,
+                )
+                payload["pareto"] = pareto_res
+
+        md_text = render_auto_tune_report(payload, pareto_res)
+        json_text = json.dumps(payload, indent=2) + "\n"
+        if args.json_out:
+            _write_text_file(args.json_out, json_text)
+        if args.md_out:
+            _write_text_file(args.md_out, md_text)
+        if args.json and not args.markdown:
+            print(json_text, end="")
+        else:
+            print(md_text, end="")
+        return 0
+
     cases = build_case_list(
         args.case,
         stack_profiles=args.stack_profile or None,
         lora_dir=args.lora_dir,
     )
+
+    if args.super_lora_q8:
+        existing_names = {c.name for c in cases}
+        if SUPER_LORA_PRESET_NAME not in existing_names:
+            unmerged_cases = build_cases_from_stack_profiles(
+                [SUPER_LORA_PRESET_NAME], lora_dir=args.lora_dir
+            )
+            for uc in unmerged_cases:
+                if uc.name not in existing_names:
+                    cases.append(uc)
+                    existing_names.add(uc.name)
+        if SUPER_LORA_MERGED_CASE_NAME not in existing_names:
+            cases.append(
+                build_super_lora_merged_case(
+                    args.super_lora_q8,
+                    lora_dir=args.lora_dir,
+                    vram_mib=args.super_lora_vram_mib,
+                )
+            )
 
     sweep_scale_vectors: Optional[List[Tuple[float, ...]]] = None
     sweep_adapter_names: Tuple[str, ...] = ()
@@ -2117,12 +3668,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         md_text = render_compounding_report(report, pareto=pareto_result)
     else:
         md_text = render_markdown_report(report)
+    json_text = json.dumps(report, indent=2) + "\n"
     if args.json_out:
-        _write_text_file(args.json_out, json.dumps(report, indent=2) + "\n")
+        _write_text_file(args.json_out, json_text)
     if args.md_out:
         _write_text_file(args.md_out, md_text)
 
-    print(md_text, end="")
+    if args.json and not args.markdown:
+        print(json_text, end="")
+    else:
+        print(md_text, end="")
     return 0
 
 

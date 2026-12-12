@@ -5745,6 +5745,8 @@ struct MixLoraBatchParam {
     StrataMixLoraSlotArg slots[kMixLoraBatchMaxSlots];
     int n_slots;
 };
+static_assert(sizeof(MixLoraBatchParam) <= 1024,
+              "MixLoraBatchParam must stay well within 4 KB HIP/CUDA kernel arg limit");
 
 // Shared block-level fused Multi-LoRA GEMV core (256 threads = 8 Wave32s, 256 output rows/block).
 // Loads input vector x into __shared__ LDS once per K-tile, skips slots where eff_scale == 0.0f,
@@ -5761,7 +5763,7 @@ __device__ __forceinline__ void mix_lora_batch_gemv_block_device(
     int N_out,
     int K_in) {
     constexpr int kTileK = 256;
-    constexpr int kMaxSmemZ = 512;
+    constexpr int kMaxSmemZ = 1024;
     __shared__ alignas(16) float s_x[kTileK];
     __shared__ float s_z[kMaxSmemZ];
 
@@ -6094,6 +6096,346 @@ __device__ __forceinline__ float q8_0_dequant_elem(const uint8_t* __restrict__ b
     const float d = q8_0_load_scale(bp);
     const int8_t q = static_cast<int8_t>(bp[2u + (idx & 31u)]);
     return d * static_cast<float>(q);
+}
+
+struct MixLoraBatchQ8Param {
+    StrataMixLoraQ8SlotArg slots[kMixLoraBatchMaxSlots];
+    int n_slots;
+};
+static_assert(sizeof(MixLoraBatchQ8Param) <= 1024,
+              "MixLoraBatchQ8Param must stay well within 4 KB HIP/CUDA kernel arg limit");
+
+__device__ __forceinline__ float mix_lora_batch_q8_wave32_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return wave32_sum_dpp(v);
+#else
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    }
+    return v;
+#endif
+}
+
+// Shared block-level fused Multi-LoRA Q8_0 GEMV core (256 threads = 8 Wave32s, 256 output rows/block).
+// Loads input vector x into __shared__ LDS once per K-tile, skips slots where eff_scale == 0.0f,
+// computes z_i = A_i_q8 @ x in FP32, and accumulates y += eff_scale_i * B_i_q8 @ z_i in FP32 before
+// writing back to y_row once.
+__device__ __forceinline__ void mix_lora_batch_q8_0_gemv_block_device(
+    const uint8_t* const A_ptrs[kMixLoraBatchMaxSlots],
+    const uint8_t* const B_ptrs[kMixLoraBatchMaxSlots],
+    const size_t A_elem_offs[kMixLoraBatchMaxSlots],
+    const size_t B_elem_offs[kMixLoraBatchMaxSlots],
+    const int ranks[kMixLoraBatchMaxSlots],
+    const float scales[kMixLoraBatchMaxSlots],
+    int n_slots,
+    const float* __restrict__ x_row,
+    float* __restrict__ y_row,
+    int N_out,
+    int K_in) {
+    constexpr int kTileK = 256;
+    constexpr int kMaxSmemZ = 1024;
+    __shared__ alignas(16) float s_x[kTileK];
+    __shared__ float s_z[kMaxSmemZ];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n = static_cast<int>(blockIdx.x) * 256 + tid;
+
+    int z_off[kMixLoraBatchMaxSlots];
+    int total_rank = 0;
+    for (int si = 0; si < n_slots; ++si) {
+        if (scales[si] == 0.0f || !A_ptrs[si] || !B_ptrs[si] || ranks[si] <= 0) {
+            z_off[si] = -1;
+        } else {
+            z_off[si] = total_rank;
+            total_rank += ranks[si];
+        }
+    }
+    if (total_rank == 0) return;
+
+    const bool k_aligned32 = ((K_in & 31) == 0);
+    const size_t k_blks = static_cast<size_t>(K_in >> 5);
+    float y_acc = 0.0f;
+
+    if (total_rank <= kMaxSmemZ) {
+        for (int i = tid; i < total_rank; i += 256) {
+            s_z[i] = 0.0f;
+        }
+        __syncthreads();
+
+        // Stage 1: load each K-tile of x into LDS once and compute z_i = A_i_q8 @ x for all active slots.
+        for (int k_base = 0; k_base < K_in; k_base += kTileK) {
+            const int tile_len = (k_base + kTileK <= K_in) ? kTileK : (K_in - k_base);
+            if (tid < tile_len) {
+                s_x[tid] = x_row[k_base + tid];
+            }
+            __syncthreads();
+
+            for (int si = 0; si < n_slots; ++si) {
+                if (z_off[si] < 0) continue;
+                const int R = ranks[si];
+                const int z0 = z_off[si];
+                const uint8_t* A_base = A_ptrs[si];
+                const size_t a_elem_off = A_elem_offs[si];
+
+                for (int r = wid; r < R; r += 8) {
+                    float dot = 0.0f;
+                    if (k_aligned32) {
+                        const int tile_blks = tile_len >> 5;
+                        const uint8_t* a_tile = A_base +
+                            ((a_elem_off >> 5) + static_cast<size_t>(r) * k_blks + static_cast<size_t>(k_base >> 5)) * 34u;
+                        for (int b = 0; b < tile_blks; ++b) {
+                            const uint8_t* bp = a_tile + static_cast<size_t>(b) * 34u;
+                            const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
+                            dot = fmaf(aw, s_x[(b << 5) + lane], dot);
+                        }
+                    } else {
+                        const size_t row_elem_base =
+                            a_elem_off + static_cast<size_t>(r) * static_cast<size_t>(K_in) + static_cast<size_t>(k_base);
+                        for (int j = lane; j < tile_len; j += 32) {
+                            const float aw = q8_0_dequant_elem(A_base, row_elem_base + static_cast<size_t>(j));
+                            dot = fmaf(aw, s_x[j], dot);
+                        }
+                    }
+                    dot = mix_lora_batch_q8_wave32_sum(dot);
+                    if (lane == 0) {
+                        s_z[z0 + r] += dot;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Stage 2: accumulate y += eff_scale_i * (B_i_q8 @ z_i) in FP32 across all active slots, then write once.
+        if (n < N_out) {
+            for (int si = 0; si < n_slots; ++si) {
+                if (z_off[si] < 0) continue;
+                const int R = ranks[si];
+                const int z0 = z_off[si];
+                const uint8_t* B_base = B_ptrs[si];
+                const size_t b_elem_off = B_elem_offs[si];
+                float slot_acc = 0.0f;
+                if ((R & 31) == 0) {
+                    const int r_blks = R >> 5;
+                    const uint8_t* b_row = B_base +
+                        ((b_elem_off >> 5) + static_cast<size_t>(n) * static_cast<size_t>(r_blks)) * 34u;
+                    for (int b = 0; b < r_blks; ++b) {
+                        const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
+                        const float d = q8_0_load_scale(bp);
+                        float blk_acc = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            blk_acc = fmaf(
+                                static_cast<float>(static_cast<int8_t>(bp[2 + i])),
+                                s_z[z0 + (b << 5) + i],
+                                blk_acc);
+                        }
+                        slot_acc = fmaf(d, blk_acc, slot_acc);
+                    }
+                } else {
+                    const size_t row_elem_base = b_elem_off + static_cast<size_t>(n) * static_cast<size_t>(R);
+                    size_t cur_blk = ~static_cast<size_t>(0);
+                    float cur_d = 0.0f;
+                    const uint8_t* cur_bp = nullptr;
+                    for (int r = 0; r < R; ++r) {
+                        const size_t idx = row_elem_base + static_cast<size_t>(r);
+                        const size_t blk = idx >> 5;
+                        if (blk != cur_blk) {
+                            cur_blk = blk;
+                            cur_bp = B_base + blk * 34u;
+                            cur_d = q8_0_load_scale(cur_bp);
+                        }
+                        const float bw = cur_d * static_cast<float>(static_cast<int8_t>(cur_bp[2u + (idx & 31u)]));
+                        slot_acc = fmaf(bw, s_z[z0 + r], slot_acc);
+                    }
+                }
+                y_acc = fmaf(scales[si], slot_acc, y_acc);
+            }
+            y_row[n] += y_acc;
+        }
+        return;
+    }
+
+    // Fallback when combined rank across slots exceeds kMaxSmemZ: process rank slices into s_z.
+    for (int si = 0; si < n_slots; ++si) {
+        if (z_off[si] < 0) continue;
+        const int R = ranks[si];
+        const uint8_t* A_base = A_ptrs[si];
+        const uint8_t* B_base = B_ptrs[si];
+        const size_t a_elem_off = A_elem_offs[si];
+        const size_t b_elem_off = B_elem_offs[si];
+
+        for (int r_base = 0; r_base < R; r_base += kMaxSmemZ) {
+            const int r_len = (r_base + kMaxSmemZ <= R) ? kMaxSmemZ : (R - r_base);
+            for (int i = tid; i < r_len; i += 256) {
+                s_z[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int k_base = 0; k_base < K_in; k_base += kTileK) {
+                const int tile_len = (k_base + kTileK <= K_in) ? kTileK : (K_in - k_base);
+                if (tid < tile_len) {
+                    s_x[tid] = x_row[k_base + tid];
+                }
+                __syncthreads();
+
+                for (int r_loc = wid; r_loc < r_len; r_loc += 8) {
+                    const int r = r_base + r_loc;
+                    float dot = 0.0f;
+                    if (k_aligned32) {
+                        const int tile_blks = tile_len >> 5;
+                        const uint8_t* a_tile = A_base +
+                            ((a_elem_off >> 5) + static_cast<size_t>(r) * k_blks + static_cast<size_t>(k_base >> 5)) * 34u;
+                        for (int b = 0; b < tile_blks; ++b) {
+                            const uint8_t* bp = a_tile + static_cast<size_t>(b) * 34u;
+                            const float aw = q8_0_load_scale(bp) * static_cast<float>(static_cast<int8_t>(bp[2 + lane]));
+                            dot = fmaf(aw, s_x[(b << 5) + lane], dot);
+                        }
+                    } else {
+                        const size_t row_elem_base =
+                            a_elem_off + static_cast<size_t>(r) * static_cast<size_t>(K_in) + static_cast<size_t>(k_base);
+                        for (int j = lane; j < tile_len; j += 32) {
+                            const float aw = q8_0_dequant_elem(A_base, row_elem_base + static_cast<size_t>(j));
+                            dot = fmaf(aw, s_x[j], dot);
+                        }
+                    }
+                    dot = mix_lora_batch_q8_wave32_sum(dot);
+                    if (lane == 0) {
+                        s_z[r_loc] += dot;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (n < N_out) {
+                float chunk_acc = 0.0f;
+                if ((R & 31) == 0) {
+                    const int r_blks = R >> 5;
+                    const int b_start = r_base >> 5;
+                    const int b_len = r_len >> 5;
+                    const uint8_t* b_row = B_base +
+                        ((b_elem_off >> 5) + static_cast<size_t>(n) * static_cast<size_t>(r_blks) + static_cast<size_t>(b_start)) * 34u;
+                    for (int b = 0; b < b_len; ++b) {
+                        const uint8_t* bp = b_row + static_cast<size_t>(b) * 34u;
+                        const float d = q8_0_load_scale(bp);
+                        float blk_acc = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            blk_acc = fmaf(
+                                static_cast<float>(static_cast<int8_t>(bp[2 + i])),
+                                s_z[(b << 5) + i],
+                                blk_acc);
+                        }
+                        chunk_acc = fmaf(d, blk_acc, chunk_acc);
+                    }
+                } else {
+                    const size_t row_elem_base =
+                        b_elem_off + static_cast<size_t>(n) * static_cast<size_t>(R) + static_cast<size_t>(r_base);
+                    size_t cur_blk = ~static_cast<size_t>(0);
+                    float cur_d = 0.0f;
+                    const uint8_t* cur_bp = nullptr;
+                    for (int r_loc = 0; r_loc < r_len; ++r_loc) {
+                        const size_t idx = row_elem_base + static_cast<size_t>(r_loc);
+                        const size_t blk = idx >> 5;
+                        if (blk != cur_blk) {
+                            cur_blk = blk;
+                            cur_bp = B_base + blk * 34u;
+                            cur_d = q8_0_load_scale(cur_bp);
+                        }
+                        const float bw = cur_d * static_cast<float>(static_cast<int8_t>(cur_bp[2u + (idx & 31u)]));
+                        chunk_acc = fmaf(bw, s_z[r_loc], chunk_acc);
+                    }
+                }
+                y_acc = fmaf(scales[si], chunk_acc, y_acc);
+            }
+            __syncthreads();
+        }
+    }
+    if (n < N_out) {
+        y_row[n] += y_acc;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mix_lora_batch_2d_q8_0_kernel(
+    MixLoraBatchQ8Param param,
+    const float* __restrict__ d_x,
+    float* __restrict__ d_y,
+    int N_out,
+    int K_in) {
+    const int t = static_cast<int>(blockIdx.y);
+    const float* x_row = d_x + static_cast<size_t>(t) * K_in;
+    float* y_row = d_y + static_cast<size_t>(t) * N_out;
+
+    const uint8_t* A_ptrs[kMixLoraBatchMaxSlots];
+    const uint8_t* B_ptrs[kMixLoraBatchMaxSlots];
+    size_t A_elem_offs[kMixLoraBatchMaxSlots];
+    size_t B_elem_offs[kMixLoraBatchMaxSlots];
+    int ranks[kMixLoraBatchMaxSlots];
+    float scales[kMixLoraBatchMaxSlots];
+    for (int si = 0; si < param.n_slots; ++si) {
+        A_ptrs[si] = static_cast<const uint8_t*>(param.slots[si].A_q8);
+        B_ptrs[si] = static_cast<const uint8_t*>(param.slots[si].B_q8);
+        A_elem_offs[si] = 0;
+        B_elem_offs[si] = 0;
+        ranks[si] = param.slots[si].rank;
+        scales[si] = param.slots[si].eff_scale;
+    }
+
+    mix_lora_batch_q8_0_gemv_block_device(
+        A_ptrs, B_ptrs, A_elem_offs, B_elem_offs, ranks, scales, param.n_slots, x_row, y_row, N_out, K_in);
+}
+
+__global__ void __launch_bounds__(256)
+mix_lora_batch_3d_moe_q8_0_kernel(
+    MixLoraBatchQ8Param param,
+    const float* __restrict__ d_x,
+    const int32_t* __restrict__ d_top_ids,
+    float* __restrict__ d_y,
+    int top_k,
+    int N_out,
+    int K_in,
+    int broadcast_x,
+    int y_stride,
+    int y_col_offset) {
+    const int eslot = static_cast<int>(blockIdx.y);
+    const int e = d_top_ids[eslot];
+    if (e < 0) return;
+
+    const int x_idx = broadcast_x ? (eslot / top_k) : eslot;
+    const float* x_row = d_x + static_cast<size_t>(x_idx) * static_cast<size_t>(K_in);
+    const int eff_y_stride = (y_stride > 0) ? y_stride : N_out;
+    float* y_row = d_y + static_cast<size_t>(eslot) * static_cast<size_t>(eff_y_stride) + y_col_offset;
+
+    const uint8_t* A_ptrs[kMixLoraBatchMaxSlots];
+    const uint8_t* B_ptrs[kMixLoraBatchMaxSlots];
+    size_t A_elem_offs[kMixLoraBatchMaxSlots];
+    size_t B_elem_offs[kMixLoraBatchMaxSlots];
+    int ranks[kMixLoraBatchMaxSlots];
+    float scales[kMixLoraBatchMaxSlots];
+    for (int si = 0; si < param.n_slots; ++si) {
+        const StrataMixLoraQ8SlotArg& s = param.slots[si];
+        if (s.eff_scale == 0.0f || !s.A_q8 || !s.B_q8 || s.rank <= 0 || (s.n_exp > 0 && e >= s.n_exp)) {
+            A_ptrs[si] = nullptr;
+            B_ptrs[si] = nullptr;
+            A_elem_offs[si] = 0;
+            B_elem_offs[si] = 0;
+            ranks[si] = 0;
+            scales[si] = 0.0f;
+        } else {
+            A_ptrs[si] = static_cast<const uint8_t*>(s.A_q8);
+            B_ptrs[si] = static_cast<const uint8_t*>(s.B_q8);
+            A_elem_offs[si] = static_cast<size_t>(e) * static_cast<size_t>(s.rank) * static_cast<size_t>(K_in);
+            B_elem_offs[si] = static_cast<size_t>(e) * static_cast<size_t>(N_out) * static_cast<size_t>(s.rank);
+            ranks[si] = s.rank;
+            scales[si] = s.eff_scale;
+        }
+    }
+
+    mix_lora_batch_q8_0_gemv_block_device(
+        A_ptrs, B_ptrs, A_elem_offs, B_elem_offs, ranks, scales, param.n_slots, x_row, y_row, N_out, K_in);
 }
 
 // Native Q8_0 Dense LoRA Stage 1: z[t, r] = dot(dequant_q8(A[r, :]), x[t, :])
@@ -6582,6 +6924,84 @@ mix_moe_lora_down_general_add_q8_0_kernel(
 }
 
 }  // namespace
+
+void launch_mix_lora_batch_2d_q8_0(
+    const StrataMixLoraQ8SlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N_out,
+    int K_in,
+    void* stream) {
+    if (!slots || n_slots <= 0 || !d_x || !d_y || T <= 0 || N_out <= 0 || K_in <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(T));
+
+    for (int base = 0; base < n_slots; base += kMixLoraBatchMaxSlots) {
+        MixLoraBatchQ8Param param{};
+        const int count = (base + kMixLoraBatchMaxSlots <= n_slots) ? kMixLoraBatchMaxSlots : (n_slots - base);
+        param.n_slots = count;
+        bool any_active = false;
+        for (int i = 0; i < count; ++i) {
+            param.slots[i] = slots[base + i];
+            if (param.slots[i].A_q8 && param.slots[i].B_q8 &&
+                param.slots[i].rank > 0 && param.slots[i].eff_scale != 0.0f) {
+                any_active = true;
+            }
+        }
+        if (!any_active) continue;
+        hipLaunchKernelGGL(
+            mix_lora_batch_2d_q8_0_kernel,
+            grid,
+            dim3(256),
+            0, s,
+            param, d_x, d_y, N_out, K_in);
+    }
+}
+
+void launch_mix_lora_batch_3d_moe_q8_0(
+    const StrataMixLoraQ8SlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_y,
+    int T,
+    int top_k,
+    int N_out,
+    int K_in,
+    void* stream,
+    bool broadcast_x,
+    int y_stride,
+    int y_col_offset) {
+    const int n_eslots = T * top_k;
+    if (!slots || n_slots <= 0 || !d_x || !d_top_ids || !d_y ||
+        T <= 0 || top_k <= 0 || n_eslots <= 0 || N_out <= 0 || K_in <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(n_eslots));
+
+    for (int base = 0; base < n_slots; base += kMixLoraBatchMaxSlots) {
+        MixLoraBatchQ8Param param{};
+        const int count = (base + kMixLoraBatchMaxSlots <= n_slots) ? kMixLoraBatchMaxSlots : (n_slots - base);
+        param.n_slots = count;
+        bool any_active = false;
+        for (int i = 0; i < count; ++i) {
+            param.slots[i] = slots[base + i];
+            if (param.slots[i].A_q8 && param.slots[i].B_q8 &&
+                param.slots[i].rank > 0 && param.slots[i].eff_scale != 0.0f) {
+                any_active = true;
+            }
+        }
+        if (!any_active) continue;
+        hipLaunchKernelGGL(
+            mix_lora_batch_3d_moe_q8_0_kernel,
+            grid,
+            dim3(256),
+            0, s,
+            param, d_x, d_top_ids, d_y, top_k, N_out, K_in,
+            broadcast_x ? 1 : 0, y_stride, y_col_offset);
+    }
+}
 
 void mix_dense_lora_add_q8_0_f32(
     const uint8_t* d_A_q8,

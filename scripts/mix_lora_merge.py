@@ -6,8 +6,10 @@ full pure-Python fallback).
 Subcommands:
   merge <lora1[@weight]> <lora2[@weight]> [...] -o <output.gguf>
       Compose 2+ GGUF v2/v3 LoRA adapters (F32, F16, BF16, Q8_0) using additive,
-      TIES, DARE, or Gram-Schmidt orthogonal projection, with optional SVD rank/energy
-      compression (2D & 3D MoE) and native FP16 or Q8_0 GGUF v3 output.
+      TIES, DARE, Gram-Schmidt orthogonal projection, or order-independent KnOTS
+      subspace merging, with optional SVD rank/energy/VRAM-budget compression
+      (2D & 3D MoE), per-layer norm equalization, sparse-layer protection, and
+      spectral-balanced native FP16 or Q8_0 GGUF v3 output.
 
   synergy-matrix <lora1[@weight]> <lora2[@weight]> [...]
       Compute pairwise cosine overlap, interference matrix, and recommended
@@ -23,6 +25,7 @@ from __future__ import annotations
 import argparse
 from array import array
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -90,7 +93,7 @@ GGML_TYPE_NAMES: Dict[int, str] = {
     GGML_TYPE_BF16: "BF16",
 }
 
-VALID_MERGE_METHODS = ("additive", "ties", "dare", "orthogonal")
+VALID_MERGE_METHODS = ("additive", "ties", "dare", "orthogonal", "knots")
 VALID_OUT_DTYPES = ("f16", "q8_0")
 
 Q8_0_BLOCK_ELEMS = 32
@@ -262,7 +265,7 @@ def f32_to_q8_0_bytes(values: Sequence[float], *, force_pure_python: bool = Fals
         amax = np.max(np.abs(blocks), axis=1)
         d_f16 = np.clip(amax / 127.0, 0.0, FP16_MAX).astype("<f2")
         d_f32 = d_f16.astype(np.float32)
-        inv_d = np.where(d_f32 != 0.0, 1.0 / d_f32, 0.0)[:, None]
+        inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 != 0.0)[:, None]
         qs = np.clip(np.rint(blocks * inv_d), -127, 127).astype(np.int8)
         packed = np.empty(
             n_blocks,
@@ -1006,6 +1009,821 @@ def _dare_merge_deltas(
     return merged_py
 
 
+def _knots_merge_deltas(
+    slices: Sequence[Any],
+    density: float = 0.7,
+    force_pure_python: bool = False,
+) -> Any:
+    """Order-independent KnOTS subspace merge on dense delta matrices.
+
+    Projects all input adapter deltas into a shared order-independent joint SVD
+    basis ``(U, V^T)`` computed from the symmetric Gram sums
+    ``G_L = sum_i (dW_i @ dW_i^T)`` and ``G_R = sum_i (dW_i^T @ dW_i)``,
+    transforms each adapter into aligned coordinates ``C_i = U^T @ dW_i @ V``,
+    runs TIES (top-k density trimming + dominant sign election + disjoint merge)
+    on ``C_i``, and reconstructs ``dW_KnOTS = U @ C_merged @ V^T``.
+    """
+    m = len(slices)
+    if m == 0:
+        return np.zeros((0, 0), dtype=np.float64) if _use_numpy(force_pure_python) else []
+
+    if _use_numpy(force_pure_python):
+        arrs = [np.asarray(dw, dtype=np.float64) for dw in slices]
+        n_out, k_in = arrs[0].shape
+        if n_out == 0 or k_in == 0:
+            return np.zeros((n_out, k_in), dtype=np.float64)
+        if m == 1:
+            return arrs[0].copy()
+
+        g_left = np.zeros((n_out, n_out), dtype=np.float64)
+        g_right = np.zeros((k_in, k_in), dtype=np.float64)
+        for dw in arrs:
+            g_left += dw @ dw.T
+            g_right += dw.T @ dw
+
+        evals_l, evecs_l = np.linalg.eigh(g_left)
+        evals_r, evecs_r = np.linalg.eigh(g_right)
+        evals_l = evals_l[::-1]
+        evecs_l = evecs_l[:, ::-1]
+        evals_r = evals_r[::-1]
+        evecs_r = evecs_r[:, ::-1]
+
+        max_l = float(evals_l[0]) if len(evals_l) > 0 else 0.0
+        max_r = float(evals_r[0]) if len(evals_r) > 0 else 0.0
+        if max_l <= 1e-24 or max_r <= 1e-24:
+            return np.zeros((n_out, k_in), dtype=np.float64)
+
+        d_u = max(1, int(np.sum(evals_l > 1e-12 * max_l)))
+        d_v = max(1, int(np.sum(evals_r > 1e-12 * max_r)))
+        u = evecs_l[:, :d_u]
+        v = evecs_r[:, :d_v]
+
+        coords = [u.T @ dw @ v for dw in arrs]
+        c_merged = _ties_merge_deltas(coords, d_u, d_v, density, force_pure_python=False)
+        return u @ c_merged @ v.T
+
+    # Pure-Python path
+    n_out = len(slices[0])
+    k_in = len(slices[0][0]) if n_out > 0 else 0
+    if n_out == 0 or k_in == 0:
+        return [[0.0] * k_in for _ in range(n_out)]
+    if m == 1:
+        return [[float(v) for v in row] for row in slices[0]]
+
+    mats: List[List[List[float]]] = [
+        [[float(v) for v in row] for row in dw] for dw in slices
+    ]
+
+    g_left = [[0.0] * n_out for _ in range(n_out)]
+    for dw in mats:
+        for i in range(n_out):
+            dwi = dw[i]
+            gl_i = g_left[i]
+            for j in range(i, n_out):
+                dwj = dw[j]
+                gl_i[j] += sum(dwi[k] * dwj[k] for k in range(k_in))
+    for i in range(n_out):
+        for j in range(i):
+            g_left[i][j] = g_left[j][i]
+
+    g_right = [[0.0] * k_in for _ in range(k_in)]
+    for dw in mats:
+        for o in range(n_out):
+            dwo = dw[o]
+            for i in range(k_in):
+                vi = dwo[i]
+                if vi == 0.0:
+                    continue
+                gr_i = g_right[i]
+                for j in range(i, k_in):
+                    gr_i[j] += vi * dwo[j]
+    for i in range(k_in):
+        for j in range(i):
+            g_right[i][j] = g_right[j][i]
+
+    evals_l, evecs_l = _symmetric_jacobi_eigen_pure(g_left)
+    evals_r, evecs_r = _symmetric_jacobi_eigen_pure(g_right)
+
+    max_l = evals_l[0] if evals_l else 0.0
+    max_r = evals_r[0] if evals_r else 0.0
+    if max_l <= 1e-24 or max_r <= 1e-24:
+        return [[0.0] * k_in for _ in range(n_out)]
+
+    d_u = max(1, sum(1 for ev in evals_l if ev > 1e-12 * max_l))
+    d_v = max(1, sum(1 for ev in evals_r if ev > 1e-12 * max_r))
+
+    u = [[evecs_l[o][c] for c in range(d_u)] for o in range(n_out)]
+    v = [[evecs_r[k][c] for c in range(d_v)] for k in range(k_in)]
+
+    coords_py: List[List[List[float]]] = []
+    for dw in mats:
+        tmp = [
+            [sum(dw[o][k] * v[k][c] for k in range(k_in)) for c in range(d_v)]
+            for o in range(n_out)
+        ]
+        c_i = [
+            [sum(u[o][r] * tmp[o][c] for o in range(n_out)) for c in range(d_v)]
+            for r in range(d_u)
+        ]
+        coords_py.append(c_i)
+
+    c_merged = _ties_merge_deltas(coords_py, d_u, d_v, density, force_pure_python=True)
+
+    uc = [
+        [sum(u[o][r] * c_merged[r][c] for r in range(d_u)) for c in range(d_v)]
+        for o in range(n_out)
+    ]
+    return [
+        [sum(uc[o][c] * v[k][c] for c in range(d_v)) for k in range(k_in)]
+        for o in range(n_out)
+    ]
+
+
+def _knots_svd_slice(
+    slice_inputs: Sequence[Tuple[Sequence[float], Sequence[float], int, float]],
+    n_out: int,
+    k_in: int,
+    density: float,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[Any, List[float], Any]:
+    """Compute thin SVD ``(U, S, Vt)`` of the KnOTS-merged delta for a single slice.
+
+    Uses QR-accelerated low-rank joint basis construction for large matrices
+    (``max(n_out, k_in) > 128`` and ``r_sum < min(n_out, k_in)``) to avoid
+    materializing ``n_out x k_in`` dense deltas, and exact dense Gram sums
+    via ``_knots_merge_deltas`` for smaller matrices.
+    """
+    m = len(slice_inputs)
+    if m == 1:
+        a0, b0, r0, s0 = slice_inputs[0]
+        a_cat, b_cat, r_cat = _concat_slice_factors([(a0, b0, r0, s0)], n_out, k_in)
+        return _svd_decompose_low_rank_slice(
+            b_cat, a_cat, n_out, r_cat, k_in, force_pure_python=force_pure_python
+        )
+
+    r_sum = sum(r_i for _a, _b, r_i, _s in slice_inputs)
+    if _use_numpy(force_pure_python) and max(n_out, k_in) > 128 and r_sum < min(n_out, k_in):
+        factors: List[Tuple[Any, Any]] = []
+        ml_blocks: List[Any] = []
+        mr_blocks: List[Any] = []
+        for a_i, b_i, r_i, s_i in slice_inputs:
+            a_np = np.asarray(a_i, dtype=np.float64).reshape(r_i, k_in)
+            b_np = np.asarray(b_i, dtype=np.float64).reshape(n_out, r_i) * s_i
+            factors.append((a_np, b_np))
+            ev_a, vec_a = np.linalg.eigh(a_np @ a_np.T)
+            sq_a = np.sqrt(np.maximum(0.0, ev_a))
+            ml_blocks.append(b_np @ (vec_a * sq_a[None, :]))
+            ev_b, vec_b = np.linalg.eigh(b_np.T @ b_np)
+            sq_b = np.sqrt(np.maximum(0.0, ev_b))
+            mr_blocks.append(a_np.T @ (vec_b * sq_b[None, :]))
+
+        ml = np.hstack(ml_blocks)
+        mr = np.hstack(mr_blocks)
+        ql, rl = np.linalg.qr(ml, mode="reduced")
+        qr, rr = np.linalg.qr(mr, mode="reduced")
+        evals_l, el = np.linalg.eigh(rl @ rl.T)
+        evals_r, er = np.linalg.eigh(rr @ rr.T)
+        evals_l = evals_l[::-1]
+        el = el[:, ::-1]
+        evals_r = evals_r[::-1]
+        er = er[:, ::-1]
+
+        max_l = float(evals_l[0]) if len(evals_l) > 0 else 0.0
+        max_r = float(evals_r[0]) if len(evals_r) > 0 else 0.0
+        if max_l <= 1e-24 or max_r <= 1e-24:
+            return (
+                np.zeros((n_out, 1), dtype=np.float64),
+                [0.0],
+                np.zeros((1, k_in), dtype=np.float64),
+            )
+
+        d_u = max(1, int(np.sum(evals_l > 1e-12 * max_l)))
+        d_v = max(1, int(np.sum(evals_r > 1e-12 * max_r)))
+        u_basis = ql @ el[:, :d_u]
+        v_basis = qr @ er[:, :d_v]
+
+        coords = [(u_basis.T @ b_np) @ (a_np @ v_basis) for a_np, b_np in factors]
+        c_merged = _ties_merge_deltas(coords, d_u, d_v, density, force_pure_python=False)
+        uc, s, vtc = np.linalg.svd(c_merged, full_matrices=False)
+        return u_basis @ uc, [float(x) for x in s], vtc @ v_basis.T
+
+    deltas: List[Any] = []
+    for a_i, b_i, r_i, s_i in slice_inputs:
+        if _use_numpy(force_pure_python):
+            b_np = np.asarray(b_i, dtype=np.float64).reshape(n_out, r_i)
+            a_np = np.asarray(a_i, dtype=np.float64).reshape(r_i, k_in)
+            deltas.append((b_np @ a_np) * s_i)
+        else:
+            deltas.append(_matmul_f64_pure(b_i, a_i, n_out, r_i, k_in, scale=s_i))
+    dw_merged = _knots_merge_deltas(deltas, density=density, force_pure_python=force_pure_python)
+    return _svd_decompose_slice(dw_merged, n_out, k_in, force_pure_python=force_pure_python)
+
+
+def _equalize_q8_factors(
+    a_merged: array,
+    b_merged: array,
+    n_out: int,
+    rank: int,
+    k_in: int,
+    n_exp: int,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[array, array]:
+    """Balance per-rank infinity norms between A and B before Q8_0 quantization.
+
+    For each slice and rank index ``r``, computes ``max_a = max(|A[r, :]|)`` and
+    ``max_b = max(|B[:, r]|)``; if both ``> 1e-12``, computes ``s = sqrt(max_a / max_b)``
+    and scales ``B[:, r] *= s``, ``A[r, :] /= s`` so ``B @ A`` is unchanged while
+    equalizing 8-bit dynamic range across both matrices.
+    """
+    n_slices = n_exp if n_exp > 0 else 1
+    if rank <= 0 or n_out <= 0 or k_in <= 0:
+        return a_merged, b_merged
+
+    if _use_numpy(force_pure_python):
+        a_np = np.asarray(a_merged, dtype=np.float64).reshape(n_slices, rank, k_in).copy()
+        b_np = np.asarray(b_merged, dtype=np.float64).reshape(n_slices, n_out, rank).copy()
+        max_a = np.max(np.abs(a_np), axis=2)
+        max_b = np.max(np.abs(b_np), axis=1)
+        valid = (max_a > 1e-12) & (max_b > 1e-12)
+        scale = np.ones((n_slices, rank), dtype=np.float64)
+        scale[valid] = np.sqrt(max_a[valid] / max_b[valid])
+        b_np *= scale[:, None, :]
+        a_np /= scale[:, :, None]
+        a_out = array("f")
+        a_out.frombytes(a_np.astype("<f4").tobytes())
+        b_out = array("f")
+        b_out.frombytes(b_np.astype("<f4").tobytes())
+        if sys.byteorder != "little":
+            a_out.byteswap()
+            b_out.byteswap()
+        return a_out, b_out
+
+    a_out = array("f", a_merged)
+    b_out = array("f", b_merged)
+    a_slice_stride = rank * k_in
+    b_slice_stride = n_out * rank
+    for e in range(n_slices):
+        a_base = e * a_slice_stride
+        b_base = e * b_slice_stride
+        for r in range(rank):
+            a_row_start = a_base + r * k_in
+            max_a = 0.0
+            for k in range(k_in):
+                v = abs(a_out[a_row_start + k])
+                if v > max_a:
+                    max_a = v
+            max_b = 0.0
+            for o in range(n_out):
+                v = abs(b_out[b_base + o * rank + r])
+                if v > max_b:
+                    max_b = v
+            if max_a > 1e-12 and max_b > 1e-12:
+                s = math.sqrt(max_a / max_b)
+                inv_s = 1.0 / s
+                for k in range(k_in):
+                    a_out[a_row_start + k] *= inv_s
+                for o in range(n_out):
+                    b_out[b_base + o * rank + r] *= s
+    return a_out, b_out
+
+
+def _solve_linear_pure(
+    mat: Sequence[Sequence[float]],
+    rhs: Sequence[Sequence[float]],
+) -> List[List[float]]:
+    """Pure-Python Gaussian elimination with partial pivoting for ``r x r`` system ``mat @ X = rhs``."""
+    r = len(mat)
+    if r == 0:
+        return []
+    p = len(rhs[0]) if rhs else 0
+    a = [list(row) for row in mat]
+    b = [list(row) for row in rhs]
+
+    for col in range(r):
+        piv_row = col
+        piv_abs = abs(a[col][col])
+        for row in range(col + 1, r):
+            v = abs(a[row][col])
+            if v > piv_abs:
+                piv_abs = v
+                piv_row = row
+        if piv_row != col:
+            a[col], a[piv_row] = a[piv_row], a[col]
+            b[col], b[piv_row] = b[piv_row], b[col]
+        piv = a[col][col]
+        if abs(piv) < 1e-30:
+            continue
+        inv_piv = 1.0 / piv
+        a_col = a[col]
+        b_col = b[col]
+        for row in range(col + 1, r):
+            factor = a[row][col] * inv_piv
+            if factor == 0.0:
+                continue
+            a_row = a[row]
+            a_row[col] = 0.0
+            for c in range(col + 1, r):
+                a_row[c] -= factor * a_col[c]
+            b_row = b[row]
+            for j in range(p):
+                b_row[j] -= factor * b_col[j]
+
+    x = [[0.0] * p for _ in range(r)]
+    for row in range(r - 1, -1, -1):
+        piv = a[row][row]
+        if abs(piv) < 1e-30:
+            continue
+        inv_piv = 1.0 / piv
+        a_row = a[row]
+        b_row = b[row]
+        x_row = x[row]
+        for j in range(p):
+            s = b_row[j]
+            for c in range(row + 1, r):
+                s -= a_row[c] * x[c][j]
+            x_row[j] = s * inv_piv
+    return x
+
+
+def _slice_signal_and_error_sq(
+    a0: Sequence[float],
+    b0: Sequence[float],
+    a_hat: Sequence[float],
+    b_hat: Sequence[float],
+    n_out: int,
+    rank: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> Tuple[float, float]:
+    """Compute ``(||B0@A0||_F^2, ||B0@A0 - B_hat@A_hat||_F^2)`` accurately for one slice."""
+    if _use_numpy(force_pure_python):
+        a0_np = np.asarray(a0, dtype=np.float64).reshape(rank, k_in)
+        b0_np = np.asarray(b0, dtype=np.float64).reshape(n_out, rank)
+        ah_np = np.asarray(a_hat, dtype=np.float64).reshape(rank, k_in)
+        bh_np = np.asarray(b_hat, dtype=np.float64).reshape(n_out, rank)
+        sig_sq = max(0.0, float(np.sum((b0_np.T @ b0_np) * (a0_np @ a0_np.T))))
+        if n_out * k_in <= 65536:
+            diff = (b0_np @ a0_np) - (bh_np @ ah_np)
+            err_sq = float(np.sum(diff * diff))
+        else:
+            b_cat = np.hstack([b0_np, -bh_np])
+            a_cat_t = np.hstack([a0_np.T, ah_np.T])
+            rb = np.linalg.qr(b_cat, mode="r")
+            ra = np.linalg.qr(a_cat_t, mode="r")
+            core = rb @ ra.T
+            err_sq = float(np.sum(core * core))
+        return sig_sq, max(0.0, err_sq)
+
+    if n_out * k_in <= 65536:
+        dw0 = _matmul_f64_pure(b0, a0, n_out, rank, k_in)
+        dwh = _matmul_f64_pure(b_hat, a_hat, n_out, rank, k_in)
+        sig_sq = 0.0
+        err_sq = 0.0
+        for o in range(n_out):
+            r0 = dw0[o]
+            rh = dwh[o]
+            for k in range(k_in):
+                v0 = r0[k]
+                d = v0 - rh[k]
+                sig_sq += v0 * v0
+                err_sq += d * d
+        return sig_sq, err_sq
+
+    sig_sq = max(
+        0.0,
+        _pair_slice_inner_product(a0, b0, rank, 1.0, a0, b0, rank, 1.0, n_out, k_in, force_pure_python=True),
+    )
+    hat_sq = max(
+        0.0,
+        _pair_slice_inner_product(a_hat, b_hat, rank, 1.0, a_hat, b_hat, rank, 1.0, n_out, k_in, force_pure_python=True),
+    )
+    cross = _pair_slice_inner_product(a0, b0, rank, 1.0, a_hat, b_hat, rank, 1.0, n_out, k_in, force_pure_python=True)
+    return sig_sq, max(0.0, sig_sq + hat_sq - 2.0 * cross)
+
+
+def _als_step_b_slice(
+    a0: Sequence[float],
+    b0: Sequence[float],
+    a_hat: Sequence[float],
+    n_out: int,
+    rank: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> array:
+    """Solve ridge-stabilized ``B_new = (ΔW @ A_hat^T) @ inv(A_hat @ A_hat^T + lambda * I)``."""
+    if _use_numpy(force_pure_python):
+        a0_np = np.asarray(a0, dtype=np.float64).reshape(rank, k_in)
+        b0_np = np.asarray(b0, dtype=np.float64).reshape(n_out, rank)
+        ah_np = np.asarray(a_hat, dtype=np.float64).reshape(rank, k_in)
+        ga = ah_np @ ah_np.T
+        tr_a = float(np.trace(ga))
+        lam = 1e-6 * (tr_a / float(rank)) + 1e-12
+        ga_reg = ga + lam * np.eye(rank, dtype=np.float64)
+        rhs_b = b0_np @ (a0_np @ ah_np.T)  # (n_out, rank)
+        b_new = np.linalg.solve(ga_reg, rhs_b.T).T
+        out = array("f")
+        out.frombytes(b_new.astype("<f4").tobytes())
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out
+
+    # Pure-Python path
+    ga = [[0.0] * rank for _ in range(rank)]
+    ca = [[0.0] * rank for _ in range(rank)]
+    for i in range(rank):
+        ai_off = i * k_in
+        for j in range(rank):
+            aj_off = j * k_in
+            s_ga = 0.0
+            s_ca = 0.0
+            for k in range(k_in):
+                ah_jk = a_hat[aj_off + k]
+                s_ga += a_hat[ai_off + k] * ah_jk
+                s_ca += a0[ai_off + k] * ah_jk
+            ga[i][j] = s_ga
+            ca[i][j] = s_ca
+    tr_a = sum(ga[i][i] for i in range(rank))
+    lam = 1e-6 * (tr_a / float(rank)) + 1e-12
+    for i in range(rank):
+        ga[i][i] += lam
+
+    # rhs_b_t[j][o] = sum_i b0[o, i] * ca[i][j]
+    rhs_b_t = [[0.0] * n_out for _ in range(rank)]
+    for o in range(n_out):
+        b_off = o * rank
+        for j in range(rank):
+            acc = 0.0
+            for i in range(rank):
+                acc += b0[b_off + i] * ca[i][j]
+            rhs_b_t[j][o] = acc
+
+    b_new_t = _solve_linear_pure(ga, rhs_b_t)
+    out = array("f", [0.0] * (n_out * rank))
+    for o in range(n_out):
+        b_off = o * rank
+        for j in range(rank):
+            out[b_off + j] = b_new_t[j][o]
+    return out
+
+
+def _als_step_a_slice(
+    a0: Sequence[float],
+    b0: Sequence[float],
+    b_hat: Sequence[float],
+    n_out: int,
+    rank: int,
+    k_in: int,
+    *,
+    force_pure_python: bool = False,
+) -> array:
+    """Solve ridge-stabilized ``A_new = inv(B_hat^T @ B_hat + lambda * I) @ (B_hat^T @ ΔW)``."""
+    if _use_numpy(force_pure_python):
+        a0_np = np.asarray(a0, dtype=np.float64).reshape(rank, k_in)
+        b0_np = np.asarray(b0, dtype=np.float64).reshape(n_out, rank)
+        bh_np = np.asarray(b_hat, dtype=np.float64).reshape(n_out, rank)
+        gb = bh_np.T @ bh_np
+        tr_b = float(np.trace(gb))
+        lam = 1e-6 * (tr_b / float(rank)) + 1e-12
+        gb_reg = gb + lam * np.eye(rank, dtype=np.float64)
+        rhs_a = (bh_np.T @ b0_np) @ a0_np  # (rank, k_in)
+        a_new = np.linalg.solve(gb_reg, rhs_a)
+        out = array("f")
+        out.frombytes(a_new.astype("<f4").tobytes())
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out
+
+    # Pure-Python path
+    gb = [[0.0] * rank for _ in range(rank)]
+    cb = [[0.0] * rank for _ in range(rank)]
+    for o in range(n_out):
+        off = o * rank
+        for i in range(rank):
+            bh_oi = b_hat[off + i]
+            if bh_oi == 0.0:
+                continue
+            gb_i = gb[i]
+            cb_i = cb[i]
+            for j in range(rank):
+                gb_i[j] += bh_oi * b_hat[off + j]
+                cb_i[j] += bh_oi * b0[off + j]
+    tr_b = sum(gb[i][i] for i in range(rank))
+    lam = 1e-6 * (tr_b / float(rank)) + 1e-12
+    for i in range(rank):
+        gb[i][i] += lam
+
+    # rhs_a[i][k] = sum_j cb[i][j] * a0[j, k]
+    rhs_a = [[0.0] * k_in for _ in range(rank)]
+    for i in range(rank):
+        cb_i = cb[i]
+        row = rhs_a[i]
+        for j in range(rank):
+            c_ij = cb_i[j]
+            if c_ij == 0.0:
+                continue
+            a_off = j * k_in
+            for k in range(k_in):
+                row[k] += c_ij * a0[a_off + k]
+
+    a_new = _solve_linear_pure(gb, rhs_a)
+    out = array("f", [0.0] * (rank * k_in))
+    for i in range(rank):
+        a_off = i * k_in
+        row = a_new[i]
+        for k in range(k_in):
+            out[a_off + k] = row[k]
+    return out
+
+
+def _als_refine_q8_pair(
+    a_merged: array,
+    b_merged: array,
+    n_out: int,
+    rank: int,
+    k_in: int,
+    n_exp: int,
+    *,
+    refine_iters: int = 2,
+    force_pure_python: bool = False,
+) -> Tuple[int, bytes, bool, int, bytes, bool, float, float, bool]:
+    """Encode a LoRA pair to Q8_0 (with F16 fallback if not divisible by 32) and run
+    monotone-safe Alternating Least-Squares (ALS) quantization error compensation.
+
+    Returns ``(a_ttype, a_bytes, a_fb, b_ttype, b_bytes, b_fb, signal_sq, error_sq, refined)``.
+    """
+    n_slices = n_exp if n_exp > 0 else 1
+    a_stride = rank * k_in
+    b_stride = n_out * rank
+    a_can_q8 = (len(a_merged) % Q8_0_BLOCK_ELEMS == 0)
+    b_can_q8 = (len(b_merged) % Q8_0_BLOCK_ELEMS == 0)
+
+    def _enc_dec(vals: Sequence[float], can_q8: bool) -> Tuple[int, bytes, bool, array]:
+        if can_q8:
+            raw = f32_to_q8_0_bytes(vals, force_pure_python=force_pure_python)
+            hat = q8_0_bytes_to_f32_array(raw, len(vals), force_pure_python=force_pure_python)
+            return GGML_TYPE_Q8_0, raw, False, hat
+        raw = f32_to_f16_bytes(vals)
+        hat = f16_bytes_to_f32_array(raw, len(vals))
+        return GGML_TYPE_F16, raw, True, hat
+
+    def _total_sig_err(a_hat_all: Sequence[float], b_hat_all: Sequence[float]) -> Tuple[float, float]:
+        tot_sig = 0.0
+        tot_err = 0.0
+        for e in range(n_slices):
+            a0_e = a_merged[e * a_stride:(e + 1) * a_stride]
+            b0_e = b_merged[e * b_stride:(e + 1) * b_stride]
+            ah_e = a_hat_all[e * a_stride:(e + 1) * a_stride]
+            bh_e = b_hat_all[e * b_stride:(e + 1) * b_stride]
+            s_sq, e_sq = _slice_signal_and_error_sq(
+                a0_e, b0_e, ah_e, bh_e, n_out, rank, k_in,
+                force_pure_python=force_pure_python,
+            )
+            tot_sig += s_sq
+            tot_err += e_sq
+        return tot_sig, tot_err
+
+    # Per-slice independent ALS when multiple slices are each Q8_0 block-aligned
+    per_slice_aligned = (
+        n_slices > 1
+        and a_can_q8
+        and b_can_q8
+        and (a_stride % Q8_0_BLOCK_ELEMS == 0)
+        and (b_stride % Q8_0_BLOCK_ELEMS == 0)
+    )
+
+    if per_slice_aligned and refine_iters > 0 and rank > 0:
+        a_chunks: List[bytes] = []
+        b_chunks: List[bytes] = []
+        total_sig_sq = 0.0
+        total_err_sq = 0.0
+        any_refined = False
+
+        for e in range(n_slices):
+            a0_e = a_merged[e * a_stride:(e + 1) * a_stride]
+            b0_e = b_merged[e * b_stride:(e + 1) * b_stride]
+            _, best_ab, _, best_ah = _enc_dec(a0_e, True)
+            _, best_bb, _, best_bh = _enc_dec(b0_e, True)
+            sig_e, best_err_e = _slice_signal_and_error_sq(
+                a0_e, b0_e, best_ah, best_bh, n_out, rank, k_in,
+                force_pure_python=force_pure_python,
+            )
+            cur_ah = best_ah
+            if sig_e > 0.0 and best_err_e > 1e-30:
+                for _it in range(refine_iters):
+                    b_new_e = _als_step_b_slice(
+                        a0_e, b0_e, cur_ah, n_out, rank, k_in,
+                        force_pure_python=force_pure_python,
+                    )
+                    _, cand_bb, _, cand_bh = _enc_dec(b_new_e, True)
+                    a_new_e = _als_step_a_slice(
+                        a0_e, b0_e, cand_bh, n_out, rank, k_in,
+                        force_pure_python=force_pure_python,
+                    )
+                    _, cand_ab, _, cand_ah = _enc_dec(a_new_e, True)
+                    _, cand_err_e = _slice_signal_and_error_sq(
+                        a0_e, b0_e, cand_ah, cand_bh, n_out, rank, k_in,
+                        force_pure_python=force_pure_python,
+                    )
+                    cur_ah = cand_ah
+                    if cand_err_e < best_err_e:
+                        best_err_e = cand_err_e
+                        best_ab = cand_ab
+                        best_bb = cand_bb
+                        any_refined = True
+            a_chunks.append(best_ab)
+            b_chunks.append(best_bb)
+            total_sig_sq += sig_e
+            total_err_sq += best_err_e
+
+        return (
+            GGML_TYPE_Q8_0, b"".join(a_chunks), False,
+            GGML_TYPE_Q8_0, b"".join(b_chunks), False,
+            total_sig_sq, total_err_sq, any_refined,
+        )
+
+    a_ttype, best_a_bytes, a_fb, best_a_hat = _enc_dec(a_merged, a_can_q8)
+    b_ttype, best_b_bytes, b_fb, best_b_hat = _enc_dec(b_merged, b_can_q8)
+    signal_sq, best_err_sq = _total_sig_err(best_a_hat, best_b_hat)
+
+    if refine_iters <= 0 or not (a_can_q8 or b_can_q8) or rank <= 0 or signal_sq <= 0.0 or best_err_sq <= 1e-30:
+        return (
+            a_ttype, best_a_bytes, a_fb,
+            b_ttype, best_b_bytes, b_fb,
+            signal_sq, best_err_sq, False,
+        )
+
+    cur_a_hat = best_a_hat
+    refined = False
+    for _it in range(refine_iters):
+        b_new_all = array("f")
+        for e in range(n_slices):
+            a0_e = a_merged[e * a_stride:(e + 1) * a_stride]
+            b0_e = b_merged[e * b_stride:(e + 1) * b_stride]
+            ah_e = cur_a_hat[e * a_stride:(e + 1) * a_stride]
+            b_new_all.extend(
+                _als_step_b_slice(a0_e, b0_e, ah_e, n_out, rank, k_in, force_pure_python=force_pure_python)
+            )
+        _, cand_b_bytes, _, cand_b_hat = _enc_dec(b_new_all, b_can_q8)
+
+        a_new_all = array("f")
+        for e in range(n_slices):
+            a0_e = a_merged[e * a_stride:(e + 1) * a_stride]
+            b0_e = b_merged[e * b_stride:(e + 1) * b_stride]
+            bh_e = cand_b_hat[e * b_stride:(e + 1) * b_stride]
+            a_new_all.extend(
+                _als_step_a_slice(a0_e, b0_e, bh_e, n_out, rank, k_in, force_pure_python=force_pure_python)
+            )
+        _, cand_a_bytes, _, cand_a_hat = _enc_dec(a_new_all, a_can_q8)
+
+        _, cand_err_sq = _total_sig_err(cand_a_hat, cand_b_hat)
+        cur_a_hat = cand_a_hat
+        if cand_err_sq < best_err_sq:
+            best_err_sq = cand_err_sq
+            best_a_bytes = cand_a_bytes
+            best_b_bytes = cand_b_bytes
+            refined = True
+
+    return (
+        a_ttype, best_a_bytes, a_fb,
+        b_ttype, best_b_bytes, b_fb,
+        signal_sq, best_err_sq, refined,
+    )
+
+
+def _prune_live_svd_rank(
+    per_slice_svd: Sequence[Tuple[Any, Sequence[float], Any]],
+    r_before: int,
+    prune_threshold: float,
+) -> Tuple[int, int]:
+    """Prune trailing singular values ``s[k] < prune_threshold * s[0]``.
+
+    Always keeps rank >= 1 if ``s[0] > prune_threshold * 1e-2``.
+    Returns ``(r_after, pruned_rank_count)``.
+    """
+    if prune_threshold <= 0.0 or r_before <= 1:
+        return r_before, 0
+    live_ranks: List[int] = []
+    for _u, s_vals, _vt in per_slice_svd:
+        if not s_vals:
+            live_ranks.append(0)
+            continue
+        s0 = float(s_vals[0])
+        if s0 <= prune_threshold * 1e-2:
+            live_ranks.append(0)
+            continue
+        cutoff = prune_threshold * s0
+        r_slice = 0
+        for s in s_vals[:r_before]:
+            if float(s) >= cutoff:
+                r_slice += 1
+            else:
+                break
+        live_ranks.append(max(1, r_slice))
+    r_after = max(1, min(r_before, max(live_ranks) if live_ranks else 1))
+    return r_after, max(0, r_before - r_after)
+
+
+def _estimate_pair_payload_bytes(
+    k_in: int,
+    n_out: int,
+    n_exp: int,
+    rank: int,
+    out_dtype: str,
+) -> int:
+    """Estimate exact encoded payload bytes for a merged (lora_a, lora_b) pair."""
+    n_slices = n_exp if n_exp > 0 else 1
+    a_elems = n_slices * rank * k_in
+    b_elems = n_slices * n_out * rank
+    if out_dtype == "q8_0":
+        a_bytes = (
+            (a_elems // Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES
+            if (a_elems % Q8_0_BLOCK_ELEMS == 0)
+            else a_elems * 2
+        )
+        b_bytes = (
+            (b_elems // Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES
+            if (b_elems % Q8_0_BLOCK_ELEMS == 0)
+            else b_elems * 2
+        )
+        return a_bytes + b_bytes
+    return (a_elems + b_elems) * 2
+
+
+def _allocate_rank_budget(
+    entries: Sequence[Dict[str, Any]],
+    rank_budget_mib: float,
+    out_dtype: str,
+) -> Dict[str, int]:
+    """Greedily allocate per-tensor SVD ranks globally by marginal spectral energy per byte.
+
+    Guarantees ``rank >= 1`` for every active tensor, then iteratively adds rank slots
+    in descending order of ``sum(sigma_k^2) / bytes_per_rank`` while keeping total
+    estimated output payload bytes within ``rank_budget_mib * 1024 * 1024``.
+    """
+    budget_bytes = rank_budget_mib * 1024.0 * 1024.0
+    bytes_per_elem = (Q8_0_BLOCK_BYTES / float(Q8_0_BLOCK_ELEMS)) if out_dtype == "q8_0" else 2.0
+
+    allocated: Dict[str, int] = {}
+    used_bytes = 0
+    by_base: Dict[str, Dict[str, Any]] = {}
+    heap: List[Tuple[float, float, str, int]] = []
+
+    def _slot_energy(per_slice_svd: Sequence[Tuple[Any, List[float], Any]], slot_idx: int) -> float:
+        total = 0.0
+        for _u, s_vals, _vt in per_slice_svd:
+            if slot_idx < len(s_vals):
+                sv = float(s_vals[slot_idx])
+                total += sv * sv
+        return total
+
+    for entry in entries:
+        base = entry["base"]
+        k_in = entry["k_in"]
+        n_out = entry["n_out"]
+        n_exp = entry["n_exp"]
+        n_slices = n_exp if n_exp > 0 else 1
+        r_max = entry["r_max"]
+        bpr = max(1.0, float(n_slices * (k_in + n_out)) * bytes_per_elem)
+        entry["bytes_per_rank"] = bpr
+        by_base[base] = entry
+        allocated[base] = 1
+        used_bytes += _estimate_pair_payload_bytes(k_in, n_out, n_exp, 1, out_dtype)
+
+        if r_max > 1:
+            e1 = _slot_energy(entry["per_slice_svd"], 1)
+            if e1 > 0.0:
+                heapq.heappush(heap, (-(e1 / bpr), -e1, base, 1))
+
+    while heap:
+        _neg_score, _neg_e, base, slot_idx = heapq.heappop(heap)
+        entry = by_base[base]
+        cur_r = allocated[base]
+        if slot_idx != cur_r:
+            continue
+        new_r = cur_r + 1
+        old_b = _estimate_pair_payload_bytes(
+            entry["k_in"], entry["n_out"], entry["n_exp"], cur_r, out_dtype
+        )
+        new_b = _estimate_pair_payload_bytes(
+            entry["k_in"], entry["n_out"], entry["n_exp"], new_r, out_dtype
+        )
+        delta_b = new_b - old_b
+        if used_bytes + delta_b <= budget_bytes:
+            allocated[base] = new_r
+            used_bytes += delta_b
+            if new_r < entry["r_max"]:
+                next_e = _slot_energy(entry["per_slice_svd"], new_r)
+                if next_e > 0.0:
+                    bpr = entry["bytes_per_rank"]
+                    heapq.heappush(heap, (-(next_e / bpr), -next_e, base, new_r))
+
+    return allocated
+
+
 # ---------------------------------------------------------------------------
 # GGUF v2/v3 Reader & v3 Writer
 # ---------------------------------------------------------------------------
@@ -1407,94 +2225,25 @@ def _concat_slice_factors(
     return a_cat, b_cat, r_sum
 
 
-def _compose_pair_tensors(
+def _compute_pair_svd_slices(
     base: str,
     contributors: Sequence[Tuple[Dict[str, Any], float, str]],
+    eff_scales: Sequence[float],
     *,
     method: str,
     ties_density: float,
     dare_drop_rate: float,
     seed: int,
-    svd_rank: Optional[int],
-    svd_energy: Optional[float],
     force_pure_python: bool = False,
-) -> Tuple[array, array, int, List[int], List[int]]:
-    """Compose all contributing adapters for a single 2D or 3D LoRA tensor pair.
-
-    Returns ``(a_merged, b_merged, r_merged, dims_a, dims_b)``.
-    """
+) -> List[Tuple[Any, List[float], Any]]:
+    """Compute per-slice thin SVD ``(U, S_list, Vt)`` for a composed 2D or 3D LoRA tensor pair."""
     ref = contributors[0][0]
     k_in = ref["k_in"]
     n_out = ref["n_out"]
     n_exp = ref["n_exp"]
     n_slices = n_exp if n_exp > 0 else 1
-
-    eff_scales = [
-        compute_effective_scale(pair["alpha"], pair["rank"], weight)
-        for pair, weight, _p in contributors
-    ]
-    r_sum = sum(pair["rank"] for pair, _w, _p in contributors)
-    wants_svd = (svd_rank is not None) or (svd_energy is not None)
-
-    # Fast exact concatenation path for additive without SVD (100% backward-compatible)
-    if method == "additive" and not wants_svd:
-        a_merged = array("f")
-        b_merged = array("f")
-        for e in range(n_slices):
-            slice_inputs = [
-                (*_extract_expert_slice(pair, e), pair["rank"], scale_i)
-                for (pair, _w, _p), scale_i in zip(contributors, eff_scales)
-            ]
-            a_e, b_e, _ = _concat_slice_factors(slice_inputs, n_out, k_in)
-            a_merged.extend(a_e)
-            b_merged.extend(b_e)
-        dims_a = [k_in, r_sum] if n_exp == 0 else [k_in, r_sum, n_exp]
-        dims_b = [r_sum, n_out] if n_exp == 0 else [r_sum, n_out, n_exp]
-        return a_merged, b_merged, r_sum, dims_a, dims_b
-
-    # Orthogonal projection without SVD: exact Gram-Schmidt weights folded into B_i
-    if method == "orthogonal" and not wants_svd:
-        a_merged = array("f")
-        b_merged = array("f")
-        m = len(contributors)
-        for e in range(n_slices):
-            extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
-            gram = [[0.0] * m for _ in range(m)]
-            for i in range(m):
-                ai, bi = extracted[i]
-                ri = contributors[i][0]["rank"]
-                si = eff_scales[i]
-                for j in range(i, m):
-                    aj, bj = extracted[j]
-                    rj = contributors[j][0]["rank"]
-                    sj = eff_scales[j]
-                    val = _pair_slice_inner_product(
-                        ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
-                        force_pure_python=force_pure_python,
-                    )
-                    gram[i][j] = val
-                    gram[j][i] = val
-            _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
-            slice_inputs = [
-                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
-                for i in range(m)
-            ]
-            a_e, b_e, _ = _concat_slice_factors(slice_inputs, n_out, k_in)
-            a_merged.extend(a_e)
-            b_merged.extend(b_e)
-        dims_a = [k_in, r_sum] if n_exp == 0 else [k_in, r_sum, n_exp]
-        dims_b = [r_sum, n_out] if n_exp == 0 else [r_sum, n_out, n_exp]
-        return a_merged, b_merged, r_sum, dims_a, dims_b
-
-    # SVD-backed paths:
-    #   - additive + SVD
-    #   - orthogonal + SVD
-    #   - ties (with or without explicit SVD args)
-    #   - dare (with or without explicit SVD args)
-    default_rank = min(r_sum, min(n_out, k_in))
-    per_slice_svd: List[Tuple[Any, List[float], Any]] = []
-    per_slice_ranks: List[int] = []
     m = len(contributors)
+    per_slice_svd: List[Tuple[Any, List[float], Any]] = []
 
     for e in range(n_slices):
         extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
@@ -1532,6 +2281,14 @@ def _compose_pair_tensors(
             u, s_vals, vt = _svd_decompose_low_rank_slice(
                 b_cat, a_cat, n_out, r_cat, k_in, force_pure_python=force_pure_python
             )
+        elif method == "knots":
+            slice_inputs = [
+                (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i])
+                for i in range(m)
+            ]
+            u, s_vals, vt = _knots_svd_slice(
+                slice_inputs, n_out, k_in, ties_density, force_pure_python=force_pure_python
+            )
         elif method in ("ties", "dare"):
             deltas: List[Any] = []
             for i in range(m):
@@ -1559,9 +2316,217 @@ def _compose_pair_tensors(
         else:
             raise ValueError(f"Unsupported merge method {method!r}")
 
-        r_e = _select_svd_rank(s_vals, svd_rank, svd_energy, default_rank)
         per_slice_svd.append((u, s_vals, vt))
-        per_slice_ranks.append(r_e)
+
+    return per_slice_svd
+
+
+def _compute_max_single_contributor_norm(
+    contributors: Sequence[Tuple[Dict[str, Any], float, str]],
+    eff_scales: Sequence[float],
+    n_out: int,
+    k_in: int,
+    n_slices: int,
+    *,
+    force_pure_python: bool = False,
+) -> float:
+    """Compute ``max_i ||Delta W_i||_F`` across all contributors for a tensor pair."""
+    max_norm = 0.0
+    for (pair, _w, _p), scale_i in zip(contributors, eff_scales):
+        norm_sq = 0.0
+        r_i = pair["rank"]
+        for e in range(n_slices):
+            ai, bi = _extract_expert_slice(pair, e)
+            norm_sq += _pair_slice_inner_product(
+                ai, bi, r_i, scale_i, ai, bi, r_i, scale_i, n_out, k_in,
+                force_pure_python=force_pure_python,
+            )
+        n_i = math.sqrt(max(0.0, norm_sq))
+        if n_i > max_norm:
+            max_norm = n_i
+    return max_norm
+
+
+def _compute_merged_factors_norm(
+    a_merged: Sequence[float],
+    b_merged: Sequence[float],
+    n_out: int,
+    rank: int,
+    k_in: int,
+    n_slices: int,
+    *,
+    force_pure_python: bool = False,
+) -> float:
+    """Compute ``||B_merged @ A_merged||_F`` across all slices without dense materialization."""
+    norm_sq = 0.0
+    a_stride = rank * k_in
+    b_stride = n_out * rank
+    for e in range(n_slices):
+        a_e = a_merged[e * a_stride:(e + 1) * a_stride]
+        b_e = b_merged[e * b_stride:(e + 1) * b_stride]
+        norm_sq += _pair_slice_inner_product(
+            a_e, b_e, rank, 1.0, a_e, b_e, rank, 1.0, n_out, k_in,
+            force_pure_python=force_pure_python,
+        )
+    return math.sqrt(max(0.0, norm_sq))
+
+
+def _compose_pair_tensors(
+    base: str,
+    contributors: Sequence[Tuple[Dict[str, Any], float, str]],
+    *,
+    method: str,
+    ties_density: float,
+    dare_drop_rate: float,
+    seed: int,
+    svd_rank: Optional[int],
+    svd_energy: Optional[float],
+    norm_cap_ratio: Optional[float] = None,
+    sparse_layer_boost: float = 1.0,
+    prune_threshold: float = 1e-4,
+    force_pure_python: bool = False,
+) -> Tuple[array, array, int, List[int], List[int], Dict[str, Any]]:
+    """Compose all contributing adapters for a single 2D or 3D LoRA tensor pair.
+
+    Returns ``(a_merged, b_merged, r_merged, dims_a, dims_b, stats)``.
+    """
+    ref = contributors[0][0]
+    k_in = ref["k_in"]
+    n_out = ref["n_out"]
+    n_exp = ref["n_exp"]
+    n_slices = n_exp if n_exp > 0 else 1
+
+    eff_scales = [
+        compute_effective_scale(pair["alpha"], pair["rank"], weight)
+        for pair, weight, _p in contributors
+    ]
+    r_sum = sum(pair["rank"] for pair, _w, _p in contributors)
+    wants_svd = (svd_rank is not None) or (svd_energy is not None)
+    norm_clamped = False
+    sparse_boosted = False
+
+    # Fast exact concatenation path for additive/orthogonal without SVD
+    if method in ("additive", "orthogonal") and not wants_svd:
+        a_merged = array("f")
+        b_merged = array("f")
+        m = len(contributors)
+        for e in range(n_slices):
+            extracted = [_extract_expert_slice(pair, e) for pair, _w, _p in contributors]
+            if method == "additive":
+                slice_inputs = [
+                    (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i])
+                    for i in range(m)
+                ]
+            else:
+                gram = [[0.0] * m for _ in range(m)]
+                for i in range(m):
+                    ai, bi = extracted[i]
+                    ri = contributors[i][0]["rank"]
+                    si = eff_scales[i]
+                    for j in range(i, m):
+                        aj, bj = extracted[j]
+                        rj = contributors[j][0]["rank"]
+                        sj = eff_scales[j]
+                        val = _pair_slice_inner_product(
+                            ai, bi, ri, si, aj, bj, rj, sj, n_out, k_in,
+                            force_pure_python=force_pure_python,
+                        )
+                        gram[i][j] = val
+                        gram[j][i] = val
+                _proj, final_weights, _ratios = _gram_schmidt_from_gram(gram)
+                slice_inputs = [
+                    (extracted[i][0], extracted[i][1], contributors[i][0]["rank"], eff_scales[i] * final_weights[i])
+                    for i in range(m)
+                ]
+            a_e, b_e, _ = _concat_slice_factors(slice_inputs, n_out, k_in)
+            a_merged.extend(a_e)
+            b_merged.extend(b_e)
+
+        if m == 1 and sparse_layer_boost != 1.0:
+            b_merged = array("f", (v * sparse_layer_boost for v in b_merged))
+            sparse_boosted = True
+        elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
+            max_single = _compute_max_single_contributor_norm(
+                contributors, eff_scales, n_out, k_in, n_slices,
+                force_pure_python=force_pure_python,
+            )
+            merged_norm = _compute_merged_factors_norm(
+                a_merged, b_merged, n_out, r_sum, k_in, n_slices,
+                force_pure_python=force_pure_python,
+            )
+            if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
+                clamp_scale = (norm_cap_ratio * max_single) / merged_norm
+                b_merged = array("f", (v * clamp_scale for v in b_merged))
+                norm_clamped = True
+
+        dims_a = [k_in, r_sum] if n_exp == 0 else [k_in, r_sum, n_exp]
+        dims_b = [r_sum, n_out] if n_exp == 0 else [r_sum, n_out, n_exp]
+        stats = {
+            "norm_clamped": norm_clamped,
+            "sparse_boosted": sparse_boosted,
+            "total_energy": 0.0,
+            "kept_energy": 0.0,
+            "pruned_tensor": False,
+            "pruned_ranks": 0,
+        }
+        return a_merged, b_merged, r_sum, dims_a, dims_b, stats
+
+    # SVD-backed paths: additive+SVD, orthogonal+SVD, ties, dare, knots
+    per_slice_svd = _compute_pair_svd_slices(
+        base,
+        contributors,
+        eff_scales,
+        method=method,
+        ties_density=ties_density,
+        dare_drop_rate=dare_drop_rate,
+        seed=seed,
+        force_pure_python=force_pure_python,
+    )
+
+    m = len(contributors)
+    if m == 1 and sparse_layer_boost != 1.0:
+        per_slice_svd = [
+            (u, [s * sparse_layer_boost for s in s_vals], vt)
+            for (u, s_vals, vt) in per_slice_svd
+        ]
+        sparse_boosted = True
+    elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
+        max_single = _compute_max_single_contributor_norm(
+            contributors, eff_scales, n_out, k_in, n_slices,
+            force_pure_python=force_pure_python,
+        )
+        merged_norm = math.sqrt(
+            sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+        )
+        if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
+            clamp_scale = (norm_cap_ratio * max_single) / merged_norm
+            per_slice_svd = [
+                (u, [s * clamp_scale for s in s_vals], vt)
+                for (u, s_vals, vt) in per_slice_svd
+            ]
+            norm_clamped = True
+
+    tensor_frob = math.sqrt(
+        sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+    )
+    if prune_threshold > 0.0 and tensor_frob < prune_threshold * 1e-2:
+        dims_a = [k_in, 0] if n_exp == 0 else [k_in, 0, n_exp]
+        dims_b = [0, n_out] if n_exp == 0 else [0, n_out, n_exp]
+        stats = {
+            "norm_clamped": norm_clamped,
+            "sparse_boosted": sparse_boosted,
+            "total_energy": tensor_frob * tensor_frob,
+            "kept_energy": 0.0,
+            "pruned_tensor": True,
+            "pruned_ranks": 0,
+        }
+        return array("f"), array("f"), 0, dims_a, dims_b, stats
+
+    default_rank = min(r_sum, min(n_out, k_in))
+    per_slice_ranks = [
+        _select_svd_rank(s_vals, svd_rank, svd_energy, default_rank)
+        for (_u, s_vals, _vt) in per_slice_svd
+    ]
 
     # All experts in a 3D MoE tensor share a single rectangular rank dimension
     r_out = max(per_slice_ranks)
@@ -1569,9 +2534,15 @@ def _compose_pair_tensors(
         r_out = min(r_out, svd_rank)
     r_out = max(1, min(r_out, min(n_out, k_in)))
 
+    r_out, pruned_ranks_count = _prune_live_svd_rank(per_slice_svd, r_out, prune_threshold)
+
+    total_energy = 0.0
+    kept_energy = 0.0
     a_merged = array("f")
     b_merged = array("f")
     for u, s_vals, vt in per_slice_svd:
+        total_energy += sum(s * s for s in s_vals)
+        kept_energy += sum(s * s for s in s_vals[:r_out])
         a_e, b_e = _factors_from_svd(
             u, s_vals, vt, n_out, k_in, r_out, force_pure_python=force_pure_python
         )
@@ -1580,7 +2551,15 @@ def _compose_pair_tensors(
 
     dims_a = [k_in, r_out] if n_exp == 0 else [k_in, r_out, n_exp]
     dims_b = [r_out, n_out] if n_exp == 0 else [r_out, n_out, n_exp]
-    return a_merged, b_merged, r_out, dims_a, dims_b
+    stats = {
+        "norm_clamped": norm_clamped,
+        "sparse_boosted": sparse_boosted,
+        "total_energy": total_energy,
+        "kept_energy": kept_energy,
+        "pruned_tensor": False,
+        "pruned_ranks": pruned_ranks_count,
+    }
+    return a_merged, b_merged, r_out, dims_a, dims_b, stats
 
 
 def merge_gguf_loras(
@@ -1594,6 +2573,12 @@ def merge_gguf_loras(
     seed: int = 42,
     svd_rank: Optional[int] = None,
     svd_energy: Optional[float] = None,
+    norm_cap_ratio: Optional[float] = None,
+    sparse_layer_boost: float = 1.0,
+    q8_equalize: bool = True,
+    q8_refine_iters: int = 2,
+    prune_threshold: float = 1e-4,
+    rank_budget_mib: Optional[float] = None,
     out_dtype: str = "f16",
     force_pure_python: bool = False,
 ) -> Dict[str, Any]:
@@ -1612,6 +2597,16 @@ def merge_gguf_loras(
         raise ValueError(f"--svd-rank must be >= 1 (got {svd_rank!r})")
     if svd_energy is not None and (not math.isfinite(svd_energy) or svd_energy <= 0.0 or svd_energy > 1.0):
         raise ValueError(f"--svd-energy must be in (0.0, 1.0] (got {svd_energy!r})")
+    if norm_cap_ratio is not None and (not math.isfinite(norm_cap_ratio) or norm_cap_ratio <= 0.0):
+        raise ValueError(f"--norm-cap-ratio must be > 0 (got {norm_cap_ratio!r})")
+    if not math.isfinite(sparse_layer_boost) or sparse_layer_boost <= 0.0:
+        raise ValueError(f"--sparse-layer-boost must be > 0 (got {sparse_layer_boost!r})")
+    if rank_budget_mib is not None and (not math.isfinite(rank_budget_mib) or rank_budget_mib <= 0.0):
+        raise ValueError(f"--rank-budget-mib must be > 0 (got {rank_budget_mib!r})")
+    if q8_refine_iters < 0:
+        raise ValueError(f"--q8-refine-iters must be >= 0 (got {q8_refine_iters!r})")
+    if not math.isfinite(prune_threshold) or prune_threshold < 0.0:
+        raise ValueError(f"--prune-threshold must be >= 0 (got {prune_threshold!r})")
 
     parsed_specs = [parse_lora_spec(s) for s in specs]
     adapters: List[Dict[str, Any]] = []
@@ -1643,44 +2638,59 @@ def merge_gguf_loras(
     f16_fallback_tensors: List[str] = []
     total_payload_bytes = 0
     equivalent_f16_bytes = 0
+    norm_clamped_tensors = 0
+    sparse_boosted_tensors = 0
+    total_spectral_energy = 0.0
+    kept_spectral_energy = 0.0
+    pruned_ranks = 0
+    pruned_tensors = 0
+    sum_signal_sq = 0.0
+    sum_error_sq = 0.0
+    q8_refined_tensors = 0
+    do_q8_equalize = bool(out_dtype == "q8_0" and q8_equalize)
+    effective_q8_refine_iters = int(q8_refine_iters) if out_dtype == "q8_0" else 0
 
-    for base in all_bases:
-        contributors = [
-            (ad["pairs"][base], ad["weight"], ad["path"])
-            for ad in adapters
-            if base in ad["pairs"]
-        ]
-        ref = contributors[0][0]
-        k_in = ref["k_in"]
-        n_out = ref["n_out"]
-        n_exp = ref["n_exp"]
-
-        for pair, _w, src_path in contributors[1:]:
-            if (pair["k_in"], pair["n_out"], pair["n_exp"]) != (k_in, n_out, n_exp):
-                raise ValueError(
-                    f"Shape mismatch for {base!r} in {src_path!r}: "
-                    f"got ({pair['k_in']}, {pair['n_out']}, {pair['n_exp']}), "
-                    f"expected ({k_in}, {n_out}, {n_exp})"
-                )
-
-        a_merged, b_merged, r_merged, dims_a, dims_b = _compose_pair_tensors(
-            base,
-            contributors,
-            method=method,
-            ties_density=ties_density,
-            dare_drop_rate=dare_drop_rate,
-            seed=seed,
-            svd_rank=svd_rank,
-            svd_energy=svd_energy,
-            force_pure_python=force_pure_python,
-        )
-
-        a_ttype, a_bytes, a_fb = _encode_output_tensor(
-            a_merged, out_dtype, force_pure_python=force_pure_python
-        )
-        b_ttype, b_bytes, b_fb = _encode_output_tensor(
-            b_merged, out_dtype, force_pure_python=force_pure_python
-        )
+    def _finalize_pair(
+        base: str,
+        k_in: int,
+        n_out: int,
+        n_exp: int,
+        source_count: int,
+        a_merged: array,
+        b_merged: array,
+        r_merged: int,
+        dims_a: List[int],
+        dims_b: List[int],
+    ) -> None:
+        nonlocal total_payload_bytes, equivalent_f16_bytes
+        nonlocal sum_signal_sq, sum_error_sq, q8_refined_tensors
+        if do_q8_equalize:
+            a_merged, b_merged = _equalize_q8_factors(
+                a_merged, b_merged, n_out, r_merged, k_in, n_exp,
+                force_pure_python=force_pure_python,
+            )
+        if out_dtype == "q8_0":
+            (
+                a_ttype, a_bytes, a_fb,
+                b_ttype, b_bytes, b_fb,
+                pair_sig_sq, pair_err_sq, pair_refined,
+            ) = _als_refine_q8_pair(
+                a_merged, b_merged, n_out, r_merged, k_in, n_exp,
+                refine_iters=effective_q8_refine_iters,
+                force_pure_python=force_pure_python,
+            )
+            if a_ttype == GGML_TYPE_Q8_0 or b_ttype == GGML_TYPE_Q8_0:
+                sum_signal_sq += pair_sig_sq
+                sum_error_sq += pair_err_sq
+            if pair_refined:
+                q8_refined_tensors += 1
+        else:
+            a_ttype, a_bytes, a_fb = _encode_output_tensor(
+                a_merged, out_dtype, force_pure_python=force_pure_python
+            )
+            b_ttype, b_bytes, b_fb = _encode_output_tensor(
+                b_merged, out_dtype, force_pure_python=force_pure_python
+            )
         if a_fb:
             f16_fallback_tensors.append(f"{base}.lora_a")
         if b_fb:
@@ -1697,14 +2707,184 @@ def merge_gguf_loras(
             "n_out": n_out,
             "n_exp": n_exp,
             "rank": r_merged,
-            "source_count": len(contributors),
+            "source_count": source_count,
             "effective_alpha": float(r_merged),
             "a_dtype": GGML_TYPE_NAMES[a_ttype],
             "b_dtype": GGML_TYPE_NAMES[b_ttype],
         }
 
+    if rank_budget_mib is not None:
+        # Two-pass adaptive global rank allocation across all tensors
+        pending_entries: List[Dict[str, Any]] = []
+        for base in all_bases:
+            contributors = [
+                (ad["pairs"][base], ad["weight"], ad["path"])
+                for ad in adapters
+                if base in ad["pairs"]
+            ]
+            ref = contributors[0][0]
+            k_in = ref["k_in"]
+            n_out = ref["n_out"]
+            n_exp = ref["n_exp"]
+            n_slices = n_exp if n_exp > 0 else 1
+
+            for pair, _w, src_path in contributors[1:]:
+                if (pair["k_in"], pair["n_out"], pair["n_exp"]) != (k_in, n_out, n_exp):
+                    raise ValueError(
+                        f"Shape mismatch for {base!r} in {src_path!r}: "
+                        f"got ({pair['k_in']}, {pair['n_out']}, {pair['n_exp']}), "
+                        f"expected ({k_in}, {n_out}, {n_exp})"
+                    )
+
+            eff_scales = [
+                compute_effective_scale(pair["alpha"], pair["rank"], weight)
+                for pair, weight, _p in contributors
+            ]
+            per_slice_svd = _compute_pair_svd_slices(
+                base,
+                contributors,
+                eff_scales,
+                method=method,
+                ties_density=ties_density,
+                dare_drop_rate=dare_drop_rate,
+                seed=seed,
+                force_pure_python=force_pure_python,
+            )
+
+            m = len(contributors)
+            if m == 1 and sparse_layer_boost != 1.0:
+                per_slice_svd = [
+                    (u, [s * sparse_layer_boost for s in s_vals], vt)
+                    for (u, s_vals, vt) in per_slice_svd
+                ]
+                sparse_boosted_tensors += 1
+            elif m >= 2 and norm_cap_ratio is not None and norm_cap_ratio > 0.0:
+                max_single = _compute_max_single_contributor_norm(
+                    contributors, eff_scales, n_out, k_in, n_slices,
+                    force_pure_python=force_pure_python,
+                )
+                merged_norm = math.sqrt(
+                    sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+                )
+                if max_single > 0.0 and merged_norm > norm_cap_ratio * max_single:
+                    clamp_scale = (norm_cap_ratio * max_single) / merged_norm
+                    per_slice_svd = [
+                        (u, [s * clamp_scale for s in s_vals], vt)
+                        for (u, s_vals, vt) in per_slice_svd
+                    ]
+                    norm_clamped_tensors += 1
+
+            tensor_frob = math.sqrt(
+                sum(s * s for (_u, s_vals, _vt) in per_slice_svd for s in s_vals)
+            )
+            if prune_threshold > 0.0 and tensor_frob < prune_threshold * 1e-2:
+                pruned_tensors += 1
+                continue
+
+            avail_r = min(len(s_vals) for (_u, s_vals, _vt) in per_slice_svd)
+            r_max = min(avail_r, min(n_out, k_in))
+            if svd_rank is not None:
+                r_max = min(r_max, svd_rank)
+            if svd_energy is not None:
+                r_e_max = max(
+                    _select_svd_rank(s_vals, None, svd_energy, r_max)
+                    for (_u, s_vals, _vt) in per_slice_svd
+                )
+                r_max = min(r_max, r_e_max)
+            r_max = max(1, r_max)
+            r_max, p_ranks = _prune_live_svd_rank(per_slice_svd, r_max, prune_threshold)
+            pruned_ranks += p_ranks
+
+            pending_entries.append({
+                "base": base,
+                "k_in": k_in,
+                "n_out": n_out,
+                "n_exp": n_exp,
+                "source_count": m,
+                "per_slice_svd": per_slice_svd,
+                "r_max": r_max,
+            })
+
+        allocated_ranks = _allocate_rank_budget(pending_entries, rank_budget_mib, out_dtype)
+
+        for entry in pending_entries:
+            base = entry["base"]
+            k_in = entry["k_in"]
+            n_out = entry["n_out"]
+            n_exp = entry["n_exp"]
+            r_out = allocated_ranks[base]
+            a_merged = array("f")
+            b_merged = array("f")
+            for u, s_vals, vt in entry["per_slice_svd"]:
+                total_spectral_energy += sum(s * s for s in s_vals)
+                kept_spectral_energy += sum(s * s for s in s_vals[:r_out])
+                a_e, b_e = _factors_from_svd(
+                    u, s_vals, vt, n_out, k_in, r_out, force_pure_python=force_pure_python
+                )
+                a_merged.extend(a_e)
+                b_merged.extend(b_e)
+            dims_a = [k_in, r_out] if n_exp == 0 else [k_in, r_out, n_exp]
+            dims_b = [r_out, n_out] if n_exp == 0 else [r_out, n_out, n_exp]
+            _finalize_pair(
+                base, k_in, n_out, n_exp, entry["source_count"],
+                a_merged, b_merged, r_out, dims_a, dims_b,
+            )
+    else:
+        for base in all_bases:
+            contributors = [
+                (ad["pairs"][base], ad["weight"], ad["path"])
+                for ad in adapters
+                if base in ad["pairs"]
+            ]
+            ref = contributors[0][0]
+            k_in = ref["k_in"]
+            n_out = ref["n_out"]
+            n_exp = ref["n_exp"]
+
+            for pair, _w, src_path in contributors[1:]:
+                if (pair["k_in"], pair["n_out"], pair["n_exp"]) != (k_in, n_out, n_exp):
+                    raise ValueError(
+                        f"Shape mismatch for {base!r} in {src_path!r}: "
+                        f"got ({pair['k_in']}, {pair['n_out']}, {pair['n_exp']}), "
+                        f"expected ({k_in}, {n_out}, {n_exp})"
+                    )
+
+            a_merged, b_merged, r_merged, dims_a, dims_b, stats = _compose_pair_tensors(
+                base,
+                contributors,
+                method=method,
+                ties_density=ties_density,
+                dare_drop_rate=dare_drop_rate,
+                seed=seed,
+                svd_rank=svd_rank,
+                svd_energy=svd_energy,
+                norm_cap_ratio=norm_cap_ratio,
+                sparse_layer_boost=sparse_layer_boost,
+                prune_threshold=prune_threshold,
+                force_pure_python=force_pure_python,
+            )
+            if stats["norm_clamped"]:
+                norm_clamped_tensors += 1
+            if stats["sparse_boosted"]:
+                sparse_boosted_tensors += 1
+            total_spectral_energy += stats["total_energy"]
+            kept_spectral_energy += stats["kept_energy"]
+            pruned_ranks += stats["pruned_ranks"]
+            if stats["pruned_tensor"]:
+                pruned_tensors += 1
+                continue
+            _finalize_pair(
+                base, k_in, n_out, n_exp, len(contributors),
+                a_merged, b_merged, r_merged, dims_a, dims_b,
+            )
+
     unique_ranks = sorted(set(merged_ranks.values()))
-    global_alpha = float(unique_ranks[0]) if len(unique_ranks) == 1 else float(max(unique_ranks))
+    if len(unique_ranks) == 1:
+        global_alpha = float(unique_ranks[0])
+    elif unique_ranks:
+        global_alpha = float(max(unique_ranks))
+    else:
+        global_alpha = 1.0
 
     kv_entries: List[Tuple[str, int, Any]] = [
         ("general.type", GGUF_TYPE_STRING, "adapter"),
@@ -1715,7 +2895,7 @@ def merge_gguf_loras(
     ]
 
     per_tensor_alpha_overrides: Dict[str, float] = {}
-    for base in all_bases:
+    for base in sorted(merged_ranks.keys()):
         r_m = float(merged_ranks[base])
         if r_m != global_alpha:
             key = f"{base}.alpha"
@@ -1728,16 +2908,44 @@ def merge_gguf_loras(
         if equivalent_f16_bytes > 0
         else 0.0
     )
+    spectral_energy_retained = (
+        round(kept_spectral_energy / total_spectral_energy, 6)
+        if total_spectral_energy > 0.0
+        else 1.0
+    )
+    achieved_vram_mib = round(total_payload_bytes / (1024.0 * 1024.0), 6)
+
+    if out_dtype == "q8_0" and sum_signal_sq > 0.0:
+        q8_snr_db: Optional[float] = 10.0 * math.log10(sum_signal_sq / max(sum_error_sq, 1e-30))
+        q8_rel_error: Optional[float] = math.sqrt(sum_error_sq / max(sum_signal_sq, 1e-30))
+    else:
+        q8_snr_db = None
+        q8_rel_error = None
 
     return {
         "command": "merge",
         "method": method,
         "out_dtype": out_dtype,
-        "ties_density": ties_density if method == "ties" else None,
+        "ties_density": ties_density if method in ("ties", "knots") else None,
         "dare_drop_rate": dare_drop_rate if method == "dare" else None,
         "seed": seed if method == "dare" else None,
         "svd_rank": svd_rank,
         "svd_energy": svd_energy,
+        "norm_cap_ratio": norm_cap_ratio,
+        "sparse_layer_boost": sparse_layer_boost,
+        "rank_budget_mib": rank_budget_mib,
+        "prune_threshold": prune_threshold,
+        "pruned_ranks": pruned_ranks,
+        "pruned_tensors": pruned_tensors,
+        "spectral_energy_retained": spectral_energy_retained,
+        "norm_clamped_tensors": norm_clamped_tensors,
+        "sparse_boosted_tensors": sparse_boosted_tensors,
+        "q8_equalized": do_q8_equalize,
+        "q8_refine_iters": effective_q8_refine_iters,
+        "q8_refined_tensors": q8_refined_tensors,
+        "q8_snr_db": q8_snr_db,
+        "q8_rel_error": q8_rel_error,
+        "achieved_vram_mib": achieved_vram_mib,
         "output_path": output_path,
         "bytes_written": bytes_written,
         "tensor_payload_bytes": total_payload_bytes,
@@ -1750,7 +2958,7 @@ def merge_gguf_loras(
         "per_tensor_alpha_overrides": per_tensor_alpha_overrides,
         "input_count": len(adapters),
         "inputs": [{"path": p, "weight": w} for p, w in parsed_specs],
-        "pair_count": len(all_bases),
+        "pair_count": len(merged_ranks),
         "tensor_count": len(merged_tensors),
         "ranks": unique_ranks,
         "split_conflict_layers": split_conflict_layers,
@@ -2169,7 +3377,7 @@ def convert_safetensors_to_gguf(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mix_lora_merge.py",
-        description="Algebraic GGUF LoRA composition engine (additive/TIES/DARE/orthogonal, SVD, Q8_0, synergy-matrix) and HF PEFT converter.",
+        description="Algebraic GGUF LoRA composition engine (additive/TIES/DARE/orthogonal/KnOTS, SVD/budget, Q8_0, synergy-matrix) and HF PEFT converter.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2193,13 +3401,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--method",
         choices=VALID_MERGE_METHODS,
         default="additive",
-        help="Composition method: additive (default), ties, dare, or orthogonal (Gram-Schmidt)",
+        help="Composition method: additive (default), ties, dare, orthogonal (Gram-Schmidt), or knots (order-independent joint-SVD TIES)",
     )
     p_merge.add_argument(
         "--ties-density",
         type=float,
         default=0.5,
-        help="Fraction of top-magnitude delta weights kept per adapter for --method ties (default: 0.5)",
+        help="Fraction of top-magnitude delta weights kept per adapter for --method ties/knots (default: 0.5)",
     )
     p_merge.add_argument(
         "--dare-drop-rate",
@@ -2224,6 +3432,43 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Target cumulative Frobenius energy threshold in (0, 1] (e.g. 0.99) for SVD rank compression",
+    )
+    p_merge.add_argument(
+        "--norm-cap-ratio",
+        type=float,
+        default=None,
+        help="Cap multi-contributor merged Frobenius norm at ratio * max(||dW_i||_F) (e.g. 1.35)",
+    )
+    p_merge.add_argument(
+        "--sparse-layer-boost",
+        type=float,
+        default=1.0,
+        help="Scale factor for single-contributor sparse-layer tensors (default: 1.0, e.g. 1.15)",
+    )
+    p_merge.add_argument(
+        "--rank-budget-mib",
+        type=float,
+        default=None,
+        help="Global VRAM payload budget in MiB for adaptive per-layer SVD rank allocation",
+    )
+    p_merge.add_argument(
+        "--no-q8-equalize",
+        action="store_false",
+        dest="q8_equalize",
+        default=True,
+        help="Disable per-rank infinity-norm equalization before Q8_0 quantization",
+    )
+    p_merge.add_argument(
+        "--q8-refine-iters",
+        type=int,
+        default=2,
+        help="ALS Q8_0 quantization error compensation iterations when --out-dtype q8_0 (default: 2, 0 to disable)",
+    )
+    p_merge.add_argument(
+        "--prune-threshold",
+        type=float,
+        default=1e-4,
+        help="Prune trailing SVD singular values < threshold * s[0] and drop near-zero tensors (default: 1e-4, 0 to disable)",
     )
     p_merge.add_argument(
         "--out-dtype",
@@ -2295,6 +3540,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 seed=args.seed,
                 svd_rank=args.svd_rank,
                 svd_energy=args.svd_energy,
+                norm_cap_ratio=args.norm_cap_ratio,
+                sparse_layer_boost=args.sparse_layer_boost,
+                q8_equalize=args.q8_equalize,
+                q8_refine_iters=args.q8_refine_iters,
+                prune_threshold=args.prune_threshold,
+                rank_budget_mib=args.rank_budget_mib,
                 out_dtype=args.out_dtype,
             )
             if args.as_json:

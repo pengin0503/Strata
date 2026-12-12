@@ -1680,5 +1680,636 @@ class MixLoraMergeTests(unittest.TestCase):
                     )
                     self.assertLess(_max_abs_diff(act_e, exp_e), 3e-2, f"round-trip mismatch for {base} exp={e}")
 
+    def test_knots_order_invariance_and_interference_numpy_and_pure_python(self) -> None:
+        """Verify KnOTS order-invariance (A+B+C == C+A+B) and constructive vs destructive
+        interference handling in both NumPy and pure-Python paths."""
+        k_in, n_out, rank = 8, 8, 2
+        # Construct 3 rank-2 adapters with distinct singular directions + opposing minority adapter
+        a1 = [1.0, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0]
+        b1 = [2.0, 0.0,  0.4, 0.0,  0.0, 0.0,  0.0, 0.0,
+              0.0, 1.5,  0.0, 0.3,  0.0, 0.0,  0.0, 0.0]
+
+        a2 = [1.0, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.8, 0.1, 0.0, 0.0, 0.0, 0.0]
+        b2 = [1.6, 0.0,  0.32, 0.0, 0.0, 0.0,  0.0, 0.0,
+              0.0, 1.2,  0.0, 0.24, 0.0, 0.0,  0.0, 0.0]
+
+        # Adapter 3 opposes adapters 1 & 2 on the shared direction with smaller magnitude
+        # and adds a clean orthogonal direction on row/col 6
+        a3 = [1.0, 0.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        b3 = [-0.8, 0.0, -0.16, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0,  0.0, 0.0,  0.0, 1.4, 0.0, 0.0]
+
+        d1 = _matmul(b1, a1, n_out, rank, k_in)
+        d2 = _matmul(b2, a2, n_out, rank, k_in)
+        d3 = _matmul(b3, a3, n_out, rank, k_in)
+
+        # Direct _knots_merge_deltas order-invariance & NumPy/pure-Python parity
+        ref_np = merger._knots_merge_deltas([d1, d2, d3], density=0.7, force_pure_python=False)
+        perm_np = merger._knots_merge_deltas([d3, d1, d2], density=0.7, force_pure_python=False)
+        ref_py = merger._knots_merge_deltas([d1, d2, d3], density=0.7, force_pure_python=True)
+        perm_py = merger._knots_merge_deltas([d3, d1, d2], density=0.7, force_pure_python=True)
+
+        self.assertLess(_max_abs_diff(ref_np.tolist(), perm_np.tolist()), 1e-10)
+        self.assertLess(_max_abs_diff(ref_py, perm_py), 1e-10)
+        self.assertLess(_max_abs_diff(ref_np.tolist(), ref_py), 1e-8)
+
+        # Constructive vs destructive interference:
+        # On [0, 0], d1=2.0 and d2=1.6 agree (+) while d3=-0.8 opposes (-).
+        # KnOTS sign-election eliminates d3's destructive interference -> ~1.8 (mean of 2.0 & 1.6),
+        # whereas naive average would be (2.0 + 1.6 - 0.8)/3 = 0.933.
+        self.assertGreater(ref_py[0][0], 1.65)
+        self.assertAlmostEqual(ref_py[0][0], 1.8, delta=0.1)
+        # Orthogonal component of adapter 3 at [6, 6] (from row 6? row 6 is b3[6*2+1]=1.4? check: o=6 -> idx 13)
+        self.assertAlmostEqual(ref_py[6][6], 1.4, delta=0.1)
+
+        # End-to-end merge_gguf_loras with method="knots" in both NumPy & pure-Python
+        p1 = self._make_simple_gguf(
+            "knots1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a1), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b1)],
+            alpha=float(rank),
+        )
+        p2 = self._make_simple_gguf(
+            "knots2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a2), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b2)],
+            alpha=float(rank),
+        )
+        p3 = self._make_simple_gguf(
+            "knots3.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a3), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b3)],
+            alpha=float(rank),
+        )
+
+        for pure_py in (False, True):
+            out_abc = self.tmp_dir / f"knots_abc_{pure_py}.gguf"
+            out_cab = self.tmp_dir / f"knots_cab_{pure_py}.gguf"
+            res_abc = merger.merge_gguf_loras(
+                [str(p1), str(p2), str(p3)],
+                str(out_abc),
+                method="knots",
+                ties_density=0.7,
+                svd_rank=4,
+                force_pure_python=pure_py,
+            )
+            res_cab = merger.merge_gguf_loras(
+                [str(p3), str(p1), str(p2)],
+                str(out_cab),
+                method="knots",
+                ties_density=0.7,
+                svd_rank=4,
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res_abc["method"], "knots")
+            self.assertEqual(res_abc["ties_density"], 0.7)
+            p_abc = merger.read_gguf_lora(str(out_abc))["pairs"]["blk.0.attn_q.weight"]
+            p_cab = merger.read_gguf_lora(str(out_cab))["pairs"]["blk.0.attn_q.weight"]
+            m_abc = _matmul(p_abc["b"], p_abc["a"], n_out, p_abc["rank"], k_in)
+            m_cab = _matmul(p_cab["b"], p_cab["a"], n_out, p_cab["rank"], k_in)
+            self.assertLess(_max_abs_diff(m_abc, m_cab), 1e-2)
+            self.assertLess(_max_abs_diff(m_abc, ref_py), 2e-2)
+
+    def test_norm_cap_ratio_caps_overlapping_frobenius_norm(self) -> None:
+        """Verify norm_cap_ratio caps overlapping multi-contributor tensor Frobenius norm accurately."""
+        k_in, n_out, rank = 16, 12, 2
+        a1 = [math.sin(i * 0.7 + 0.1) * 0.3 for i in range(rank * k_in)]
+        b1 = [math.cos(i * 0.9 + 0.2) * 0.3 for i in range(n_out * rank)]
+        # Identical adapter 2 -> additive sum has 2.0x Frobenius norm of max_single_norm
+        p1 = self._make_simple_gguf(
+            "ncap1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a1), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b1)],
+            alpha=float(rank),
+        )
+        p2 = self._make_simple_gguf(
+            "ncap2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, rank], a1), ("blk.0.attn_q.weight.lora_b", [rank, n_out], b1)],
+            alpha=float(rank),
+        )
+
+        m1 = _matmul(b1, a1, n_out, rank, k_in)
+        single_norm = math.sqrt(sum(v * v for row in m1 for v in row))
+        cap_ratio = 1.35
+        expected_norm = cap_ratio * single_norm
+
+        for use_svd in (False, True):
+            for pure_py in (False, True):
+                out_path = self.tmp_dir / f"ncap_{use_svd}_{pure_py}.gguf"
+                res = merger.merge_gguf_loras(
+                    [str(p1), str(p2)],
+                    str(out_path),
+                    method="additive",
+                    svd_rank=4 if use_svd else None,
+                    norm_cap_ratio=cap_ratio,
+                    force_pure_python=pure_py,
+                )
+                self.assertEqual(res["norm_clamped_tensors"], 1)
+                self.assertAlmostEqual(res["norm_cap_ratio"], cap_ratio, places=6)
+                pair = merger.read_gguf_lora(str(out_path))["pairs"]["blk.0.attn_q.weight"]
+                m_out = _matmul(pair["b"], pair["a"], n_out, pair["rank"], k_in)
+                actual_norm = math.sqrt(sum(v * v for row in m_out for v in row))
+                self.assertAlmostEqual(actual_norm, expected_norm, delta=2e-2)
+
+        # When cap_ratio is above the merged norm (2.5 > 2.0), no clamping should occur
+        out_noclap = self.tmp_dir / "ncap_none.gguf"
+        res_noclap = merger.merge_gguf_loras(
+            [str(p1), str(p2)],
+            str(out_noclap),
+            norm_cap_ratio=2.5,
+        )
+        self.assertEqual(res_noclap["norm_clamped_tensors"], 0)
+
+    def test_sparse_layer_boost_only_scales_single_contributor_tensors(self) -> None:
+        """Verify sparse_layer_boost boosts single-contributor tensors without affecting shared tensors."""
+        k_in, n_out, rank = 16, 12, 2
+        shared_a1 = [math.sin(i * 0.5 + 0.3) * 0.25 for i in range(rank * k_in)]
+        shared_b1 = [math.cos(i * 0.6 + 0.1) * 0.25 for i in range(n_out * rank)]
+        shared_a2 = [math.cos(i * 0.4 + 0.2) * 0.2 for i in range(rank * k_in)]
+        shared_b2 = [math.sin(i * 0.8 + 0.4) * 0.2 for i in range(n_out * rank)]
+
+        sparse_a = [math.sin(i * 1.1 + 0.2) * 0.3 for i in range(rank * k_in)]
+        sparse_b = [math.cos(i * 1.3 + 0.5) * 0.3 for i in range(n_out * rank)]
+
+        p1 = self._make_simple_gguf(
+            "spb1.gguf",
+            [
+                ("blk.11.attn_q.weight.lora_a", [k_in, rank], shared_a1),
+                ("blk.11.attn_q.weight.lora_b", [rank, n_out], shared_b1),
+                ("blk.15.attn_output.weight.lora_a", [k_in, rank], sparse_a),
+                ("blk.15.attn_output.weight.lora_b", [rank, n_out], sparse_b),
+            ],
+            alpha=float(rank),
+        )
+        p2 = self._make_simple_gguf(
+            "spb2.gguf",
+            [
+                ("blk.11.attn_q.weight.lora_a", [k_in, rank], shared_a2),
+                ("blk.11.attn_q.weight.lora_b", [rank, n_out], shared_b2),
+            ],
+            alpha=float(rank),
+        )
+
+        m_shared_1 = _matmul(shared_b1, shared_a1, n_out, rank, k_in)
+        m_shared_2 = _matmul(shared_b2, shared_a2, n_out, rank, k_in)
+        exp_shared = [[m_shared_1[o][k] + m_shared_2[o][k] for k in range(k_in)] for o in range(n_out)]
+
+        boost = 1.25
+        m_sparse = _matmul(sparse_b, sparse_a, n_out, rank, k_in)
+        exp_sparse = [[v * boost for v in row] for row in m_sparse]
+
+        for use_svd in (False, True):
+            for pure_py in (False, True):
+                out_path = self.tmp_dir / f"spb_{use_svd}_{pure_py}.gguf"
+                res = merger.merge_gguf_loras(
+                    [str(p1), str(p2)],
+                    str(out_path),
+                    svd_rank=4 if use_svd else None,
+                    sparse_layer_boost=boost,
+                    force_pure_python=pure_py,
+                )
+                self.assertEqual(res["sparse_boosted_tensors"], 1)
+                self.assertAlmostEqual(res["sparse_layer_boost"], boost, places=6)
+                loaded = merger.read_gguf_lora(str(out_path))
+
+                p_sh = loaded["pairs"]["blk.11.attn_q.weight"]
+                act_shared = _matmul(p_sh["b"], p_sh["a"], n_out, p_sh["rank"], k_in)
+                self.assertLess(_max_abs_diff(act_shared, exp_shared), 2e-2)
+
+                p_sp = loaded["pairs"]["blk.15.attn_output.weight"]
+                act_sparse = _matmul(p_sp["b"], p_sp["a"], n_out, p_sp["rank"], k_in)
+                self.assertLess(_max_abs_diff(act_sparse, exp_sparse), 2e-2)
+
+    def test_q8_equalize_improves_roundtrip_error_on_imbalanced_factors(self) -> None:
+        """Verify q8_equalize strictly improves Q8_0 round-trip error on imbalanced A/B factors."""
+        k_in, n_out = 64, 32
+        # Adapter 1: severely imbalanced (A * 0.01, B * 100.0)
+        a1 = [math.sin(i * 0.7 + 0.1) * 0.01 for i in range(2 * k_in)]
+        b1 = [math.cos(i * 0.9 + 0.2) * 100.0 for i in range(n_out * 2)]
+        # Adapter 2: opposite imbalance (A * 100.0, B * 0.01) so Q8_0 32-elem blocks in B mix
+        # huge (~100) and tiny (~0.01) values across ranks without equalization!
+        a2 = [math.cos(i * 0.5 + 0.3) * 100.0 for i in range(2 * k_in)]
+        b2 = [math.sin(i * 1.1 + 0.4) * 0.01 for i in range(n_out * 2)]
+
+        p1 = self._make_simple_gguf(
+            "q8eq1.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, 2], a1), ("blk.0.attn_q.weight.lora_b", [2, n_out], b1)],
+            alpha=2.0,
+        )
+        p2 = self._make_simple_gguf(
+            "q8eq2.gguf",
+            [("blk.0.attn_q.weight.lora_a", [k_in, 2], a2), ("blk.0.attn_q.weight.lora_b", [2, n_out], b2)],
+            alpha=2.0,
+        )
+
+        m1 = _matmul(b1, a1, n_out, 2, k_in)
+        m2 = _matmul(b2, a2, n_out, 2, k_in)
+        expected = [[m1[o][k] + m2[o][k] for k in range(k_in)] for o in range(n_out)]
+
+        for pure_py in (False, True):
+            out_eq = self.tmp_dir / f"q8_eq_{pure_py}.gguf"
+            out_no_eq = self.tmp_dir / f"q8_no_eq_{pure_py}.gguf"
+            res_eq = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_eq),
+                out_dtype="q8_0",
+                q8_equalize=True,
+                force_pure_python=pure_py,
+            )
+            res_no_eq = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_no_eq),
+                out_dtype="q8_0",
+                q8_equalize=False,
+                force_pure_python=pure_py,
+            )
+            self.assertTrue(res_eq["q8_equalized"])
+            self.assertFalse(res_no_eq["q8_equalized"])
+
+            p_eq = merger.read_gguf_lora(str(out_eq))["pairs"]["blk.0.attn_q.weight"]
+            p_no_eq = merger.read_gguf_lora(str(out_no_eq))["pairs"]["blk.0.attn_q.weight"]
+            act_eq = _matmul(p_eq["b"], p_eq["a"], n_out, p_eq["rank"], k_in)
+            act_no_eq = _matmul(p_no_eq["b"], p_no_eq["a"], n_out, p_no_eq["rank"], k_in)
+
+            err_eq = _max_abs_diff(act_eq, expected)
+            err_no_eq = _max_abs_diff(act_no_eq, expected)
+            self.assertLess(err_eq, err_no_eq)
+            self.assertLess(err_eq, 0.05)
+
+    def test_rank_budget_mib_allocates_more_rank_to_high_energy_and_respects_budget(self) -> None:
+        """Verify rank_budget_mib allocates higher rank to high-energy tensors and stays within VRAM budget."""
+        k_in, n_out = 64, 64
+        r_each = 4  # combined rank = 8 per tensor
+
+        def _diag_factors(svals: Sequence[float], offset: int) -> Tuple[List[float], List[float]]:
+            r = len(svals)
+            a = [0.0] * (r * k_in)
+            b = [0.0] * (n_out * r)
+            for idx, sv in enumerate(svals):
+                col = offset + idx
+                a[idx * k_in + col] = 1.0
+                b[col * r + idx] = sv
+            return a, b
+
+        # High-energy tensor (blk.0): 6 strong singular values
+        hi_a1, hi_b1 = _diag_factors([20.0, 18.0, 16.0, 14.0], 0)
+        hi_a2, hi_b2 = _diag_factors([12.0, 10.0, 0.01, 0.01], 4)
+        # Medium-energy tensor (blk.1): 2 strong singular values + 1 moderate
+        md_a1, md_b1 = _diag_factors([10.0, 8.0, 0.2, 0.02], 0)
+        md_a2, md_b2 = _diag_factors([0.05, 0.02, 0.01, 0.01], 4)
+        # Low-energy tensor (blk.2): 1 moderate singular value, rest tiny
+        lo_a1, lo_b1 = _diag_factors([1.0, 0.05, 0.02, 0.01], 0)
+        lo_a2, lo_b2 = _diag_factors([0.02, 0.01, 0.01, 0.01], 4)
+
+        p1 = self._make_simple_gguf(
+            "budget1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r_each], hi_a1),
+                ("blk.0.attn_q.weight.lora_b", [r_each, n_out], hi_b1),
+                ("blk.1.attn_q.weight.lora_a", [k_in, r_each], md_a1),
+                ("blk.1.attn_q.weight.lora_b", [r_each, n_out], md_b1),
+                ("blk.2.attn_q.weight.lora_a", [k_in, r_each], lo_a1),
+                ("blk.2.attn_q.weight.lora_b", [r_each, n_out], lo_b1),
+            ],
+            alpha=float(r_each),
+        )
+        p2 = self._make_simple_gguf(
+            "budget2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r_each], hi_a2),
+                ("blk.0.attn_q.weight.lora_b", [r_each, n_out], hi_b2),
+                ("blk.1.attn_q.weight.lora_a", [k_in, r_each], md_a2),
+                ("blk.1.attn_q.weight.lora_b", [r_each, n_out], md_b2),
+                ("blk.2.attn_q.weight.lora_a", [k_in, r_each], lo_a2),
+                ("blk.2.attn_q.weight.lora_b", [r_each, n_out], lo_b2),
+            ],
+            alpha=float(r_each),
+        )
+
+        # In F16: each rank slot for (64, 64) costs (64 + 64) * 2 = 256 bytes.
+        # Full rank (8 * 3 = 24 slots) = 6144 bytes.
+        # Set budget to 2560 bytes (= 10 total rank slots across 3 tensors).
+        budget_mib = 2560.0 / (1024.0 * 1024.0)
+
+        for out_dtype in ("f16", "q8_0"):
+            out_path = self.tmp_dir / f"budget_{out_dtype}.gguf"
+            res = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_path),
+                rank_budget_mib=budget_mib,
+                out_dtype=out_dtype,
+            )
+            self.assertLessEqual(res["achieved_vram_mib"], budget_mib + 1e-6)
+            self.assertGreater(res["spectral_energy_retained"], 0.99)
+            r_hi = res["pairs"]["blk.0.attn_q.weight"]["rank"]
+            r_md = res["pairs"]["blk.1.attn_q.weight"]["rank"]
+            r_lo = res["pairs"]["blk.2.attn_q.weight"]["rank"]
+            self.assertGreaterEqual(r_lo, 1)
+            self.assertGreater(r_hi, r_md)
+            self.assertGreaterEqual(r_md, r_lo)
+            if out_dtype == "f16":
+                self.assertEqual(r_hi + r_md + r_lo, 10)
+                self.assertEqual(r_hi, 6)
+                self.assertEqual(r_md, 3)
+                self.assertEqual(r_lo, 1)
+
+    def test_cli_super_lora_flags_knots_norm_cap_sparse_boost_budget_q8_equalize(self) -> None:
+        """End-to-end CLI test for --method knots, --norm-cap-ratio, --sparse-layer-boost,
+        --rank-budget-mib, and --no-q8-equalize."""
+        k_in, n_out, rank = 32, 32, 2
+        a1 = [math.sin(i * 0.7 + 0.1) * 0.2 for i in range(rank * k_in)]
+        b1 = [math.cos(i * 0.5 + 0.2) * 0.2 for i in range(n_out * rank)]
+        a2 = [math.sin(i * 0.7 + 0.1) * 0.18 for i in range(rank * k_in)]
+        b2 = [math.cos(i * 0.5 + 0.2) * 0.18 for i in range(n_out * rank)]
+        sp_a = [math.cos(i * 0.9 + 0.3) * 0.15 for i in range(rank * k_in)]
+        sp_b = [math.sin(i * 0.6 + 0.4) * 0.15 for i in range(n_out * rank)]
+
+        p1 = self._make_simple_gguf(
+            "cli_super1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, rank], a1),
+                ("blk.0.attn_q.weight.lora_b", [rank, n_out], b1),
+                ("blk.15.attn_output.weight.lora_a", [k_in, rank], sp_a),
+                ("blk.15.attn_output.weight.lora_b", [rank, n_out], sp_b),
+            ],
+            alpha=float(rank),
+        )
+        p2 = self._make_simple_gguf(
+            "cli_super2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, rank], a2),
+                ("blk.0.attn_q.weight.lora_b", [rank, n_out], b2),
+            ],
+            alpha=float(rank),
+        )
+
+        out_path = self.tmp_dir / "cli_super.gguf"
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "merge",
+                str(p1), str(p2),
+                "-o", str(out_path),
+                "--method", "knots",
+                "--ties-density", "0.7",
+                "--norm-cap-ratio", "1.35",
+                "--sparse-layer-boost", "1.15",
+                "--rank-budget-mib", "0.01",
+                "--out-dtype", "q8_0",
+                "--no-q8-equalize",
+                "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["method"], "knots")
+        self.assertEqual(data["sparse_boosted_tensors"], 1)
+        self.assertFalse(data["q8_equalized"])
+        self.assertLessEqual(data["achieved_vram_mib"], 0.01)
+        self.assertIn("spectral_energy_retained", data)
+        self.assertIn("norm_clamped_tensors", data)
+
+    def test_q8_als_refinement_improves_snr_and_rel_error_numpy_and_pure_python(self) -> None:
+        """Verify ALS Q8_0 refinement (q8_refine_iters=2) achieves q8_rel_error <= baseline
+        and strictly improves Q8_0 SNR (dB) on realistic synthetic LoRA tensors in both
+        NumPy and pure-Python paths."""
+        k_in, n_out, r1, r2 = 64, 64, 4, 4
+        # Realistic smooth + outlier-perturbed LoRA factors so Q8_0 block quantization has
+        # non-trivial error that ALS can compensate across A and B.
+        def _gen_a(r: int, seed_mul: float) -> List[float]:
+            vals: List[float] = []
+            for row in range(r):
+                for k in range(k_in):
+                    v = math.sin((row * 17 + k + 1) * seed_mul) * 0.25 + math.cos((row * 5 + k * 3) * 0.37) * 0.12
+                    if k % 32 == (row * 7) % 32:
+                        v *= 4.5  # localized block outlier typical of real LLM LoRAs
+                    vals.append(v)
+            return vals
+
+        def _gen_b(r: int, seed_mul: float) -> List[float]:
+            vals: List[float] = []
+            for o in range(n_out):
+                for col in range(r):
+                    v = math.cos((o * 13 + col * 11 + 1) * seed_mul) * 0.22 + math.sin((o * 3 + col * 7) * 0.41) * 0.11
+                    if o % 16 == (col * 3) % 16:
+                        v *= 3.8
+                    vals.append(v)
+            return vals
+
+        a1, b1 = _gen_a(r1, 0.29), _gen_b(r1, 0.31)
+        a2, b2 = _gen_a(r2, 0.43), _gen_b(r2, 0.19)
+
+        # Also include a 3D MoE tensor (n_exp=2, k_in=32, n_out=32, r=2 each -> r_m=4)
+        mk, mn, me, mr = 32, 32, 2, 2
+        ma1 = [math.sin((i + 1) * 0.37) * (3.5 if i % 32 == 5 else 0.2) for i in range(me * mr * mk)]
+        mb1 = [math.cos((i + 2) * 0.23) * (3.0 if i % 32 == 9 else 0.2) for i in range(me * mn * mr)]
+        ma2 = [math.cos((i + 3) * 0.41) * (3.2 if i % 32 == 11 else 0.2) for i in range(me * mr * mk)]
+        mb2 = [math.sin((i + 4) * 0.17) * (2.8 if i % 32 == 3 else 0.2) for i in range(me * mn * mr)]
+
+        p1 = self._make_simple_gguf(
+            "als1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r1], a1),
+                ("blk.0.attn_q.weight.lora_b", [r1, n_out], b1),
+                ("blk.2.ffn_down_exps.weight.lora_a", [mk, mr, me], ma1),
+                ("blk.2.ffn_down_exps.weight.lora_b", [mr, mn, me], mb1),
+            ],
+            alpha=float(r1),
+        )
+        p2 = self._make_simple_gguf(
+            "als2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r2], a2),
+                ("blk.0.attn_q.weight.lora_b", [r2, n_out], b2),
+                ("blk.2.ffn_down_exps.weight.lora_a", [mk, mr, me], ma2),
+                ("blk.2.ffn_down_exps.weight.lora_b", [mr, mn, me], mb2),
+            ],
+            alpha=float(r2),
+        )
+
+        snrs_by_mode: Dict[bool, float] = {}
+        for pure_py in (False, True):
+            out_base = self.tmp_dir / f"als_base_{pure_py}.gguf"
+            out_als = self.tmp_dir / f"als_ref_{pure_py}.gguf"
+            res_base = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_base),
+                out_dtype="q8_0",
+                q8_refine_iters=0,
+                force_pure_python=pure_py,
+            )
+            res_als = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_als),
+                out_dtype="q8_0",
+                q8_refine_iters=2,
+                force_pure_python=pure_py,
+            )
+
+            self.assertEqual(res_base["q8_refine_iters"], 0)
+            self.assertEqual(res_base["q8_refined_tensors"], 0)
+            self.assertEqual(res_als["q8_refine_iters"], 2)
+            self.assertGreaterEqual(res_als["q8_refined_tensors"], 1)
+            self.assertIsNotNone(res_base["q8_snr_db"])
+            self.assertIsNotNone(res_als["q8_snr_db"])
+            self.assertIsNotNone(res_base["q8_rel_error"])
+            self.assertIsNotNone(res_als["q8_rel_error"])
+            self.assertLessEqual(res_als["q8_rel_error"], res_base["q8_rel_error"])
+            self.assertGreater(res_als["q8_snr_db"], res_base["q8_snr_db"])
+            snrs_by_mode[pure_py] = res_als["q8_snr_db"]
+
+            # Verify decoded GGUF round-trip Frobenius error matches telemetry improvement
+            m1 = _matmul(b1, a1, n_out, r1, k_in)
+            m2 = _matmul(b2, a2, n_out, r2, k_in)
+            exp_dw = [[m1[o][k] + m2[o][k] for k in range(k_in)] for o in range(n_out)]
+
+            p_base = merger.read_gguf_lora(str(out_base))["pairs"]["blk.0.attn_q.weight"]
+            p_als = merger.read_gguf_lora(str(out_als))["pairs"]["blk.0.attn_q.weight"]
+            act_base = _matmul(p_base["b"], p_base["a"], n_out, p_base["rank"], k_in)
+            act_als = _matmul(p_als["b"], p_als["a"], n_out, p_als["rank"], k_in)
+            err_base = math.sqrt(sum((exp_dw[o][k] - act_base[o][k]) ** 2 for o in range(n_out) for k in range(k_in)))
+            err_als = math.sqrt(sum((exp_dw[o][k] - act_als[o][k]) ** 2 for o in range(n_out) for k in range(k_in)))
+            self.assertLess(err_als, err_base)
+
+        # NumPy and pure-Python ALS should agree closely on SNR
+        self.assertAlmostEqual(snrs_by_mode[False], snrs_by_mode[True], delta=0.2)
+
+    def test_prune_threshold_prunes_dead_ranks_and_near_zero_tensors(self) -> None:
+        """Verify prune_threshold=1e-2 prunes trailing tiny singular values (pruned_ranks > 0)
+        and drops dead near-zero tensors (pruned_tensors > 0)."""
+        k_in, n_out, r_each = 16, 16, 2
+
+        def _diag_ab(svals: Sequence[float], offset: int) -> Tuple[List[float], List[float]]:
+            r = len(svals)
+            a = [0.0] * (r * k_in)
+            b = [0.0] * (n_out * r)
+            for idx, sv in enumerate(svals):
+                pos = offset + idx
+                a[idx * k_in + pos] = 1.0
+                b[pos * r + idx] = sv
+            return a, b
+
+        # Active tensor blk.0: 2 strong singular values (10.0, 8.0) + 2 tiny ones (0.01, 0.005 < 1e-2 * 10.0)
+        act_a1, act_b1 = _diag_ab([10.0, 8.0], 0)
+        act_a2, act_b2 = _diag_ab([0.01, 0.005], 2)
+
+        # Dead near-zero tensor blk.1: Frobenius norm ~1e-6 < 1e-2 * 1e-2 = 1e-4
+        dead_a1, dead_b1 = _diag_ab([5e-7, 1e-7], 0)
+        dead_a2, dead_b2 = _diag_ab([3e-7, 1e-7], 2)
+
+        p1 = self._make_simple_gguf(
+            "prune1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r_each], act_a1),
+                ("blk.0.attn_q.weight.lora_b", [r_each, n_out], act_b1),
+                ("blk.1.attn_k.weight.lora_a", [k_in, r_each], dead_a1),
+                ("blk.1.attn_k.weight.lora_b", [r_each, n_out], dead_b1),
+            ],
+            alpha=float(r_each),
+        )
+        p2 = self._make_simple_gguf(
+            "prune2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r_each], act_a2),
+                ("blk.0.attn_q.weight.lora_b", [r_each, n_out], act_b2),
+                ("blk.1.attn_k.weight.lora_a", [k_in, r_each], dead_a2),
+                ("blk.1.attn_k.weight.lora_b", [r_each, n_out], dead_b2),
+            ],
+            alpha=float(r_each),
+        )
+
+        for pure_py in (False, True):
+            out_path = self.tmp_dir / f"pruned_{pure_py}.gguf"
+            res = merger.merge_gguf_loras(
+                [str(p1), str(p2)],
+                str(out_path),
+                svd_rank=4,
+                prune_threshold=1e-2,
+                force_pure_python=pure_py,
+            )
+            self.assertEqual(res["pruned_ranks"], 2)
+            self.assertEqual(res["pruned_tensors"], 1)
+            self.assertEqual(res["pair_count"], 1)
+            self.assertEqual(res["ranks"], [2])
+
+            loaded = merger.read_gguf_lora(str(out_path))
+            self.assertIn("blk.0.attn_q.weight", loaded["pairs"])
+            self.assertNotIn("blk.1.attn_k.weight", loaded["pairs"])
+            self.assertEqual(loaded["pairs"]["blk.0.attn_q.weight"]["rank"], 2)
+
+        # Also verify rank_budget_mib SVD path prunes dead ranks and drops dead near-zero tensors
+        out_budget = self.tmp_dir / "pruned_budget.gguf"
+        res_budget = merger.merge_gguf_loras(
+            [str(p1), str(p2)],
+            str(out_budget),
+            rank_budget_mib=1.0,
+            prune_threshold=1e-2,
+        )
+        self.assertEqual(res_budget["pruned_ranks"], 2)
+        self.assertEqual(res_budget["pruned_tensors"], 1)
+        self.assertEqual(res_budget["pair_count"], 1)
+        self.assertEqual(res_budget["ranks"], [2])
+
+    def test_cli_q8_refine_iters_and_prune_threshold_end_to_end(self) -> None:
+        """End-to-end CLI test for --q8-refine-iters 2 --prune-threshold 1e-4."""
+        k_in, n_out, r_each = 32, 32, 2
+
+        # Active tensor with 2 strong ranks + 2 tiny dead ranks (< 1e-4 * s[0])
+        a1 = [math.sin((i + 1) * 0.37) * (3.0 if i % 32 == 4 else 0.4) for i in range(r_each * k_in)]
+        b1 = [math.cos((i + 1) * 0.29) * (3.0 if i % 32 == 7 else 0.4) for i in range(n_out * r_each)]
+        a2 = [math.cos((i + 1) * 0.41) * 1e-5 for i in range(r_each * k_in)]
+        b2 = [math.sin((i + 1) * 0.19) * 1e-5 for i in range(n_out * r_each)]
+
+        # Dead near-zero tensor (Frobenius norm < 1e-4 * 1e-2 = 1e-6)
+        dead_a = [1e-8] * (r_each * k_in)
+        dead_b = [1e-8] * (n_out * r_each)
+
+        p1 = self._make_simple_gguf(
+            "cli_als1.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r_each], a1),
+                ("blk.0.attn_q.weight.lora_b", [r_each, n_out], b1),
+                ("blk.1.attn_k.weight.lora_a", [k_in, r_each], dead_a),
+                ("blk.1.attn_k.weight.lora_b", [r_each, n_out], dead_b),
+            ],
+            alpha=float(r_each),
+        )
+        p2 = self._make_simple_gguf(
+            "cli_als2.gguf",
+            [
+                ("blk.0.attn_q.weight.lora_a", [k_in, r_each], a2),
+                ("blk.0.attn_q.weight.lora_b", [r_each, n_out], b2),
+                ("blk.1.attn_k.weight.lora_a", [k_in, r_each], dead_a),
+                ("blk.1.attn_k.weight.lora_b", [r_each, n_out], dead_b),
+            ],
+            alpha=float(r_each),
+        )
+
+        out_path = self.tmp_dir / "cli_als_pruned.gguf"
+        proc = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "merge",
+                str(p1), str(p2),
+                "-o", str(out_path),
+                "--svd-rank", "4",
+                "--out-dtype", "q8_0",
+                "--q8-refine-iters", "2",
+                "--prune-threshold", "1e-4",
+                "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["out_dtype"], "q8_0")
+        self.assertEqual(data["q8_refine_iters"], 2)
+        self.assertGreaterEqual(data["q8_refined_tensors"], 1)
+        self.assertIsNotNone(data["q8_snr_db"])
+        self.assertIsNotNone(data["q8_rel_error"])
+        self.assertGreater(data["q8_snr_db"], 30.0)
+        self.assertLess(data["q8_rel_error"], 0.05)
+        self.assertGreater(data["pruned_ranks"], 0)
+        self.assertEqual(data["pruned_tensors"], 1)
+        self.assertEqual(data["pair_count"], 1)
+
 if __name__ == "__main__":
     unittest.main()

@@ -695,7 +695,7 @@ void mix_pf_moe_combine_hc_inject_f32(
 
 
 /// Maximum number of LoRA adapter slots fused into a single batch GEMV kernel launch.
-constexpr int kMixLoraBatchMaxSlots = 8;
+constexpr int kMixLoraBatchMaxSlots = 16;
 
 /// Per-slot descriptor for fused multi-LoRA batch GEMV (2D dense or 3D MoE).
 /// - 2D dense: A_f16 [rank, K_in], B_f16 [N_out, rank], n_exp = 0 (unused).
@@ -708,7 +708,7 @@ struct StrataMixLoraSlotArg {
     int n_exp;
 };
 
-/// Fused Multi-LoRA Batch 2D Dense GEMV (up to 8 slots in one kernel launch):
+/// Fused Multi-LoRA Batch 2D Dense GEMV (up to 16 slots in one kernel launch):
 /// Loads each K-tile of x[t, :] into __shared__ LDS once per block, skips slots with
 /// eff_scale == 0.0f, computes z_i = A_i @ x in FP32, and accumulates
 ///   y[t, n] += sum_i (eff_scale_i * dot(B_i[n, :], z_i))
@@ -723,7 +723,33 @@ void launch_mix_lora_batch_2d_f16(
     int K_in,
     void* stream);
 
-/// Fused Multi-LoRA Batch 3D MoE GEMV (up to 8 slots in one kernel launch):
+/// Per-slot descriptor for fused multi-LoRA Q8_0 batch GEMV (2D dense or 3D MoE).
+/// - 2D dense: A_q8 [rank, K_in] Q8_0, B_q8 [N_out, rank] Q8_0, n_exp = 0 (unused).
+/// - 3D MoE:   A_q8 [n_exp, rank, K_in] Q8_0, B_q8 [n_exp, N_out, rank] Q8_0, n_exp > 0.
+struct StrataMixLoraQ8SlotArg {
+    const void* A_q8;  // raw Q8_0 bytes [rank, ceil(K_in/32) * 34]
+    const void* B_q8;  // raw Q8_0 bytes [N_out, ceil(rank/32) * 34]
+    int rank;
+    float eff_scale;
+    int n_exp;
+};
+
+/// Fused Multi-LoRA Batch 2D Dense Q8_0 GEMV (up to 16 slots in one kernel launch):
+/// Loads each K-tile of x[t, :] into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f, computes z_i = A_i_q8 @ x in FP32, and accumulates
+///   y[t, n] += sum_i (eff_scale_i * dot(B_i_q8[n, :], z_i))
+/// in FP32 before a single write-back to d_y.
+void launch_mix_lora_batch_2d_q8_0(
+    const StrataMixLoraQ8SlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N_out,
+    int K_in,
+    void* stream);
+
+/// Fused Multi-LoRA Batch 3D MoE GEMV (up to 16 slots in one kernel launch):
 /// For each active expert slot s in [0, T * top_k) with expert id e = d_top_ids[s]:
 /// Loads each K-tile of x into __shared__ LDS once per block, skips slots with
 /// eff_scale == 0.0f (or e >= n_exp), computes z_i = A_i[e] @ x in FP32, and accumulates
@@ -743,6 +769,30 @@ void launch_mix_lora_batch_3d_moe_f16(
     int K_in,
     void* stream,
     bool broadcast_x = false);
+
+/// Fused Multi-LoRA Batch 3D MoE Native Q8_0 GEMV (up to 16 slots in one kernel launch):
+/// For each active expert slot s in [0, T * top_k) with expert id e = d_top_ids[s]:
+/// Loads each K-tile of x into __shared__ LDS once per block, skips slots with
+/// eff_scale == 0.0f (or e >= n_exp), computes z_i = A_i_q8[e] @ x in FP32, and accumulates
+///   y[s * eff_y_stride + y_col_offset + n] += sum_i (eff_scale_i * dot(B_i_q8[e, n, :], z_i))
+/// in FP32 before a single write-back to d_y (eff_y_stride = (y_stride > 0) ? y_stride : N_out).
+/// Supports both R % 32 == 0 and arbitrary R continuous linear Q8_0 block packing.
+/// When broadcast_x is false (default), d_x has shape [T * top_k, K_in];
+/// when broadcast_x is true, d_x has shape [T, K_in] and is broadcast across top_k.
+void launch_mix_lora_batch_3d_moe_q8_0(
+    const StrataMixLoraQ8SlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_y,
+    int T,
+    int top_k,
+    int N_out,
+    int K_in,
+    void* stream,
+    bool broadcast_x = false,
+    int y_stride = 0,
+    int y_col_offset = 0);
 
 
 /// Native Q8_0 dense LoRA add (Wave32 DPP reduction, fast-path T=1..5 + fallback for T > 5):

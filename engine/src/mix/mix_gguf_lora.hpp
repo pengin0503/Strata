@@ -6,8 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <climits>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +56,72 @@ inline std::vector<GgufLoraSpec> parse_lora_env_specs(const char* env_val) {
         start = sep + 1;
     }
     return specs;
+}
+
+// Parse STRATA_MIX_LORA_LAYER_SCALES syntax: semicolon-separated "L:scale" or "start-end:scale"
+// (e.g. "18-39:1.0;0-17:0.0" or "8:0.5;27-39:1.2"). Whitespace-trimmed; invalid/non-finite entries ignored.
+inline void parse_mix_lora_layer_scales(const std::string& spec,
+                                        std::vector<std::tuple<int, int, float>>& out_ranges) {
+    out_ranges.clear();
+    if (spec.empty()) return;
+
+    auto trim = [](const std::string& s) -> std::string {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+        return s.substr(b, e - b);
+    };
+
+    auto parse_nonneg_int = [&](const std::string& raw, int& out_val) -> bool {
+        const std::string s = trim(raw);
+        if (s.empty()) return false;
+        long long acc = 0;
+        for (char ch : s) {
+            if (ch < '0' || ch > '9') return false;
+            acc = acc * 10LL + static_cast<long long>(ch - '0');
+            if (acc > static_cast<long long>(INT_MAX)) return false;
+        }
+        out_val = static_cast<int>(acc);
+        return true;
+    };
+
+    size_t start = 0;
+    while (start <= spec.size()) {
+        const size_t sep = spec.find(';', start);
+        const std::string item = trim(
+            (sep == std::string::npos) ? spec.substr(start) : spec.substr(start, sep - start));
+        if (!item.empty()) {
+            const size_t colon = item.find(':');
+            if (colon != std::string::npos && colon > 0 && colon + 1 < item.size()) {
+                const std::string lhs = trim(item.substr(0, colon));
+                const std::string rhs = trim(item.substr(colon + 1));
+                if (!lhs.empty() && !rhs.empty()) {
+                    char* endp = nullptr;
+                    const float scale = std::strtof(rhs.c_str(), &endp);
+                    if (endp && endp != rhs.c_str() && *endp == '\0' && std::isfinite(scale)) {
+                        const size_t dash = lhs.find('-');
+                        int lo = 0;
+                        int hi = 0;
+                        bool ok = false;
+                        if (dash == std::string::npos) {
+                            ok = parse_nonneg_int(lhs, lo);
+                            hi = lo;
+                        } else {
+                            ok = parse_nonneg_int(lhs.substr(0, dash), lo) &&
+                                 parse_nonneg_int(lhs.substr(dash + 1), hi) &&
+                                 (lo <= hi);
+                        }
+                        if (ok) {
+                            out_ranges.emplace_back(lo, hi, scale);
+                        }
+                    }
+                }
+            }
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
 }
 
 inline uint16_t f16_bits_from_bf16_bits(uint16_t bf16) {
@@ -213,6 +281,14 @@ struct GgufLoraHost {
                            : std::min(end_layer, static_cast<int>(layers.size()) - 1);
         for (int il = lo; il <= hi; ++il) {
             set_layer_scale(il, s);
+        }
+    }
+
+    void apply_layer_scale_spec(const std::string& spec) {
+        std::vector<std::tuple<int, int, float>> ranges;
+        parse_mix_lora_layer_scales(spec, ranges);
+        for (const auto& r : ranges) {
+            set_layer_range_scale(std::get<0>(r), std::get<1>(r), std::get<2>(r));
         }
     }
 

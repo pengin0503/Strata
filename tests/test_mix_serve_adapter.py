@@ -14,16 +14,22 @@ if str(SERVE_DIR) not in sys.path:
 
 from mix_serve_adapter import (  # noqa: E402
     LORA_ALPHA_STACK_PRESETS,
+    Q8_0_BYTES_RATIO,
     TASK_LORA_ROUTE_PROFILES,
+    VETTED_LORA_ADAPTERS,
     LoraAdapterSpec,
     MixVramBudget,
     MockMixServeSession,
+    build_auto_tune_super_lora_cli_command,
     build_mix_serve_plan,
+    build_super_lora_cli_command,
+    build_verify_super_lora_cli_command,
     classify_prompt_task_intent,
     compute_lora_synergy_metrics,
     compute_mix_vram_budget,
     compute_routed_lora_scales,
     compute_safe_prefill_chunk,
+    detect_double_uncensoring_conflict,
     estimate_lora_vram_mib,
     format_lora_env_specs,
     normalize_lora_specs,
@@ -395,6 +401,9 @@ class MixServeAdapterTests(unittest.TestCase):
         cases = [
             # japanese-fix / heretic must match BEFORE generic uncensored
             ("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 240.0),
+            ("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 190.4),
+            ("Qwen4-35B-A3B-Cyber-LoRA.gguf", 70.94),
+            ("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 3.82),
             ("custom-heretic-v2.gguf", 240.0),
             ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 48.0),
             ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 43.0),
@@ -419,6 +428,10 @@ class MixServeAdapterTests(unittest.TestCase):
             "ja_fix_omp_coding_max": (5, 381.0),
             "ja_fix_omp_all_alpha": (7, 521.0),
             "ja_lite_omp_antislop": (5, 110.0),
+            "ja_heretic_v3_omp_antislop": (6, 300.4),
+            "ja_cyber_coding_uncensored": (6, 242.94),
+            "ja_atomic_uncensored_repair": (5, 212.14),
+            "all_in_one_super_lora": (9, 394.22),
         }
         self.assertEqual(set(LORA_ALPHA_STACK_PRESETS.keys()), set(expected_presets.keys()))
 
@@ -461,6 +474,105 @@ class MixServeAdapterTests(unittest.TestCase):
         self.assertEqual(
             [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_fix_omp_all_alpha"]["loras"]],
             [1.0, 0.6, 0.5, 0.5, 0.5, 0.4, 0.35],
+        )
+        self.assertEqual(
+            [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_heretic_v3_omp_antislop"]["loras"]],
+            [1.0, 1.0, 0.8, 1.0, 0.5, 0.8],
+        )
+        self.assertEqual(
+            [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_cyber_coding_uncensored"]["loras"]],
+            [1.0, 1.0, 0.7, 0.6, 0.5, 0.5],
+        )
+        self.assertEqual(
+            [sp.scale for sp in LORA_ALPHA_STACK_PRESETS["ja_atomic_uncensored_repair"]["loras"]],
+            [1.0, 1.0, 1.0, 0.8, 1.0],
+        )
+        self.assertEqual(
+            LORA_ALPHA_STACK_PRESETS["ja_heretic_v3_omp_antislop"]["estimated_q8_0_vram_mib"],
+            159.59,
+        )
+        self.assertEqual(
+            LORA_ALPHA_STACK_PRESETS["ja_cyber_coding_uncensored"]["estimated_q8_0_vram_mib"],
+            129.06,
+        )
+        self.assertEqual(
+            LORA_ALPHA_STACK_PRESETS["ja_atomic_uncensored_repair"]["estimated_q8_0_vram_mib"],
+            112.7,
+        )
+        super_preset = LORA_ALPHA_STACK_PRESETS["all_in_one_super_lora"]
+        self.assertEqual(
+            [sp.scale for sp in super_preset["loras"]],
+            [1.0, 1.0, 1.0, 0.8, 1.0, 0.6, 0.5, 0.5, 0.8],
+        )
+        self.assertEqual(super_preset["estimated_q8_0_vram_mib"], 209.43)
+        self.assertEqual(super_preset["recommended_merge_method"], "knots")
+        self.assertEqual(super_preset["recommended_out_dtype"], "q8_0")
+
+    def test_vetted_uncensored_lora_catalog_contract(self) -> None:
+        expected_ids = {
+            "japanese_fix_lite",
+            "antislop_v2",
+            "heretic_v3",
+            "cyber_uncensored",
+            "atomic_uncensored",
+            "atomic_repair",
+            "uncensored_r2_gguf",
+        }
+        self.assertEqual(set(VETTED_LORA_ADAPTERS.keys()), expected_ids)
+
+        expected_uncensored = {
+            "heretic_v3": (
+                "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF",
+                "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+                190.4,
+                101.15,
+                "uncensored",
+            ),
+            "cyber_uncensored": (
+                "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF",
+                "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+                70.94,
+                37.69,
+                "uncensored",
+            ),
+            "atomic_uncensored": (
+                "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+                102.32,
+                54.36,
+                "uncensored",
+            ),
+            "atomic_repair": (
+                "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+                3.82,
+                2.03,
+                "repair",
+            ),
+            "uncensored_r2_gguf": (
+                "ZeroWw/Qwen4-35B-A3B-Uncensored-LoRA-GGUF",
+                "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+                65.87,
+                34.99,
+                "uncensored",
+            ),
+        }
+        for key, (repo, fname, vram, q8_vram, category) in expected_uncensored.items():
+            with self.subTest(adapter=key):
+                entry = VETTED_LORA_ADAPTERS[key]
+                self.assertEqual(entry["id"], key)
+                self.assertEqual(entry["repo"], repo)
+                self.assertEqual(entry["filename"], fname)
+                self.assertEqual(entry["scale"], 1.0)
+                self.assertEqual(entry["estimated_vram_mib"], vram)
+                self.assertEqual(entry["estimated_q8_0_vram_mib"], q8_vram)
+                self.assertEqual(round(vram * Q8_0_BYTES_RATIO, 2), q8_vram)
+                self.assertEqual(entry["category"], category)
+                self.assertTrue(str(entry["notes"]).strip())
+
+        self.assertEqual(
+            VETTED_LORA_ADAPTERS["heretic_v3"]["hf_path"],
+            "lora/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
         )
 
 
@@ -593,6 +705,230 @@ class Track7DynamicLoraRoutingTests(unittest.TestCase):
         self.assertGreater(float(metrics["fused_kernel_gain"]), 1.4)
         self.assertGreater(float(metrics["multiplicative_synergy_index"]), 2.0)
         self.assertTrue(metrics["fits_with_margin"])
+        self.assertIn("uncensored_conflict", metrics)
+        self.assertFalse(metrics["uncensored_conflict"]["has_conflict"])
+
+    def test_route_profiles_include_heretic_v3_and_cyber_uncensored(self) -> None:
+        expected_pairs = {
+            "vision": (0.5, 0.0),
+            "coding": (0.0, 1.0),
+            "math_stem": (0.5, 0.0),
+            "japanese_chat": (1.0, 0.0),
+            "uncensored_creative": (1.0, 0.0),
+            "fast_reasoning": (0.8, 0.0),
+            "full_synergy": (1.0, 0.0),
+        }
+        for intent, (exp_heretic_v3, exp_cyber) in expected_pairs.items():
+            with self.subTest(intent=intent):
+                profile = TASK_LORA_ROUTE_PROFILES[intent]
+                self.assertEqual(profile["heretic_v3"], exp_heretic_v3)
+                self.assertEqual(profile["cyber_uncensored"], exp_cyber)
+
+        heretic_stack = LORA_ALPHA_STACK_PRESETS["ja_heretic_v3_omp_antislop"]["loras"]
+        self.assertEqual(dict(compute_routed_lora_scales(heretic_stack, "coding"))[1], 0.0)
+        self.assertEqual(dict(compute_routed_lora_scales(heretic_stack, "japanese_chat"))[1], 1.0)
+        self.assertEqual(dict(compute_routed_lora_scales(heretic_stack, "fast_reasoning"))[1], 0.8)
+
+        cyber_stack = LORA_ALPHA_STACK_PRESETS["ja_cyber_coding_uncensored"]["loras"]
+        self.assertEqual(dict(compute_routed_lora_scales(cyber_stack, "coding"))[1], 1.0)
+        self.assertEqual(dict(compute_routed_lora_scales(cyber_stack, "japanese_chat"))[1], 0.0)
+
+    def test_detect_double_uncensoring_conflict_and_synergy_integration(self) -> None:
+        # Conflict: >= 2 distinct uncensoring adapters with scale > 0.5
+        conflict = detect_double_uncensoring_conflict(
+            [
+                LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0),
+                LoraAdapterSpec("Qwen4-35B-A3B-Cyber-LoRA.gguf", 0.8),
+            ]
+        )
+        self.assertTrue(conflict["has_conflict"])
+        self.assertEqual(
+            conflict["adapters"],
+            [
+                "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+                "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+            ],
+        )
+        self.assertTrue(str(conflict["warning"]).strip())
+        self.assertEqual(
+            conflict["recommendation"],
+            "Keep one primary uncensored adapter (e.g., heretic_v3 at 1.0) "
+            "and disable or lower secondary uncensored adapters to <= 0.35.",
+        )
+
+        # Conflict with abliterated + heretic-v2
+        conflict_ablit = detect_double_uncensoring_conflict(
+            [
+                LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", 1.0),
+                LoraAdapterSpec("Qwen4-35B-A3B-Abliterated-LoRA.gguf", 0.6),
+            ]
+        )
+        self.assertTrue(conflict_ablit["has_conflict"])
+
+        # No conflict when secondary uncensoring adapter is <= 0.5
+        no_conflict_low = detect_double_uncensoring_conflict(
+            [
+                LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0),
+                LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 0.35),
+            ]
+        )
+        self.assertFalse(no_conflict_low["has_conflict"])
+
+        # No conflict when repair-lora is paired with uncensored-lora (repair-lora excluded)
+        no_conflict_repair = detect_double_uncensoring_conflict(
+            LORA_ALPHA_STACK_PRESETS["ja_atomic_uncensored_repair"]["loras"]
+        )
+        self.assertFalse(no_conflict_repair["has_conflict"])
+
+        # All flagship & new presets are conflict-free (heretic_v3 single pillar, atomic_repair exempt)
+        for pid in (
+            "ja_heretic_v3_omp_antislop",
+            "ja_cyber_coding_uncensored",
+            "ja_atomic_uncensored_repair",
+            "all_in_one_super_lora",
+        ):
+            with self.subTest(preset=pid):
+                res = detect_double_uncensoring_conflict(LORA_ALPHA_STACK_PRESETS[pid]["loras"])
+                self.assertFalse(res["has_conflict"])
+
+        super_conflict = detect_double_uncensoring_conflict(
+            LORA_ALPHA_STACK_PRESETS["all_in_one_super_lora"]["loras"]
+        )
+        self.assertFalse(super_conflict["has_conflict"])
+        self.assertEqual(
+            super_conflict["adapters"],
+            ["Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf"],
+        )
+
+        # compute_lora_synergy_metrics surfaces uncensored_conflict and raises risk to high
+        metrics = compute_lora_synergy_metrics(
+            [
+                LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0),
+                LoraAdapterSpec("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 1.0),
+            ],
+            os_profile="linux-display",
+        )
+        self.assertTrue(metrics["uncensored_conflict"]["has_conflict"])
+        self.assertEqual(metrics["interference_risk"], "high")
+        self.assertTrue(any("Double-uncensoring conflict" in str(w) for w in metrics["warnings"]))
+
+
+    def test_build_super_lora_cli_command(self) -> None:
+        self.assertEqual(
+            build_super_lora_cli_command(),
+            "python3 scripts/mix_lora_tool.py build-super-lora "
+            "--preset all_in_one_super_lora --method knots --norm-cap-ratio 1.35 "
+            "--sparse-layer-boost 1.15 --svd-energy 0.99 --out-dtype q8_0 "
+            "--q8-refine-iters 2 --prune-threshold 0.0001",
+        )
+        self.assertEqual(
+            build_super_lora_cli_command(
+                rank_budget_mib=180.0,
+                output_path="/models/Qwen4-Super-LoRA-Q8_0.gguf",
+                q8_refine_iters=3,
+                prune_threshold=5e-4,
+            ),
+            "python3 scripts/mix_lora_tool.py build-super-lora "
+            "--preset all_in_one_super_lora --method knots --norm-cap-ratio 1.35 "
+            "--sparse-layer-boost 1.15 --svd-energy 0.99 --out-dtype q8_0 "
+            "--q8-refine-iters 3 --prune-threshold 0.0005 "
+            "--rank-budget-mib 180 -o /models/Qwen4-Super-LoRA-Q8_0.gguf",
+        )
+        # f16 omits --q8-refine-iters while keeping --prune-threshold
+        self.assertEqual(
+            build_super_lora_cli_command(
+                preset_id="ja_heretic_v3_omp_antislop",
+                method="linear",
+                out_dtype="f16",
+                svd_energy=0.95,
+                norm_cap_ratio=1.25,
+                sparse_layer_boost=1.0,
+                output_path="out/merged.gguf",
+            ),
+            "python3 scripts/mix_lora_tool.py build-super-lora "
+            "--preset ja_heretic_v3_omp_antislop --method linear --norm-cap-ratio 1.25 "
+            "--sparse-layer-boost 1 --svd-energy 0.95 --out-dtype f16 "
+            "--prune-threshold 0.0001 -o out/merged.gguf",
+        )
+        # Zero values allowed to disable refinement/pruning explicitly
+        self.assertEqual(
+            build_super_lora_cli_command(q8_refine_iters=0, prune_threshold=0.0),
+            "python3 scripts/mix_lora_tool.py build-super-lora "
+            "--preset all_in_one_super_lora --method knots --norm-cap-ratio 1.35 "
+            "--sparse-layer-boost 1.15 --svd-energy 0.99 --out-dtype q8_0 "
+            "--q8-refine-iters 0 --prune-threshold 0",
+        )
+
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(preset_id="nonexistent_preset")
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(method="invalid_method")
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(out_dtype="fp8")
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(svd_energy=0.0)
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(svd_energy=1.5)
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(norm_cap_ratio=0.0)
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(sparse_layer_boost=-1.0)
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(rank_budget_mib=0.0)
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(q8_refine_iters=-1)
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(q8_refine_iters=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            build_super_lora_cli_command(prune_threshold=-1e-4)
+
+    def test_build_verify_super_lora_cli_command(self) -> None:
+        self.assertEqual(
+            build_verify_super_lora_cli_command("/models/super-q8_0.gguf"),
+            "python3 scripts/mix_lora_tool.py verify-super-lora "
+            "/models/super-q8_0.gguf --os-profile ubuntu_2404_display",
+        )
+        self.assertEqual(
+            build_verify_super_lora_cli_command(
+                "out/merged.gguf",
+                os_profile="windows_11_wddm",
+            ),
+            "python3 scripts/mix_lora_tool.py verify-super-lora "
+            "out/merged.gguf --os-profile windows_11_wddm",
+        )
+        self.assertEqual(
+            build_verify_super_lora_cli_command(
+                "out/merged.gguf",
+                os_profile="linux-headless",
+            ),
+            "python3 scripts/mix_lora_tool.py verify-super-lora "
+            "out/merged.gguf --os-profile linux-headless",
+        )
+        with self.assertRaises(ValueError):
+            build_verify_super_lora_cli_command("")
+        with self.assertRaises(ValueError):
+            build_verify_super_lora_cli_command("   ")
+        with self.assertRaises(ValueError):
+            build_verify_super_lora_cli_command("/models/super.gguf", os_profile="unknown_os")
+
+    def test_build_auto_tune_super_lora_cli_command(self) -> None:
+        self.assertEqual(
+            build_auto_tune_super_lora_cli_command(),
+            "python3 scripts/bench_mix_lora.py --auto-tune-super-lora "
+            "--preset all_in_one_super_lora --os-profile ubuntu_2404_display",
+        )
+        self.assertEqual(
+            build_auto_tune_super_lora_cli_command(
+                preset_id="ja_heretic_v3_omp_antislop",
+                os_profile="windows_11_wddm",
+            ),
+            "python3 scripts/bench_mix_lora.py --auto-tune-super-lora "
+            "--preset ja_heretic_v3_omp_antislop --os-profile windows_11_wddm",
+        )
+        with self.assertRaises(ValueError):
+            build_auto_tune_super_lora_cli_command(preset_id="nonexistent_preset")
+        with self.assertRaises(ValueError):
+            build_auto_tune_super_lora_cli_command(os_profile="unknown_os")
 
 
 if __name__ == "__main__":

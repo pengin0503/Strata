@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FC } from "react";
 import {
+  buildAutoTuneSuperLoraCliCommand,
   buildDesktopMixRuntimeConfig,
+  buildSuperLoraCliCommand,
   clampLoraScale,
   clampTemperature,
   clampThinkBudget,
@@ -12,6 +14,7 @@ import {
   DESKTOP_MIX_PRESETS,
   DESKTOP_TEMPERATURE_SLIDER,
   DESKTOP_THINK_BUDGET_SLIDER,
+  detectDoubleUncensoringConflict,
   estimateDesktopLorasVramMib,
   extendThinkingBudget,
   loadDesktopMixUiPrefs,
@@ -96,6 +99,10 @@ const PRESET_ORDER: DesktopMixPresetId[] = ["chat", "code", "deep", "longctx"];
 const KV_OPTIONS: DesktopKvRequest[] = ["auto", "fp16", "int8", "k8v4"];
 
 const PREFERRED_LORA_STACK_ORDER: readonly string[] = [
+  "all_in_one_super_lora",
+  "ja_heretic_v3_omp_antislop",
+  "ja_cyber_coding_uncensored",
+  "ja_atomic_uncensored_repair",
   "ja_fix_plus_omp_v3",
   "ja_lite_omp_antislop",
   "ja_fix_omp_swiftfly_stem",
@@ -106,6 +113,9 @@ const PREFERRED_LORA_STACK_ORDER: readonly string[] = [
 const PREFERRED_LORA_PRESET_ORDER: readonly string[] = [
   "japanese_fix",
   "japanese_fix_lite",
+  "heretic_v3",
+  "cyber_uncensored",
+  "uncensored_repair",
   "omp_v3",
   "antislop_v2",
   "swiftfly_2_0",
@@ -161,7 +171,7 @@ const LORA_TASK_ROUTE_OPTIONS: readonly LoraTaskRouteOption[] = [
   },
 ];
 
-type LoraMergeMethod = "orthogonal" | "ties";
+type LoraMergeMethod = "knots" | "orthogonal" | "ties";
 
 function buildLoraMergeCommand(
   loras: readonly DesktopMixLoraEntry[],
@@ -339,10 +349,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const [internalLoraAutoRoute, setInternalLoraAutoRoute] = useState<boolean>(false);
   const [activeTaskRouteId, setActiveTaskRouteId] = useState<string | null>(null);
   const [mergeHelperOpen, setMergeHelperOpen] = useState<boolean>(false);
-  const [mergeMethod, setMergeMethod] = useState<LoraMergeMethod>("orthogonal");
+  const [mergeMethod, setMergeMethod] = useState<LoraMergeMethod>("knots");
   const [mergeQ8, setMergeQ8] = useState<boolean>(true);
   const [mergeCmdCopied, setMergeCmdCopied] = useState<boolean>(false);
   const mergeCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [superLoraCmdCopied, setSuperLoraCmdCopied] = useState<boolean>(false);
+  const superLoraCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [autoTuneSuperLoraCmdCopied, setAutoTuneSuperLoraCmdCopied] = useState<boolean>(false);
+  const autoTuneSuperLoraCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loraAutoRoute = controlledLoraAutoRoute ?? internalLoraAutoRoute;
   const [internalAlwaysShow, setInternalAlwaysShow] = useState<boolean>(
     savedPrefs.alwaysShowMixBar
@@ -370,6 +384,10 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const loraSynergy = useMemo(
     () => computeDesktopLoraSynergyScore(loras, osProfile),
     [loras, osProfile]
+  );
+  const doubleUncensoringConflict = useMemo(
+    () => detectDoubleUncensoringConflict(loras),
+    [loras]
   );
   const loraStackPresets = useMemo(() => getOrderedLoraStackPresets(), []);
   const loraPresets = useMemo(() => getOrderedLoraPresets(), []);
@@ -408,6 +426,12 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       }
       if (mergeCopyTimerRef.current !== null) {
         clearTimeout(mergeCopyTimerRef.current);
+      }
+      if (superLoraCopyTimerRef.current !== null) {
+        clearTimeout(superLoraCopyTimerRef.current);
+      }
+      if (autoTuneSuperLoraCopyTimerRef.current !== null) {
+        clearTimeout(autoTuneSuperLoraCopyTimerRef.current);
       }
     };
   }, []);
@@ -554,28 +578,38 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
           const key = normalizeLoraKey(entry.path);
           let nextScale = entry.scale;
           if (route.id === "vision_safe") {
-            if (key.includes("stem_rft") || key.includes("cot_compress")) {
+            if (key.includes("stem_rft") || key.includes("cot_compress") || key.includes("cyber-lora") || key.includes("cyber_lora")) {
               nextScale = 0.0;
+            } else if (key.includes("heretic-v3") || key.includes("heretic_v3")) {
+              nextScale = 0.5;
             }
           } else if (route.id === "coding") {
-            if (key.includes("pi_coding") || key.includes("pi-lora")) nextScale = 0.7;
+            if (key.includes("cyber-lora") || key.includes("cyber_lora")) nextScale = 1.0;
+            else if (key.includes("heretic-v3") || key.includes("heretic_v3")) nextScale = 0.0;
+            else if (key.includes("pi_coding") || key.includes("pi-lora")) nextScale = 0.7;
             else if (key.includes("omp")) nextScale = 0.8;
             else if (key.includes("stem_rft")) nextScale = 0.3;
           } else if (route.id === "stem") {
-            if (key.includes("stem_rft")) nextScale = 0.65;
+            if (key.includes("heretic-v3") || key.includes("heretic_v3")) nextScale = 0.5;
+            else if (key.includes("cyber-lora") || key.includes("cyber_lora")) nextScale = 0.0;
+            else if (key.includes("stem_rft")) nextScale = 0.65;
             else if (key.includes("cot_compress")) nextScale = 0.8;
             else if (key.includes("omp")) nextScale = 0.8;
           } else if (route.id === "japanese") {
-            if (key.includes("japanese")) nextScale = 1.0;
+            if (key.includes("heretic-v3") || key.includes("heretic_v3")) nextScale = 1.0;
+            else if (key.includes("cyber-lora") || key.includes("cyber_lora")) nextScale = 0.0;
+            else if (key.includes("japanese")) nextScale = 1.0;
             else if (key.includes("swiftfly")) nextScale = 0.7;
           } else if (route.id === "full_synergy") {
-            if (key.includes("japanese")) nextScale = 1.0;
+            if (key.includes("heretic-v3") || key.includes("heretic_v3")) nextScale = 1.0;
+            else if (key.includes("cyber-lora") || key.includes("cyber_lora")) nextScale = 0.0;
+            else if (key.includes("japanese")) nextScale = 1.0;
             else if (key.includes("omp")) nextScale = 0.65;
             else if (key.includes("swiftfly")) nextScale = 0.6;
             else if (key.includes("stem_rft")) nextScale = 0.5;
             else if (key.includes("cot_compress")) nextScale = 0.8;
             else if (key.includes("pi_coding") || key.includes("pi-lora")) nextScale = 0.5;
-            else if (key.includes("uncensored")) nextScale = 0.4;
+            else if (key.includes("uncensored") && !key.includes("repair-lora") && !key.includes("repair_lora")) nextScale = 0.4;
           }
           const clamped = clampLoraScale(nextScale);
           if (Math.abs(clamped - entry.scale) > 0.001) {
@@ -595,6 +629,14 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
   const vramHeadroomMib = Math.round(loraSynergy.vramHeadroomMib);
   const interferenceRiskPct = Math.round(loraSynergy.interferenceRisk * 100);
   const loraMergeCommand = buildLoraMergeCommand(loras, mergeMethod, mergeQ8);
+  const superLoraCliCommand = useMemo(
+    () => buildSuperLoraCliCommand("all_in_one_super_lora").command,
+    []
+  );
+  const autoTuneSuperLoraCliCommand = useMemo(
+    () => buildAutoTuneSuperLoraCliCommand("all_in_one_super_lora", osProfile).command,
+    [osProfile]
+  );
 
   const handleCopyLoraCli = () => {
     if (!loraCliPreview || !navigator.clipboard?.writeText) return;
@@ -628,6 +670,44 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
       }, 1800);
     };
     void Promise.resolve(navigator.clipboard.writeText(loraMergeCommand))
+      .then(markCopied)
+      .catch(() => {
+        // ignore clipboard permission errors
+      });
+  };
+
+  const handleCopySuperLoraCommand = () => {
+    if (!superLoraCliCommand || !navigator.clipboard?.writeText) return;
+    const markCopied = () => {
+      setSuperLoraCmdCopied(true);
+      if (superLoraCopyTimerRef.current !== null) {
+        clearTimeout(superLoraCopyTimerRef.current);
+      }
+      superLoraCopyTimerRef.current = setTimeout(() => {
+        setSuperLoraCmdCopied(false);
+        superLoraCopyTimerRef.current = null;
+      }, 1800);
+    };
+    void Promise.resolve(navigator.clipboard.writeText(superLoraCliCommand))
+      .then(markCopied)
+      .catch(() => {
+        // ignore clipboard permission errors
+      });
+  };
+
+  const handleCopyAutoTuneSuperLoraCommand = () => {
+    if (!autoTuneSuperLoraCliCommand || !navigator.clipboard?.writeText) return;
+    const markCopied = () => {
+      setAutoTuneSuperLoraCmdCopied(true);
+      if (autoTuneSuperLoraCopyTimerRef.current !== null) {
+        clearTimeout(autoTuneSuperLoraCopyTimerRef.current);
+      }
+      autoTuneSuperLoraCopyTimerRef.current = setTimeout(() => {
+        setAutoTuneSuperLoraCmdCopied(false);
+        autoTuneSuperLoraCopyTimerRef.current = null;
+      }, 1800);
+    };
+    void Promise.resolve(navigator.clipboard.writeText(autoTuneSuperLoraCliCommand))
       .then(markCopied)
       .catch(() => {
         // ignore clipboard permission errors
@@ -997,6 +1077,13 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
               {loraStackPresets.map((stack) => {
                 const active = isStackPresetActive(stack);
                 const isRecommended = stack.id === "ja_fix_plus_omp_v3";
+                const isFlagshipUncensored = stack.id === "ja_heretic_v3_omp_antislop";
+                const isSuperLoraFlagship = stack.id === "all_in_one_super_lora";
+                const highlighted = isSuperLoraFlagship || isFlagshipUncensored || isRecommended;
+                const vramHint =
+                  typeof stack.estimatedQ8_0VramMib === "number"
+                    ? `${stack.estimatedVramMib} MiB FP16 / ${stack.estimatedQ8_0VramMib} MiB Q8_0`
+                    : `~${stack.estimatedVramMib} MiB`;
                 return (
                   <button
                     key={stack.id}
@@ -1008,32 +1095,71 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                     }
                     data-stack-preset={stack.id}
                     aria-pressed={active}
-                    title={`${stack.descriptionJa}（目安 ~${stack.estimatedVramMib} MiB）`}
+                    title={`${stack.descriptionJa}（${vramHint}）`}
                     onClick={() => handleApplyStackPreset(stack)}
                     style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
                       padding: "2px 8px",
                       borderRadius: 6,
                       border:
-                        active || isRecommended
+                        active || highlighted
                           ? "1px solid var(--accent, #2563eb)"
                           : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
                       background: active
                         ? "var(--accent, #2563eb)"
-                        : isRecommended
+                        : highlighted
                         ? "var(--accent-soft, rgba(37, 99, 235, 0.12))"
                         : "var(--surface, #ffffff)",
                       color: active
                         ? "#ffffff"
-                        : isRecommended
+                        : highlighted
                         ? "var(--accent, #1d4ed8)"
                         : "inherit",
                       fontSize: 11,
-                      fontWeight: active || isRecommended ? 600 : 500,
+                      fontWeight: active || highlighted ? 600 : 500,
                       cursor: "pointer",
                     }}
                   >
-                    {isRecommended ? "★ " : ""}
-                    {stack.labelJa}
+                    <span>
+                      {highlighted ? "★ " : ""}
+                      {stack.labelJa}
+                    </span>
+                    {isSuperLoraFlagship && (
+                      <span
+                        data-testid="rx7800xt-lora-super-metrics"
+                        style={{
+                          padding: "0 5px",
+                          borderRadius: 999,
+                          background: active
+                            ? "rgba(255, 255, 255, 0.22)"
+                            : "rgba(37, 99, 235, 0.12)",
+                          fontSize: 10,
+                          fontWeight: 600,
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        9-LoRA · 209.43 MiB Q8_0
+                      </span>
+                    )}
+                    {isFlagshipUncensored && (
+                      <span
+                        data-testid="rx7800xt-lora-flagship-metrics"
+                        style={{
+                          padding: "0 5px",
+                          borderRadius: 999,
+                          background: active
+                            ? "rgba(255, 255, 255, 0.22)"
+                            : "rgba(37, 99, 235, 0.12)",
+                          fontSize: 10,
+                          fontWeight: 600,
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        2/208 refusals · 159.59 MiB Q8_0
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -1084,6 +1210,28 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {doubleUncensoringConflict.hasConflict && (
+            <div
+              data-testid="rx7800xt-lora-double-uncensoring-warning"
+              role="alert"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "5px 8px",
+                borderRadius: 6,
+                border: "1px solid rgba(217, 119, 6, 0.55)",
+                background: "rgba(245, 158, 11, 0.14)",
+                color: "#b45309",
+                fontSize: 11,
+                fontWeight: 600,
+              }}
+            >
+              <span aria-hidden="true">⚠</span>
+              <span>{doubleUncensoringConflict.warningJa}</span>
             </div>
           )}
 
@@ -1322,6 +1470,134 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
             </div>
           )}
 
+          <div
+            data-testid="rx7800xt-super-lora-cli"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "4px 8px",
+              borderRadius: 6,
+              border: "1px solid var(--accent, #2563eb)",
+              background: "var(--accent-soft, rgba(37, 99, 235, 0.08))",
+              fontSize: 11,
+            }}
+          >
+            <span
+              style={{
+                flexShrink: 0,
+                fontWeight: 600,
+                color: "var(--accent, #1d4ed8)",
+                whiteSpace: "nowrap",
+              }}
+            >
+              ★ Super-LoRA KnOTS Q8_0 (1ファイル生成):
+            </span>
+            <code
+              title={superLoraCliCommand}
+              style={{
+                flex: "1 1 auto",
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                fontSize: 10.5,
+                opacity: 0.92,
+              }}
+            >
+              {superLoraCliCommand}
+            </code>
+            <button
+              type="button"
+              data-testid="rx7800xt-super-lora-copy"
+              aria-label="Super-LoRA 生成コマンドをコピー"
+              onClick={handleCopySuperLoraCommand}
+              style={{
+                flexShrink: 0,
+                padding: "2px 8px",
+                borderRadius: 5,
+                border: superLoraCmdCopied
+                  ? "1px solid var(--accent, #2563eb)"
+                  : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
+                background: superLoraCmdCopied
+                  ? "var(--accent, #2563eb)"
+                  : "var(--surface, #ffffff)",
+                color: superLoraCmdCopied ? "#ffffff" : "inherit",
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {superLoraCmdCopied ? "コピー済" : "コマンドコピー"}
+            </button>
+          </div>
+
+          <div
+            data-testid="rx7800xt-auto-tune-super-lora-cli"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "4px 8px",
+              borderRadius: 6,
+              border: "1px solid var(--line, rgba(15, 23, 42, 0.16))",
+              background: "var(--surface, #ffffff)",
+              fontSize: 11,
+            }}
+          >
+            <span
+              style={{
+                flexShrink: 0,
+                fontWeight: 600,
+                color: "var(--accent, #1d4ed8)",
+                whiteSpace: "nowrap",
+              }}
+            >
+              Auto-Tune Super-LoRA (自動最適化):
+            </span>
+            <code
+              title={autoTuneSuperLoraCliCommand}
+              style={{
+                flex: "1 1 auto",
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                fontSize: 10.5,
+                opacity: 0.92,
+              }}
+            >
+              {autoTuneSuperLoraCliCommand}
+            </code>
+            <button
+              type="button"
+              data-testid="rx7800xt-auto-tune-super-lora-copy"
+              aria-label="Auto-Tune Super-LoRA コマンドをコピー"
+              onClick={handleCopyAutoTuneSuperLoraCommand}
+              style={{
+                flexShrink: 0,
+                padding: "2px 8px",
+                borderRadius: 5,
+                border: autoTuneSuperLoraCmdCopied
+                  ? "1px solid var(--accent, #2563eb)"
+                  : "1px solid var(--line, rgba(15, 23, 42, 0.18))",
+                background: autoTuneSuperLoraCmdCopied
+                  ? "var(--accent, #2563eb)"
+                  : "var(--bg-subtle, #f8fafc)",
+                color: autoTuneSuperLoraCmdCopied ? "#ffffff" : "inherit",
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {autoTuneSuperLoraCmdCopied ? "コピー済" : "コマンドコピー"}
+            </button>
+          </div>
+
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <button
@@ -1373,6 +1649,7 @@ export const Rx7800XtMixDesktopBar: FC<Rx7800XtMixDesktopBarProps> = ({
                         color: "inherit",
                       }}
                     >
+                      <option value="knots">★ knots (Flagship Order-Independent Super-LoRA)</option>
                       <option value="orthogonal">orthogonal (Gram-Schmidt)</option>
                       <option value="ties">ties (TIES-Merging)</option>
                     </select>

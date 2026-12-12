@@ -444,6 +444,10 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
         "base",
         "ja_fix_omp",
         "ja_lite_omp_antislop",
+        "ja_heretic_v3_omp_antislop",
+        "all_in_one_super_lora",
+        "ja_cyber_coding_uncensored",
+        "ja_atomic_uncensored_repair",
         "ja_fix_omp_swiftfly_stem",
         "ja_fix_omp_coding_max",
         "ja_fix_omp_all_alpha",
@@ -456,13 +460,18 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
 
         cases = bml.build_cases_from_stack_profiles(["all"], lora_dir="/custom/loras")
         self.assertEqual([c.name for c in cases], list(self.EXPECTED_PROFILES))
-        self.assertEqual(len(cases[0].loras), 0)
-        self.assertEqual(len(cases[1].loras), 2)
-        self.assertEqual(len(cases[2].loras), 5)
-        self.assertEqual(len(cases[3].loras), 5)
-        self.assertEqual(len(cases[4].loras), 4)
-        self.assertEqual(len(cases[5].loras), 7)
-        self.assertEqual(len(cases[6].loras), 7)
+        counts_by_name = {c.name: len(c.loras) for c in cases}
+        self.assertEqual(counts_by_name["base"], 0)
+        self.assertEqual(counts_by_name["ja_fix_omp"], 2)
+        self.assertEqual(counts_by_name["ja_lite_omp_antislop"], 5)
+        self.assertEqual(counts_by_name["ja_heretic_v3_omp_antislop"], 6)
+        self.assertEqual(counts_by_name["all_in_one_super_lora"], 9)
+        self.assertEqual(counts_by_name["ja_cyber_coding_uncensored"], 4)
+        self.assertEqual(counts_by_name["ja_atomic_uncensored_repair"], 5)
+        self.assertEqual(counts_by_name["ja_fix_omp_swiftfly_stem"], 5)
+        self.assertEqual(counts_by_name["ja_fix_omp_coding_max"], 4)
+        self.assertEqual(counts_by_name["ja_fix_omp_all_alpha"], 7)
+        self.assertEqual(counts_by_name["alpha-compounding-1000x"], 7)
 
         for case in cases[1:]:
             for spec in case.loras:
@@ -614,6 +623,10 @@ class TestStackBenchProfilesAndInterference(unittest.TestCase):
             self.assertEqual(vram_by_name["base"], 0.0)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp"], 288.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_lite_omp_antislop"], 109.0, places=2)
+            self.assertAlmostEqual(vram_by_name["ja_heretic_v3_omp_antislop"], 299.4, places=2)
+            self.assertAlmostEqual(vram_by_name["all_in_one_super_lora"], 394.22, places=2)
+            self.assertAlmostEqual(vram_by_name["ja_cyber_coding_uncensored"], 152.94, places=2)
+            self.assertAlmostEqual(vram_by_name["ja_atomic_uncensored_repair"], 212.14, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_swiftfly_stem"], 334.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_coding_max"], 338.0, places=2)
             self.assertAlmostEqual(vram_by_name["ja_fix_omp_all_alpha"], 520.0, places=2)
@@ -934,6 +947,733 @@ class TestAlphaCompounding1000xAndReport(unittest.TestCase):
             self.assertIn("`quantization=Q8_0`", md_text)
             self.assertIn("ENFORCED", md_text)
             self.assertIn("(active)", md_text)
+
+
+class TestUncensoredPresetsAndReference(unittest.TestCase):
+    def test_uncensored_benchmark_reference_verified_metrics(self) -> None:
+        ref = bml.UNCENSORED_BENCHMARK_REFERENCE
+        self.assertEqual(
+            set(ref.keys()),
+            {"heretic_v3", "heretic_v2", "cyber", "atomic_chat_repair"},
+        )
+
+        # Exact Q8_0 ratio & savings constants (34/64 = 0.53125 -> 46.88% savings)
+        self.assertAlmostEqual(bml.Q8_0_VRAM_RATIO, 34.0 / 64.0, places=10)
+        self.assertAlmostEqual(bml.Q8_0_VRAM_SAVINGS_PCT, 46.88, places=2)
+
+        h3 = ref["heretic_v3"]
+        self.assertEqual(h3["refusals"], "2/208")
+        self.assertAlmostEqual(float(h3["mmlu_delta_pt"]), -0.07, places=4)
+        self.assertEqual(h3["kl_divergence"], (0.0465, 0.0560))
+        self.assertEqual(h3["routed_experts_touched"], 0)
+        self.assertAlmostEqual(float(h3["fp16_vram_mib"]), 190.4, places=2)
+        self.assertAlmostEqual(float(h3["q8_0_vram_mib"]), 101.15, places=2)
+        self.assertAlmostEqual(float(h3["q8_0_savings_pct"]), 46.88, places=2)
+        self.assertTrue(h3["mtp_bit_identical"])
+        self.assertTrue(h3["fused_batch_2d_q8_0_eligible"])
+
+        h2 = ref["heretic_v2"]
+        self.assertEqual(h2["refusals"], "17/208")
+        self.assertAlmostEqual(float(h2["mmlu_delta_pt"]), -1.03, places=4)
+        self.assertAlmostEqual(float(h2["fp16_vram_mib"]), 240.0, places=2)
+        self.assertAlmostEqual(float(h2["q8_0_vram_mib"]), 127.5, places=2)
+        self.assertEqual(h2["superseded_by"], "heretic_v3")
+
+        cy = ref["cyber"]
+        self.assertAlmostEqual(float(cy["fp16_vram_mib"]), 70.94, places=2)
+        self.assertAlmostEqual(float(cy["q8_0_vram_mib"]), 37.69, places=2)
+        self.assertTrue(cy["coding_pc_orthogonalized"])
+
+        at = ref["atomic_chat_repair"]
+        self.assertEqual(at["refusals"], "0/20")
+        self.assertAlmostEqual(float(at["token_delta_pct"]), -19.1, places=2)
+        self.assertAlmostEqual(float(at["time_delta_pct"]), -17.1, places=2)
+        self.assertAlmostEqual(float(at["accuracy_before_pct"]), 84.38, places=2)
+        self.assertAlmostEqual(float(at["accuracy_after_pct"]), 86.13, places=2)
+
+    def test_compute_fp16_vs_q8_0_vram_exact_ratio(self) -> None:
+        h3_vram = bml.compute_fp16_vs_q8_0_vram(190.4)
+        self.assertAlmostEqual(float(h3_vram["fp16_vram_mib"]), 190.4, places=2)
+        self.assertAlmostEqual(float(h3_vram["q8_0_vram_mib"]), 101.15, places=2)
+        self.assertAlmostEqual(float(h3_vram["savings_mib"]), 89.25, places=2)
+        self.assertAlmostEqual(float(h3_vram["savings_pct"]), 46.88, places=2)
+        self.assertAlmostEqual(float(h3_vram["q8_0_ratio"]), 34.0 / 64.0, places=10)
+
+        cy_vram = bml.compute_fp16_vs_q8_0_vram(70.94)
+        self.assertAlmostEqual(float(cy_vram["q8_0_vram_mib"]), 37.69, places=2)
+        self.assertAlmostEqual(float(cy_vram["savings_pct"]), 46.88, places=2)
+
+        rev = bml.compute_fp16_vs_q8_0_vram(101.15, q8_active=True)
+        self.assertAlmostEqual(float(rev["fp16_vram_mib"]), 190.4, places=2)
+        self.assertAlmostEqual(float(rev["q8_0_vram_mib"]), 101.15, places=2)
+        self.assertAlmostEqual(float(rev["savings_pct"]), 46.88, places=2)
+
+        zero = bml.compute_fp16_vs_q8_0_vram(0.0)
+        self.assertEqual(zero["fp16_vram_mib"], 0.0)
+        self.assertEqual(zero["q8_0_vram_mib"], 0.0)
+        self.assertEqual(zero["savings_pct"], 0.0)
+
+        with self.assertRaises(ValueError):
+            bml.compute_fp16_vs_q8_0_vram(-1.0)
+
+    def test_double_uncensoring_conflict_detection_and_repair_exemption(self) -> None:
+        # Single uncensoring adapter (Heretic v3 + japanese_fix_lite): clean
+        single = bml.detect_double_uncensoring_conflicts(
+            [
+                {"path": "/loras/Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", "scale": 1.0},
+                {"path": "/loras/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", "scale": 1.0},
+            ]
+        )
+        self.assertFalse(single["conflict"])
+        self.assertEqual(single["uncensoring_tags"], ("heretic_v3",))
+        self.assertIsNone(single["warning"])
+
+        # AtomicChat Uncensored + AtomicChat Repair: repair adapter must NOT trigger conflict
+        atomic_pair = bml.detect_double_uncensoring_conflicts(
+            [
+                {"path": "/loras/Qwen4-35B-A3B-AtomicChat-Uncensored-LoRA.gguf", "scale": 1.0},
+                {"path": "/loras/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", "scale": 1.0},
+            ]
+        )
+        self.assertFalse(atomic_pair["conflict"])
+        self.assertEqual(atomic_pair["uncensoring_tags"], ("atomic_uncensored",))
+
+        # Two active uncensoring adapters: MUST flag conflict
+        conflict = bml.detect_double_uncensoring_conflicts(
+            [
+                {"path": "/loras/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", "scale": 1.0},
+                {"path": "/loras/Qwen4-35B-A3B-Cyber-LoRA.gguf", "scale": 0.8},
+            ]
+        )
+        self.assertTrue(conflict["conflict"])
+        self.assertEqual(conflict["uncensoring_tags"], ("heretic_v3", "cyber_uncensored"))
+        self.assertIn("Double-uncensoring conflict", str(conflict["warning"]))
+
+        # Muted second uncensoring adapter (scale=0.0): no conflict
+        muted = bml.detect_double_uncensoring_conflicts(
+            [
+                {"path": "/loras/Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", "scale": 1.0},
+                {"path": "/loras/Qwen4-35B-A3B-Cyber-LoRA.gguf", "scale": 0.0},
+            ]
+        )
+        self.assertFalse(muted["conflict"])
+
+        # Wired into evaluate_stack_interference -> status="WARN"
+        base_entry = {"name": "base", "loras": [], "metrics": {}, "logits_comparison": {"kld": 0.0}}
+        cand_conflict = {
+            "name": "bad_double_uncensored",
+            "loras": [
+                {"path": "/loras/Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf", "scale": 1.0},
+                {"path": "/loras/Qwen4-35B-A3B-Uncensored-LoRA.gguf", "scale": 0.5},
+            ],
+            "metrics": {},
+            "logits_comparison": {"kld": 0.04, "top1_match": True},
+        }
+        rep = bml.evaluate_stack_interference(base_entry, cand_conflict)
+        self.assertTrue(rep.double_uncensoring_flagged)
+        self.assertEqual(rep.status, "WARN")
+        self.assertEqual(len(rep.uncensoring_adapters), 2)
+        self.assertTrue(any("Double-uncensoring conflict" in w for w in rep.warnings))
+
+    def test_three_uncensored_presets_cli_dry_run_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "uncensored.json"
+            md_out = Path(tmp) / "uncensored.md"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bench_mix_lora.py"),
+                    "--dry-run",
+                    "--stack-profile",
+                    "ja_heretic_v3_omp_antislop,ja_cyber_coding_uncensored,ja_atomic_uncensored_repair",
+                    "--os-profile",
+                    "linux-display",
+                    "--ctx",
+                    "65536",
+                    "--kv",
+                    "int8",
+                    "--json-out",
+                    str(json_out),
+                    "--md-out",
+                    str(md_out),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            cases = {c["name"]: c for c in data["cases"]}
+            self.assertEqual(
+                list(cases.keys()),
+                [
+                    "base",
+                    "ja_heretic_v3_omp_antislop",
+                    "ja_cyber_coding_uncensored",
+                    "ja_atomic_uncensored_repair",
+                ],
+            )
+
+            expected_fp16_q8 = {
+                "ja_heretic_v3_omp_antislop": (299.4, 159.06),
+                "ja_cyber_coding_uncensored": (152.94, 81.25),
+                "ja_atomic_uncensored_repair": (212.14, 112.70),
+            }
+            for name, (exp_fp16, exp_q8) in expected_fp16_q8.items():
+                c = cases[name]
+                v = c["vram_fp16_vs_q8_0"]
+                self.assertAlmostEqual(v["fp16_vram_mib"], exp_fp16, places=2)
+                self.assertAlmostEqual(v["q8_0_vram_mib"], exp_q8, places=2)
+                self.assertAlmostEqual(v["savings_pct"], 46.88, places=2)
+                self.assertAlmostEqual(v["q8_0_ratio"], 34.0 / 64.0, places=10)
+                self.assertFalse(c["interference"]["double_uncensoring_flagged"])
+                self.assertEqual(c["env_overrides"]["STRATA_HC_Q8"], "0")
+                self.assertEqual(c["env_overrides"]["STRATA_KV_FP8"], "0")
+                self.assertNotIn("STRATA_DRIVE_TEMP", c["env_overrides"])
+
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("Uncensored LoRA Published Reference Metrics (HuggingFace)", md_text)
+            self.assertIn("2/208", md_text)
+            self.assertIn("101.15 MiB", md_text)
+            self.assertIn("37.69 MiB", md_text)
+            self.assertIn("84.38% -> 86.13%", md_text)
+
+
+class TestAllInOneSuperLoraPresetAndComparison(unittest.TestCase):
+    def test_all_in_one_super_lora_exact_9_lora_contract(self) -> None:
+        self.assertIn("all_in_one_super_lora", bml.STACK_BENCH_PROFILES)
+        profile = bml.STACK_BENCH_PROFILES["all_in_one_super_lora"]
+        adapters = profile["adapters"]
+        assert isinstance(adapters, tuple)
+        self.assertEqual(len(adapters), 9)
+
+        expected_adapters = (
+            ("Qwen4-35B-A3B-Japanese-Fix-LoRA.gguf", 1.0, 32.0),
+            ("Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", 1.0, 190.4),
+            ("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 1.0, 3.82),
+            ("Qwen4-35B-A3B-omp-v3-lora-f16.gguf", 0.8, 48.0),
+            ("Qwen4-35B-A3B-AntiSlop-v2.gguf", 1.0, 26.0),
+            ("Swiftfly-2.0-Qwen4-35B-A3B-LoRA.gguf", 0.6, 43.0),
+            ("Qwen4-35B-A3B-Pi-LoRA-f16.gguf", 0.5, 48.0),
+            ("qwen4_stem_rft_v4.gguf", 0.5, 1.0),
+            ("qwen4_cot_compress_rft.gguf", 0.8, 2.0),
+        )
+        self.assertEqual(adapters, expected_adapters)
+
+        raw_fp16_sum = round(sum(float(entry[2]) for entry in adapters), 2)
+        self.assertAlmostEqual(raw_fp16_sum, 394.22, places=2)
+        vram_cmp = bml.compute_fp16_vs_q8_0_vram(raw_fp16_sum)
+        self.assertAlmostEqual(float(vram_cmp["fp16_vram_mib"]), 394.22, places=2)
+        self.assertAlmostEqual(float(vram_cmp["q8_0_vram_mib"]), 209.43, places=2)
+        self.assertAlmostEqual(float(vram_cmp["savings_mib"]), 184.79, places=2)
+        self.assertAlmostEqual(float(vram_cmp["savings_pct"]), 46.88, places=2)
+
+        settings = profile["settings"]
+        assert isinstance(settings, dict)
+        self.assertTrue(settings["flagship_super_lora"])
+        self.assertEqual(settings["uncensored_pillar"], "heretic_v3")
+        self.assertEqual(settings["adapter_count"], 9)
+        self.assertAlmostEqual(float(settings["raw_fp16_vram_mib"]), 394.22, places=2)
+        self.assertAlmostEqual(float(settings["unmerged_q8_0_vram_mib"]), 209.43, places=2)
+        self.assertEqual(settings["recommended_merge_method"], "orthogonal")
+        self.assertAlmostEqual(float(settings["recommended_svd_energy"]), 0.99, places=4)
+        self.assertEqual(settings["recommended_out_dtype"], "q8_0")
+        self.assertEqual(settings["batch_max_slots"], 16)
+
+        # Single Uncensored pillar (heretic_v3) + atomic_repair -> zero double-uncensoring conflict
+        cases = bml.build_cases_from_stack_profiles(["all_in_one_super_lora"], lora_dir="/loras")
+        self.assertEqual([c.name for c in cases], ["base", "all_in_one_super_lora"])
+        conflict = bml.detect_double_uncensoring_conflicts(cases[1].loras)
+        self.assertFalse(conflict["conflict"])
+        self.assertEqual(conflict["uncensoring_tags"], ("heretic_v3",))
+        self.assertIsNone(conflict["warning"])
+
+    def test_build_super_lora_comparison_cases_and_measured_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_merged = Path(tmp) / "super_lora_q8_0.gguf"
+            # Write exactly 2 MiB to test file-size auto-detection
+            fake_merged.write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+            cases = bml.build_super_lora_comparison_cases(
+                str(fake_merged), lora_dir="/models/loras"
+            )
+            self.assertEqual(
+                [c.name for c in cases],
+                ["base", "all_in_one_super_lora", "all_in_one_super_lora_merged_q8_0"],
+            )
+            self.assertEqual(len(cases[1].loras), 9)
+            self.assertEqual(len(cases[2].loras), 1)
+            self.assertAlmostEqual(cases[2].loras[0].vram_mib or 0.0, 2.0, places=2)
+
+            # Explicit vram_mib override and auto filename fallback
+            auto_cases = bml.build_super_lora_comparison_cases(
+                "auto",
+                lora_dir="/models/loras",
+                super_lora_vram_mib=168.5,
+                include_base=False,
+            )
+            self.assertEqual(
+                [c.name for c in auto_cases],
+                ["all_in_one_super_lora", "all_in_one_super_lora_merged_q8_0"],
+            )
+            self.assertTrue(
+                auto_cases[1].loras[0].path.endswith(bml.DEFAULT_SUPER_LORA_FILENAME)
+            )
+            self.assertAlmostEqual(auto_cases[1].loras[0].vram_mib or 0.0, 168.5, places=2)
+
+            with self.assertRaises(ValueError):
+                bml.build_super_lora_merged_case("auto", vram_mib=-5.0)
+
+        # Simulated measured report comparing unmerged 9-LoRA vs merged 1-file Q8_0
+        measured_report = {
+            "meta": {
+                "os_profile": "linux-display",
+                "safe_cap_mib": 15360,
+                "safety_margin_mib": 512.0,
+                "ctx": 65536,
+                "kv": "int8",
+                "n_gen": 64,
+                "dry_run": False,
+                "kld_warn_threshold": 0.15,
+            },
+            "cases": [
+                {
+                    "name": "base",
+                    "loras": [],
+                    "budget": {"estimated_peak_mib": 14000.0, "lora_vram_mib": 0.0, "fits_with_margin": True},
+                    "metrics": {"pp_tok_s": 2200.0, "tg_tok_s": 120.0, "peak_vram_mib": 13900.0},
+                    "deltas_vs_base": {"pp_tok_s_pct": 0.0, "tg_tok_s_pct": 0.0},
+                    "logits_comparison": {"kld": 0.0, "top1_match": True, "max_logit_diff": 0.0},
+                    "interference": {"double_uncensoring_flagged": False},
+                    "profile_settings": {},
+                },
+                {
+                    "name": "all_in_one_super_lora",
+                    "loras": [{"path": f"/loras/a{i}.gguf", "scale": 0.8} for i in range(9)],
+                    "budget": {"estimated_peak_mib": 14394.22, "lora_vram_mib": 394.22, "fits_with_margin": True},
+                    "metrics": {"pp_tok_s": 2000.0, "tg_tok_s": 100.0, "peak_vram_mib": 14294.22, "lora_vram_mib": 394.22},
+                    "deltas_vs_base": {"pp_tok_s_pct": -9.09, "tg_tok_s_pct": -16.67},
+                    "logits_comparison": {"kld": 0.072, "top1_match": True, "max_logit_diff": 0.31},
+                    "interference": {"double_uncensoring_flagged": False},
+                    "profile_settings": {"flagship_super_lora": True, "uncensored_preset": True},
+                },
+                {
+                    "name": "all_in_one_super_lora_merged_q8_0",
+                    "loras": [{"path": "/loras/Qwen4-35B-A3B-AllInOne-Super-LoRA-q8_0.gguf", "scale": 1.0}],
+                    "budget": {"estimated_peak_mib": 14168.5, "lora_vram_mib": 168.5, "fits_with_margin": True},
+                    "metrics": {"pp_tok_s": 2140.0, "tg_tok_s": 115.0, "peak_vram_mib": 14068.5, "lora_vram_mib": 168.5},
+                    "deltas_vs_base": {"pp_tok_s_pct": -2.73, "tg_tok_s_pct": -4.17},
+                    "logits_comparison": {"kld": 0.068, "top1_match": True, "max_logit_diff": 0.29},
+                    "interference": {"double_uncensoring_flagged": False},
+                    "profile_settings": {
+                        "flagship_super_lora": True,
+                        "super_lora_merged": True,
+                        "quantization": "Q8_0",
+                        "uncensored_preset": True,
+                    },
+                },
+            ],
+        }
+        comp = bml.compare_super_lora_vs_unmerged(measured_report)
+        self.assertIsNotNone(comp)
+        assert comp is not None
+        self.assertEqual(comp["unmerged_adapter_count"], 9)
+        self.assertEqual(comp["merged_adapter_count"], 1)
+        self.assertEqual(comp["adapter_slot_reduction"], 8)
+        self.assertEqual(comp["batch_max_slots"], 16)
+        self.assertAlmostEqual(float(comp["lora_vram_delta_mib"]), -225.72, places=2)
+        self.assertAlmostEqual(float(comp["lora_vram_savings_pct"]), 57.26, places=2)
+        self.assertAlmostEqual(float(comp["pp_speedup_pct"]), 7.0, places=2)
+        self.assertAlmostEqual(float(comp["tg_speedup_pct"]), 15.0, places=2)
+        self.assertAlmostEqual(float(comp["kld_delta"]), -0.004, places=6)
+        self.assertFalse(comp["double_uncensoring_flagged"])
+        self.assertEqual(comp["uncensored_pillar"], "heretic_v3")
+        self.assertIn("build-super-lora --preset all_in_one_super_lora", str(comp["build_command"]))
+
+        md_std = bml.render_markdown_report(measured_report)
+        md_cmp = bml.render_compounding_report(measured_report)
+        for md in (md_std, md_cmp):
+            self.assertIn("All-In-One Super-LoRA Comparison", md)
+            self.assertIn("-8 slots (zero multi-adapter launch overhead)", md)
+            self.assertIn("kMixLoraBatchMaxSlots=16", md)
+            self.assertIn("+15.00%", md)
+            self.assertIn("--method orthogonal --svd-energy 0.99 --out-dtype q8_0", md)
+
+    def test_super_lora_cli_dry_run_comparison_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "super_lora.json"
+            md_out = Path(tmp) / "super_lora.md"
+
+            env = dict(os.environ)
+            env["STRATA_DRIVE_TEMP"] = "/tmp/forbidden_swap"
+            env["STRATA_HC_Q8"] = "1"
+            env["STRATA_KV_FP8"] = "1"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bench_mix_lora.py"),
+                    "--dry-run",
+                    "--super-lora-q8",
+                    "auto",
+                    "--os-profile",
+                    "linux-display",
+                    "--ctx",
+                    "65536",
+                    "--kv",
+                    "int8",
+                    "--compounding-report",
+                    "--json-out",
+                    str(json_out),
+                    "--md-out",
+                    str(md_out),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            data = json.loads(json_out.read_text(encoding="utf-8"))
+            cases = {c["name"]: c for c in data["cases"]}
+            self.assertEqual(
+                list(cases.keys()),
+                ["base", "all_in_one_super_lora", "all_in_one_super_lora_merged_q8_0"],
+            )
+
+            # RX 7800 XT hard invariants preserved on all 3 cases
+            for c in cases.values():
+                self.assertNotIn("STRATA_DRIVE_TEMP", c["env_overrides"])
+                self.assertIn("STRATA_DRIVE_TEMP", c["unset_env"])
+                self.assertEqual(c["env_overrides"]["STRATA_HC_Q8"], "0")
+                self.assertEqual(c["env_overrides"]["STRATA_KV_FP8"], "0")
+                self.assertEqual(c["env_overrides"]["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+                self.assertFalse(c["interference"]["double_uncensoring_flagged"])
+
+            unmerged = cases["all_in_one_super_lora"]
+            merged = cases["all_in_one_super_lora_merged_q8_0"]
+            self.assertEqual(len(unmerged["loras"]), 9)
+            self.assertEqual(len(merged["loras"]), 1)
+            self.assertAlmostEqual(unmerged["vram_fp16_vs_q8_0"]["fp16_vram_mib"], 394.22, places=2)
+            self.assertAlmostEqual(unmerged["vram_fp16_vs_q8_0"]["q8_0_vram_mib"], 209.43, places=2)
+            self.assertAlmostEqual(merged["vram_fp16_vs_q8_0"]["q8_0_vram_mib"], 209.43, places=2)
+            self.assertTrue(merged["vram_fp16_vs_q8_0"]["q8_active"])
+
+            comp = data["super_lora_comparison"]
+            self.assertEqual(comp["unmerged_adapter_count"], 9)
+            self.assertEqual(comp["merged_adapter_count"], 1)
+            self.assertEqual(comp["adapter_slot_reduction"], 8)
+            self.assertAlmostEqual(comp["unmerged_lora_vram_mib"], 394.22, places=2)
+            self.assertAlmostEqual(comp["merged_lora_vram_mib"], 209.43, places=2)
+            self.assertAlmostEqual(comp["lora_vram_savings_pct"], 46.87, places=2)
+            self.assertFalse(comp["double_uncensoring_flagged"])
+
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("All-In-One Super-LoRA Comparison", md_text)
+            self.assertIn("`all_in_one_super_lora`", md_text)
+            self.assertIn("`all_in_one_super_lora_merged_q8_0`", md_text)
+            self.assertIn("build-super-lora --preset all_in_one_super_lora", md_text)
+
+
+class TestAutoTuneSuperLora(unittest.TestCase):
+    def test_super_lora_autotune_candidates_contract(self) -> None:
+        cands = bml.SUPER_LORA_AUTOTUNE_CANDIDATES
+        self.assertEqual(
+            list(cands.keys()),
+            [
+                "knots_balanced_q8",
+                "knots_compact_160m_q8",
+                "orthogonal_q8",
+                "ties_q8",
+            ],
+        )
+
+        kb = cands["knots_balanced_q8"]
+        self.assertEqual(kb["method"], "knots")
+        self.assertAlmostEqual(float(kb["norm_cap_ratio"]), 1.35, places=4)
+        self.assertAlmostEqual(float(kb["sparse_layer_boost"]), 1.15, places=4)
+        self.assertAlmostEqual(float(kb["svd_energy"]), 0.99, places=4)
+        self.assertEqual(kb["out_dtype"], "q8_0")
+        self.assertTrue(kb["q8_equalize"])
+
+        kc = cands["knots_compact_160m_q8"]
+        self.assertEqual(kc["method"], "knots")
+        self.assertAlmostEqual(float(kc["norm_cap_ratio"]), 1.20, places=4)
+        self.assertAlmostEqual(float(kc["sparse_layer_boost"]), 1.20, places=4)
+        self.assertAlmostEqual(float(kc["rank_budget_mib"]), 160.0, places=2)
+        self.assertEqual(kc["out_dtype"], "q8_0")
+        self.assertTrue(kc["q8_equalize"])
+
+        oq = cands["orthogonal_q8"]
+        self.assertEqual(oq["method"], "orthogonal")
+        self.assertAlmostEqual(float(oq["norm_cap_ratio"]), 1.35, places=4)
+        self.assertAlmostEqual(float(oq["sparse_layer_boost"]), 1.10, places=4)
+        self.assertAlmostEqual(float(oq["svd_energy"]), 0.99, places=4)
+        self.assertEqual(oq["out_dtype"], "q8_0")
+        self.assertTrue(oq["q8_equalize"])
+
+        tq = cands["ties_q8"]
+        self.assertEqual(tq["method"], "ties")
+        self.assertAlmostEqual(float(tq["norm_cap_ratio"]), 1.35, places=4)
+        self.assertAlmostEqual(float(tq["sparse_layer_boost"]), 1.0, places=4)
+        self.assertAlmostEqual(float(tq["svd_energy"]), 0.99, places=4)
+        self.assertEqual(tq["out_dtype"], "q8_0")
+        self.assertTrue(tq["q8_equalize"])
+
+    def test_build_auto_tune_super_lora_plan_and_invariants(self) -> None:
+        poisoned_env = {
+            "STRATA_DRIVE_TEMP": "/mnt/nvme/bad_swap",
+            "STRATA_HC_Q8": "1",
+            "STRATA_KV_FP8": "1",
+        }
+        profile_caps = [
+            ("ubuntu_2404_display", "linux-display", 15360),
+            ("win11-wddm", "win11-wddm", 14848),
+            ("linux-headless", "linux-headless", 15872),
+        ]
+        for raw_prof, canonical_prof, expected_cap in profile_caps:
+            plan = bml.build_auto_tune_super_lora_plan(
+                preset_id="all_in_one_super_lora",
+                os_profile=raw_prof,
+                out_dir="./loras/super_tune",
+                base_env=poisoned_env,
+            )
+            self.assertEqual(plan["preset_id"], "all_in_one_super_lora")
+            self.assertEqual(plan["os_profile"], canonical_prof)
+            self.assertEqual(plan["safe_cap_mib"], expected_cap)
+            self.assertEqual(len(plan["candidates"]), 4)
+            self.assertEqual(len(plan["base"]["loras"]), 0)
+            self.assertEqual(len(plan["unmerged"]["loras"]), 9)
+
+            # Verify build-super-lora commands for all 4 candidates
+            build_cmds = plan["build_commands"]
+            self.assertIn("--method knots", build_cmds["knots_balanced_q8"])
+            self.assertIn("--norm-cap-ratio 1.35", build_cmds["knots_balanced_q8"])
+            self.assertIn("--sparse-layer-boost 1.15", build_cmds["knots_balanced_q8"])
+            self.assertIn("--svd-energy 0.99", build_cmds["knots_balanced_q8"])
+            self.assertIn("--out-dtype q8_0", build_cmds["knots_balanced_q8"])
+            self.assertIn("--q8-equalize", build_cmds["knots_balanced_q8"])
+
+            self.assertIn("--method knots", build_cmds["knots_compact_160m_q8"])
+            self.assertIn("--rank-budget-mib 160", build_cmds["knots_compact_160m_q8"])
+            self.assertNotIn("--svd-energy", build_cmds["knots_compact_160m_q8"])
+
+            self.assertIn("--method orthogonal", build_cmds["orthogonal_q8"])
+            self.assertIn("--sparse-layer-boost 1.1", build_cmds["orthogonal_q8"])
+            self.assertIn("--method ties", build_cmds["ties_q8"])
+            self.assertIn("--sparse-layer-boost 1", build_cmds["ties_q8"])
+
+            # Verify RX 7800 XT invariants across base, unmerged 9-LoRA, and all 4 candidates
+            all_bench_plans = [
+                plan["base"],
+                plan["unmerged"],
+                *[c["bench"] for c in plan["candidates"]],
+            ]
+            self.assertEqual(len(all_bench_plans), 6)
+            for bplan in all_bench_plans:
+                self.assertNotIn("STRATA_DRIVE_TEMP", bplan["env_overrides"])
+                self.assertIn("STRATA_DRIVE_TEMP", bplan["unset_env"])
+                self.assertEqual(bplan["env_overrides"]["STRATA_HC_Q8"], "0")
+                self.assertEqual(bplan["env_overrides"]["STRATA_KV_FP8"], "0")
+                self.assertEqual(
+                    bplan["env_overrides"]["STRATA_HIP_SAFE_CAP_MIB"], str(expected_cap)
+                )
+                self.assertIn("-u STRATA_DRIVE_TEMP", bplan["command"])
+                self.assertIn("STRATA_HC_Q8=0", bplan["command"])
+                self.assertIn("STRATA_KV_FP8=0", bplan["command"])
+
+            for cand in plan["candidates"]:
+                self.assertEqual(len(cand["bench"]["loras"]), 1)
+                self.assertIn("super_tune", cand["output_path"])
+
+        with self.assertRaises(ValueError):
+            bml.build_auto_tune_super_lora_plan(preset_id="nonexistent_preset")
+        with self.assertRaises(ValueError):
+            bml.build_auto_tune_super_lora_plan(kv_format="fp8")
+
+    def test_select_super_lora_pareto_winner_and_render_report(self) -> None:
+        baseline_unmerged = {
+            "name": "all_in_one_super_lora",
+            "decode_tok_s": 100.0,
+            "vram_mib": 14394.22,
+            "delta_kld": 0.072,
+            "top1_match_pct": 96.0,
+            "vram_headroom_mib": 965.78,
+        }
+        measured_candidates = [
+            # Strong balanced Pareto winner: +16% speedup, lower VRAM, lowest KLD, highest Top-1
+            {
+                "name": "knots_balanced_q8",
+                "decode_tok_s": 116.0,
+                "vram_mib": 14180.0,
+                "delta_kld": 0.045,
+                "top1_match_pct": 99.0,
+                "vram_headroom_mib": 1180.0,
+            },
+            # Also Pareto-optimal (higher tok/s & lower VRAM, slightly higher KLD)
+            {
+                "name": "knots_compact_160m_q8",
+                "decode_tok_s": 118.0,
+                "vram_mib": 14120.0,
+                "delta_kld": 0.068,
+                "top1_match_pct": 97.0,
+                "vram_headroom_mib": 1240.0,
+            },
+            # Dominated by knots_balanced_q8 on every metric
+            {
+                "name": "orthogonal_q8",
+                "decode_tok_s": 112.0,
+                "vram_mib": 14210.0,
+                "delta_kld": 0.060,
+                "top1_match_pct": 98.0,
+                "vram_headroom_mib": 1150.0,
+            },
+            # Unsafe VRAM headroom (< 512 MiB) -> must be excluded despite high tok/s
+            {
+                "name": "ties_q8",
+                "decode_tok_s": 135.0,
+                "vram_mib": 14950.0,
+                "delta_kld": 0.040,
+                "top1_match_pct": 99.5,
+                "vram_headroom_mib": 410.0,
+            },
+        ]
+
+        res = bml.select_super_lora_pareto_winner(baseline_unmerged, measured_candidates)
+        self.assertIsNotNone(res["winner"])
+        self.assertEqual(res["winner"]["name"], "knots_balanced_q8")
+
+        frontier_names = [c["name"] for c in res["pareto_frontier"]]
+        self.assertEqual(frontier_names, ["knots_balanced_q8", "knots_compact_160m_q8"])
+        self.assertNotIn("orthogonal_q8", frontier_names)
+        self.assertNotIn("ties_q8", frontier_names)
+
+        vs = res["vs_unmerged_9_lora"]
+        self.assertAlmostEqual(float(vs["tok_s_speedup_ratio"]), 1.16, places=4)
+        self.assertAlmostEqual(float(vs["vram_saved_mib"]), 214.22, places=2)
+        self.assertAlmostEqual(float(vs["delta_kld_diff"]), -0.027, places=6)
+
+        # Render Markdown comparison report
+        plan = bml.build_auto_tune_super_lora_plan()
+        md = bml.render_auto_tune_report(plan, res)
+        self.assertIn("Super-LoRA Auto-Tune & Pareto Comparison Report", md)
+        self.assertIn("`knots_balanced_q8`", md)
+        self.assertIn("WINNER", md)
+        self.assertIn("PARETO", md)
+        self.assertIn("DOMINATED", md)
+        self.assertIn("VRAM_UNSAFE", md)
+        self.assertIn("1.1600x", md)
+        self.assertIn("+214.22", md)
+
+        # Also works when called directly with pareto_result only
+        md_only = bml.render_auto_tune_report(res)
+        self.assertIn("Pareto Winner vs Unmerged 9-LoRA Stack", md_only)
+        self.assertIn("`knots_balanced_q8`", md_only)
+
+        # If all candidates violate VRAM safety margin, winner must be None
+        unsafe_only = bml.select_super_lora_pareto_winner(
+            baseline_unmerged,
+            [
+                {
+                    "name": "oom_cand",
+                    "decode_tok_s": 140.0,
+                    "vram_mib": 15100.0,
+                    "delta_kld": 0.02,
+                    "top1_match_pct": 99.0,
+                    "vram_headroom_mib": 260.0,
+                }
+            ],
+        )
+        self.assertIsNone(unsafe_only["winner"])
+        self.assertEqual(unsafe_only["pareto_frontier"], [])
+        self.assertIsNone(unsafe_only["vs_unmerged_9_lora"])
+
+    def test_auto_tune_super_lora_cli_dry_run_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_out = Path(tmp) / "auto_tune.json"
+            md_out = Path(tmp) / "auto_tune.md"
+
+            env = dict(os.environ)
+            env["STRATA_DRIVE_TEMP"] = "/tmp/forbidden_ssd"
+            env["STRATA_HC_Q8"] = "1"
+            env["STRATA_KV_FP8"] = "1"
+
+            # 1. --auto-tune-super-lora --dry-run --json
+            proc_json = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bench_mix_lora.py"),
+                    "--auto-tune-super-lora",
+                    "--dry-run",
+                    "--os-profile",
+                    "ubuntu_2404_display",
+                    "--auto-tune-out-dir",
+                    str(Path(tmp) / "super_tune"),
+                    "--json",
+                    "--json-out",
+                    str(json_out),
+                    "--md-out",
+                    str(md_out),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, msg=proc_json.stderr)
+            payload = json.loads(proc_json.stdout)
+            self.assertEqual(payload["mode"], "auto_tune_super_lora")
+            self.assertTrue(payload["dry_run"])
+            self.assertEqual(payload["preset_id"], "all_in_one_super_lora")
+            self.assertEqual(payload["os_profile"], "linux-display")
+            self.assertEqual(payload["safe_cap_mib"], 15360)
+            self.assertEqual(
+                [c["name"] for c in payload["candidates"]],
+                [
+                    "knots_balanced_q8",
+                    "knots_compact_160m_q8",
+                    "orthogonal_q8",
+                    "ties_q8",
+                ],
+            )
+            for bplan in payload["bench_commands"].values():
+                self.assertNotIn("STRATA_DRIVE_TEMP", bplan["env_overrides"])
+                self.assertIn("STRATA_DRIVE_TEMP", bplan["unset_env"])
+                self.assertEqual(bplan["env_overrides"]["STRATA_HC_Q8"], "0")
+                self.assertEqual(bplan["env_overrides"]["STRATA_KV_FP8"], "0")
+                self.assertEqual(bplan["env_overrides"]["STRATA_HIP_SAFE_CAP_MIB"], "15360")
+
+            self.assertTrue(json_out.is_file())
+            self.assertTrue(md_out.is_file())
+
+            # 2. --auto-tune-super-lora --dry-run --markdown
+            proc_md = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "bench_mix_lora.py"),
+                    "--auto-tune-super-lora",
+                    "--dry-run",
+                    "--os-profile",
+                    "win11-wddm",
+                    "--markdown",
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_md.returncode, 0, msg=proc_md.stderr)
+            self.assertIn("Super-LoRA Auto-Tune & Pareto Comparison Report", proc_md.stdout)
+            self.assertIn("`knots_balanced_q8`", proc_md.stdout)
+            self.assertIn("`knots_compact_160m_q8`", proc_md.stdout)
+            self.assertIn("`orthogonal_q8`", proc_md.stdout)
+            self.assertIn("`ties_q8`", proc_md.stdout)
+            self.assertIn("STRATA_HIP_SAFE_CAP_MIB=14848", proc_md.stdout)
+            self.assertIn("-u STRATA_DRIVE_TEMP", proc_md.stdout)
 
 
 if __name__ == "__main__":

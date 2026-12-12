@@ -108,15 +108,36 @@ export const DESKTOP_LORA_PRESETS = Object.freeze({
     scale: 0.35,
     estimatedVramMib: 138,
   }),
+  heretic_v3: Object.freeze({
+    id: "heretic_v3",
+    labelJa: "Uncensored Heretic v3 LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+    scale: 1.0,
+    estimatedVramMib: 190.4,
+  }),
+  cyber_uncensored: Object.freeze({
+    id: "cyber_uncensored",
+    labelJa: "Cyber Uncensored LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+    scale: 1.0,
+    estimatedVramMib: 69.94,
+  }),
+  uncensored_repair: Object.freeze({
+    id: "uncensored_repair",
+    labelJa: "Uncensored Repair LoRA",
+    defaultFilename: "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+    scale: 1.0,
+    estimatedVramMib: 53.07,
+  }),
 });
 
-function makeLoraStackEntry(preset, scaleOverride) {
+function makeLoraStackEntry(preset, scaleOverride, vramOverride) {
   return Object.freeze({
     path: preset.defaultFilename,
     scale: scaleOverride !== undefined ? scaleOverride : preset.scale,
     enabled: true,
     label: preset.labelJa,
-    estimatedVramMib: preset.estimatedVramMib,
+    estimatedVramMib: vramOverride !== undefined ? vramOverride : preset.estimatedVramMib,
   });
 }
 
@@ -189,6 +210,74 @@ export const DESKTOP_LORA_STACK_PRESETS = Object.freeze({
       makeLoraStackEntry(DESKTOP_LORA_PRESETS.uncensored_r2),
     ]),
   }),
+  ja_heretic_v3_omp_antislop: Object.freeze({
+    id: "ja_heretic_v3_omp_antislop",
+    labelJa: "Flagship JA + Uncensored Heretic v3 + OMP v3 + AntiSlop v2",
+    descriptionJa:
+      "軽量日本語Fix・Uncensored Heretic v3（2/208 refusals）・omp-v3・AntiSlop v2・STEM RFT v4・CoT圧縮のフラッグシップ6段構成（300.4 MiB FP16 / 159.59 MiB Q8_0）",
+    estimatedVramMib: 300.4,
+    estimatedQ8_0VramMib: 159.59,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix_lite, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.heretic_v3, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3, 0.8),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.antislop_v2, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4, 0.5),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.cot_compress_rft, 0.8),
+    ]),
+  }),
+  ja_cyber_coding_uncensored: Object.freeze({
+    id: "ja_cyber_coding_uncensored",
+    labelJa: "JA + Cyber Uncensored コーディング特化（6段）",
+    descriptionJa:
+      "軽量日本語Fix・Cyber Uncensored・omp-v3・Swiftfly 2.0・Pi Coding・STEM RFT v4の開発/セキュリティ特化6段構成（242.94 MiB FP16 / 129.06 MiB Q8_0）",
+    estimatedVramMib: 242.94,
+    estimatedQ8_0VramMib: 129.06,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix_lite, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.cyber_uncensored, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3, 0.7),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.swiftfly_2_0, 0.6),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.pi_coding_070, 0.5),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4, 0.5),
+    ]),
+  }),
+  ja_atomic_uncensored_repair: Object.freeze({
+    id: "ja_atomic_uncensored_repair",
+    labelJa: "JA + Atomic Uncensored + Repair 修復セット（5段）",
+    descriptionJa:
+      "軽量日本語Fix・Uncensored LoRA・Uncensored Repair LoRA・omp-v3・AntiSlop v2の修復併用5段構成（212.14 MiB FP16 / 112.7 MiB Q8_0）",
+    estimatedVramMib: 212.14,
+    estimatedQ8_0VramMib: 112.7,
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix_lite, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.uncensored_r2, 1.0, 53.07),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.uncensored_repair, 1.0, 53.07),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3, 0.8),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.antislop_v2, 1.0),
+    ]),
+  }),
+  all_in_one_super_lora: Object.freeze({
+    id: "all_in_one_super_lora",
+    labelJa: "All-in-One Super-LoRA フラッグシップ（9段統合）",
+    descriptionJa:
+      "軽量日本語Fix・Heretic v3・Repair・omp-v3・AntiSlop v2・Swiftfly 2.0・Pi Coding・STEM RFT v4・CoT圧縮の全9種を統合するフラッグシップ構成（394.22 MiB FP16 / 209.43 MiB Q8_0）",
+    estimatedVramMib: 394.22,
+    estimatedQ8_0VramMib: 209.43,
+    recommendedMergeMethod: "knots",
+    recommendedOutDtype: "q8_0",
+    entries: Object.freeze([
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.japanese_fix_lite, 1.0, 32.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.heretic_v3, 1.0, 190.4),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.uncensored_repair, 1.0, 3.82),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.omp_v3, 0.8, 48.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.antislop_v2, 1.0, 26.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.swiftfly_2_0, 0.6, 43.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.pi_coding_070, 0.5, 48.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.stem_rft_v4, 0.5, 1.0),
+      makeLoraStackEntry(DESKTOP_LORA_PRESETS.cot_compress_rft, 0.8, 2.0),
+    ]),
+  }),
 });
 
 export const DESKTOP_LORA_MERGE_METHODS = Object.freeze([
@@ -196,6 +285,7 @@ export const DESKTOP_LORA_MERGE_METHODS = Object.freeze([
   "ties",
   "dare",
   "orthogonal",
+  "knots",
 ]);
 
 export const DESKTOP_LORA_OUT_DTYPES = Object.freeze([
@@ -213,6 +303,8 @@ function makeTaskRoute(id, labelJa, labelEn, descriptionJa, recommendedMethod, r
     cot_compress: DESKTOP_LORA_PRESETS.cot_compress_rft,
     pi_lora: DESKTOP_LORA_PRESETS.pi_coding_070,
     uncensored: DESKTOP_LORA_PRESETS.uncensored_r2,
+    heretic_v3: DESKTOP_LORA_PRESETS.heretic_v3,
+    cyber_uncensored: DESKTOP_LORA_PRESETS.cyber_uncensored,
   };
   const entries = Object.freeze(
     Object.entries(roleScales)
@@ -256,6 +348,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 0.3,
       pi_lora: 0.0,
       uncensored: 0.0,
+      heretic_v3: 0.5,
+      cyber_uncensored: 0.0,
     }
   ),
   coding: makeTaskRoute(
@@ -273,6 +367,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 0.5,
       pi_lora: 0.8,
       uncensored: 0.2,
+      heretic_v3: 0.0,
+      cyber_uncensored: 1.0,
     }
   ),
   math_stem: makeTaskRoute(
@@ -290,6 +386,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 0.6,
       pi_lora: 0.4,
       uncensored: 0.0,
+      heretic_v3: 0.5,
+      cyber_uncensored: 0.0,
     }
   ),
   japanese_chat: makeTaskRoute(
@@ -307,6 +405,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 0.4,
       pi_lora: 0.0,
       uncensored: 0.3,
+      heretic_v3: 1.0,
+      cyber_uncensored: 0.0,
     }
   ),
   uncensored_creative: makeTaskRoute(
@@ -324,6 +424,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 0.2,
       pi_lora: 0.0,
       uncensored: 1.0,
+      heretic_v3: 1.0,
+      cyber_uncensored: 0.0,
     }
   ),
   fast_reasoning: makeTaskRoute(
@@ -341,6 +443,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 1.0,
       pi_lora: 0.3,
       uncensored: 0.0,
+      heretic_v3: 0.8,
+      cyber_uncensored: 0.0,
     }
   ),
   full_synergy: makeTaskRoute(
@@ -358,6 +462,8 @@ export const DESKTOP_LORA_TASK_ROUTES = Object.freeze({
       cot_compress: 0.5,
       pi_lora: 0.4,
       uncensored: 0.35,
+      heretic_v3: 1.0,
+      cyber_uncensored: 0.0,
     }
   ),
 });
@@ -505,8 +611,12 @@ export function estimateDesktopLorasVramMib(loras) {
     }
 
     const filename = (path.split(/[\\/]/).filter(Boolean).pop() || path).toLowerCase();
-    if (filename.includes("heretic")) {
+    if (filename.includes("heretic-v3") || filename.includes("heretic_v3")) {
+      total += 190.4;
+    } else if (filename.includes("heretic")) {
       total += 240;
+    } else if (filename.includes("cyber-lora") || filename.includes("cyber_lora")) {
+      total += 69.94;
     } else if (filename.includes("japanese-fix") || filename.includes("japanese_fix")) {
       total += 32;
     } else if (filename.includes("antislop")) {
@@ -522,6 +632,8 @@ export function estimateDesktopLorasVramMib(loras) {
       filename.includes("cot-compress")
     ) {
       total += 2;
+    } else if (filename.includes("uncensored-repair") || filename.includes("uncensored_repair")) {
+      total += 53.07;
     } else if (filename.includes("uncensored-lora") || filename.includes("uncensored_lora")) {
       total += 138;
     } else if (filename.includes("pi-lora") || filename.includes("pi_lora")) {
@@ -572,6 +684,89 @@ export function validateDesktopMixLoras(loras) {
   };
 }
 
+function isUncensoringAdapterFilename(rawPath) {
+  const filename = (String(rawPath || "").split(/[\\/]/).filter(Boolean).pop() || String(rawPath || "")).toLowerCase();
+  if (!filename) return false;
+  if (filename.includes("repair-lora") || filename.includes("repair_lora")) {
+    return false;
+  }
+  return (
+    filename.includes("uncensored") ||
+    filename.includes("heretic") ||
+    filename.includes("abliterated") ||
+    filename.includes("cyber-lora") ||
+    filename.includes("cyber_lora")
+  );
+}
+
+function coerceLoraEntriesForConflictCheck(loras) {
+  if (!Array.isArray(loras)) return [];
+  const entries = [];
+  for (const item of loras) {
+    if (typeof item === "string") {
+      const text = item.trim();
+      if (!text) continue;
+      let path = text;
+      let scale = 1.0;
+      const atIdx = text.lastIndexOf("@");
+      if (atIdx > 0) {
+        const candPath = text.slice(0, atIdx).trim();
+        const candScale = Number(text.slice(atIdx + 1).trim());
+        if (candPath && Number.isFinite(candScale)) {
+          path = candPath;
+          scale = candScale;
+        }
+      }
+      entries.push({ path, scale: clampLoraScale(scale), enabled: true, label: path.split(/[\\/]/).filter(Boolean).pop() || path });
+    } else if (item && typeof item === "object") {
+      const path = typeof item.path === "string" ? item.path.trim() : "";
+      const scale = clampLoraScale(item.scale);
+      const enabled = item.enabled !== false;
+      const label =
+        typeof item.label === "string" && item.label.trim()
+          ? item.label.trim()
+          : (path.split(/[\\/]/).filter(Boolean).pop() || "");
+      entries.push({ path, scale, enabled, label });
+    }
+  }
+  return entries;
+}
+
+export function detectDoubleUncensoringConflict(loras) {
+  const entries = coerceLoraEntriesForConflictCheck(loras);
+  const conflictingAdapters = [];
+
+  for (const item of entries) {
+    if (!item.enabled || !item.path || item.scale <= 0.5) continue;
+    if (isUncensoringAdapterFilename(item.path)) {
+      conflictingAdapters.push({
+        path: item.path,
+        scale: item.scale,
+        label: item.label,
+      });
+    }
+  }
+
+  const hasConflict = conflictingAdapters.length >= 2;
+  const warning = hasConflict
+    ? `Double-uncensoring conflict: ${conflictingAdapters
+        .map((a) => `${a.path}@${a.scale}`)
+        .join(", ")} are active with scale > 0.5. Keep only one uncensoring adapter above 0.5 (repair-lora excluded).`
+    : null;
+  const warningJa = hasConflict
+    ? `二重Uncensored干渉警告: ${conflictingAdapters
+        .map((a) => `${a.label || a.path} (@${a.scale.toFixed(2)})`)
+        .join(" + ")} が倍率 > 0.5 で同時有効です。片方を 0.5 以下にするか解除してください。`
+    : null;
+
+  return {
+    hasConflict,
+    conflictingAdapters,
+    warning,
+    warningJa,
+  };
+}
+
 export function formatDesktopMixLorasEnv(loras) {
   const active = normalizeDesktopMixLoras(loras).filter((item) => item.enabled && item.path.length > 0);
   if (active.length === 0) return "";
@@ -617,9 +812,12 @@ function shellQuoteArg(arg) {
 
 function classifyLoraRole(path) {
   const lower = String(path || "").toLowerCase();
+  if (lower.includes("heretic-v3") || lower.includes("heretic_v3")) return "heretic_v3";
   if (lower.includes("heretic")) return "japanese_fix";
+  if (lower.includes("cyber-lora") || lower.includes("cyber_lora")) return "cyber_uncensored";
   if (lower.includes("japanese-fix") || lower.includes("japanese_fix")) return "japanese_fix_lite";
   if (lower.includes("antislop")) return "antislop_v2";
+  if (lower.includes("uncensored-repair") || lower.includes("uncensored_repair")) return "uncensored_repair";
   if (lower.includes("uncensored-lora") || lower.includes("uncensored_lora")) return "uncensored_r2";
   if (lower.includes("omp-v3")) return "omp_v3";
   if (lower.includes("swiftfly")) return "swiftfly_2_0";
@@ -838,6 +1036,196 @@ export function buildLoraMergeCliCommand(
     outDtype: cleanOutDtype,
     svdEnergy: resolvedSvdEnergy,
     inputCount: active.length,
+  };
+}
+
+export function buildSuperLoraCliCommand(
+  presetId = "all_in_one_super_lora",
+  {
+    method = "knots",
+    normCapRatio = 1.35,
+    sparseLayerBoost = 1.15,
+    svdEnergy = 0.99,
+    outDtype = "q8_0",
+    q8RefineIters = 2,
+    pruneThreshold = 1e-4,
+    rankBudgetMib = undefined,
+    outputPath = undefined,
+    outPath = undefined,
+  } = {}
+) {
+  const cleanPresetId = String(presetId ?? "all_in_one_super_lora").trim();
+  if (!Object.prototype.hasOwnProperty.call(DESKTOP_LORA_STACK_PRESETS, cleanPresetId)) {
+    throw new RangeError(
+      `Unknown LoRA stack preset '${presetId}' (expected one of: ${Object.keys(DESKTOP_LORA_STACK_PRESETS).join(", ")})`
+    );
+  }
+  const cleanMethod = String(method ?? "knots").trim().toLowerCase();
+  if (!DESKTOP_LORA_MERGE_METHODS.includes(cleanMethod)) {
+    throw new RangeError(
+      `Unsupported LoRA merge method '${method}' (expected one of: ${DESKTOP_LORA_MERGE_METHODS.join(", ")})`
+    );
+  }
+  const numNormCapRatio = Number(normCapRatio);
+  if (!Number.isFinite(numNormCapRatio) || numNormCapRatio <= 0) {
+    throw new RangeError(`normCapRatio must be finite and > 0, got: ${normCapRatio}`);
+  }
+  const resolvedNormCapRatio = Number(numNormCapRatio.toFixed(4));
+
+  const numSparseLayerBoost = Number(sparseLayerBoost);
+  if (!Number.isFinite(numSparseLayerBoost) || numSparseLayerBoost <= 0) {
+    throw new RangeError(`sparseLayerBoost must be finite and > 0, got: ${sparseLayerBoost}`);
+  }
+  const resolvedSparseLayerBoost = Number(numSparseLayerBoost.toFixed(4));
+
+  const numEnergy = Number(svdEnergy);
+  if (!Number.isFinite(numEnergy) || numEnergy <= 0 || numEnergy > 1) {
+    throw new RangeError(`svdEnergy must be in (0, 1], got: ${svdEnergy}`);
+  }
+  const resolvedSvdEnergy = Number(numEnergy.toFixed(4));
+
+  const cleanOutDtype = String(outDtype ?? "q8_0").trim().toLowerCase();
+  if (!DESKTOP_LORA_OUT_DTYPES.includes(cleanOutDtype)) {
+    throw new RangeError(
+      `Unsupported LoRA outDtype '${outDtype}' (expected one of: ${DESKTOP_LORA_OUT_DTYPES.join(", ")})`
+    );
+  }
+
+  if (typeof q8RefineIters !== "number" || !Number.isInteger(q8RefineIters) || q8RefineIters < 0) {
+    throw new RangeError(`q8RefineIters must be a non-negative integer, got: ${q8RefineIters}`);
+  }
+  const resolvedQ8RefineIters = cleanOutDtype === "q8_0" ? q8RefineIters : null;
+
+  const numPruneThreshold = Number(pruneThreshold);
+  if (typeof pruneThreshold === "boolean" || !Number.isFinite(numPruneThreshold) || numPruneThreshold < 0) {
+    throw new RangeError(`pruneThreshold must be finite and >= 0, got: ${pruneThreshold}`);
+  }
+  const resolvedPruneThreshold = numPruneThreshold;
+
+  let resolvedRankBudgetMib = null;
+  if (rankBudgetMib !== undefined && rankBudgetMib !== null && rankBudgetMib !== "") {
+    const numRankBudget = Number(rankBudgetMib);
+    if (!Number.isFinite(numRankBudget) || numRankBudget <= 0) {
+      throw new RangeError(`rankBudgetMib must be finite and > 0, got: ${rankBudgetMib}`);
+    }
+    resolvedRankBudgetMib = Number(numRankBudget.toFixed(4));
+  }
+
+  const rawOutPath = outputPath !== undefined ? outputPath : outPath;
+  const resolvedOutputPath =
+    typeof rawOutPath === "string" && rawOutPath.trim() ? rawOutPath.trim() : null;
+
+  const argv = [
+    "python3",
+    "scripts/mix_lora_tool.py",
+    "build-super-lora",
+    "--preset",
+    cleanPresetId,
+    "--method",
+    cleanMethod,
+    "--norm-cap-ratio",
+    String(resolvedNormCapRatio),
+    "--sparse-layer-boost",
+    String(resolvedSparseLayerBoost),
+    "--svd-energy",
+    String(resolvedSvdEnergy),
+    "--out-dtype",
+    cleanOutDtype,
+  ];
+  if (resolvedQ8RefineIters !== null) {
+    argv.push("--q8-refine-iters", String(resolvedQ8RefineIters));
+  }
+  argv.push("--prune-threshold", String(resolvedPruneThreshold));
+  if (resolvedRankBudgetMib !== null) {
+    argv.push("--rank-budget-mib", String(resolvedRankBudgetMib));
+  }
+  if (resolvedOutputPath) {
+    argv.push("-o", resolvedOutputPath);
+  }
+
+  return {
+    script: "scripts/mix_lora_tool.py",
+    argv,
+    command: argv.map(shellQuoteArg).join(" "),
+    presetId: cleanPresetId,
+    method: cleanMethod,
+    normCapRatio: resolvedNormCapRatio,
+    sparseLayerBoost: resolvedSparseLayerBoost,
+    svdEnergy: resolvedSvdEnergy,
+    outDtype: cleanOutDtype,
+    q8RefineIters: resolvedQ8RefineIters,
+    pruneThreshold: resolvedPruneThreshold,
+    rankBudgetMib: resolvedRankBudgetMib,
+    outputPath: resolvedOutputPath,
+  };
+}
+
+export function buildVerifySuperLoraCliCommand(
+  mergedPath,
+  osProfile = "ubuntu_2404_display"
+) {
+  const cleanMergedPath = typeof mergedPath === "string" ? mergedPath.trim() : "";
+  if (!cleanMergedPath) {
+    throw new RangeError(`mergedPath must be a non-empty string, got: ${mergedPath}`);
+  }
+  const cleanOsProfile = String(osProfile ?? "ubuntu_2404_display").trim();
+  if (!Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, cleanOsProfile)) {
+    throw new RangeError(
+      `Unknown OS profile '${osProfile}' (expected one of: ${Object.keys(DESKTOP_OS_CAPS_MIB).join(", ")})`
+    );
+  }
+
+  const argv = [
+    "python3",
+    "scripts/mix_lora_tool.py",
+    "verify-super-lora",
+    cleanMergedPath,
+    "--os-profile",
+    cleanOsProfile,
+  ];
+
+  return {
+    script: "scripts/mix_lora_tool.py",
+    argv,
+    command: argv.map(shellQuoteArg).join(" "),
+    mergedPath: cleanMergedPath,
+    osProfile: cleanOsProfile,
+  };
+}
+
+export function buildAutoTuneSuperLoraCliCommand(
+  presetId = "all_in_one_super_lora",
+  osProfile = "ubuntu_2404_display"
+) {
+  const cleanPresetId = String(presetId ?? "all_in_one_super_lora").trim();
+  if (!Object.prototype.hasOwnProperty.call(DESKTOP_LORA_STACK_PRESETS, cleanPresetId)) {
+    throw new RangeError(
+      `Unknown LoRA stack preset '${presetId}' (expected one of: ${Object.keys(DESKTOP_LORA_STACK_PRESETS).join(", ")})`
+    );
+  }
+  const cleanOsProfile = String(osProfile ?? "ubuntu_2404_display").trim();
+  if (!Object.prototype.hasOwnProperty.call(DESKTOP_OS_CAPS_MIB, cleanOsProfile)) {
+    throw new RangeError(
+      `Unknown OS profile '${osProfile}' (expected one of: ${Object.keys(DESKTOP_OS_CAPS_MIB).join(", ")})`
+    );
+  }
+
+  const argv = [
+    "python3",
+    "scripts/bench_mix_lora.py",
+    "--auto-tune-super-lora",
+    "--preset",
+    cleanPresetId,
+    "--os-profile",
+    cleanOsProfile,
+  ];
+
+  return {
+    script: "scripts/bench_mix_lora.py",
+    argv,
+    command: argv.map(shellQuoteArg).join(" "),
+    presetId: cleanPresetId,
+    osProfile: cleanOsProfile,
   };
 }
 

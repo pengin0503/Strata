@@ -15,15 +15,22 @@ export type DesktopLoraPresetId =
   | "stem_rft_v4"
   | "cot_compress_rft"
   | "pi_coding_070"
-  | "uncensored_r2";
+  | "uncensored_r2"
+  | "heretic_v3"
+  | "cyber_uncensored"
+  | "uncensored_repair";
 export type DesktopLoraStackPresetId =
   | "ja_fix_plus_omp_v3"
   | "ja_lite_omp_antislop"
   | "ja_fix_omp_swiftfly_stem"
   | "ja_fix_omp_coding_max"
-  | "ja_fix_omp_all_alpha";
+  | "ja_fix_omp_all_alpha"
+  | "ja_heretic_v3_omp_antislop"
+  | "ja_cyber_coding_uncensored"
+  | "ja_atomic_uncensored_repair"
+  | "all_in_one_super_lora";
 export type ExtendThinkingMode = "step" | "double";
-export type DesktopLoraMergeMethod = "additive" | "ties" | "dare" | "orthogonal";
+export type DesktopLoraMergeMethod = "additive" | "ties" | "dare" | "orthogonal" | "knots";
 export type DesktopLoraOutDtype = "f16" | "q8_0";
 export type DesktopLoraRoleId =
   | "japanese_fix"
@@ -33,7 +40,9 @@ export type DesktopLoraRoleId =
   | "stem_rft_v4"
   | "cot_compress"
   | "pi_lora"
-  | "uncensored";
+  | "uncensored"
+  | "heretic_v3"
+  | "cyber_uncensored";
 export type DesktopLoraTaskRouteId =
   | "vision"
   | "coding"
@@ -85,6 +94,9 @@ export interface DesktopLoraStackPreset {
   readonly labelJa: string;
   readonly descriptionJa: string;
   readonly estimatedVramMib: number;
+  readonly estimatedQ8_0VramMib?: number;
+  readonly recommendedMergeMethod?: DesktopLoraMergeMethod;
+  readonly recommendedOutDtype?: DesktopLoraOutDtype;
   readonly entries: readonly Readonly<DesktopMixLoraEntry>[];
 }
 
@@ -151,9 +163,54 @@ export interface LoraMergeCliCommand {
   inputCount: number;
 }
 
+export interface SuperLoraCliCommand {
+  script: string;
+  argv: string[];
+  command: string;
+  presetId: DesktopLoraStackPresetId;
+  method: DesktopLoraMergeMethod;
+  normCapRatio: number;
+  sparseLayerBoost: number;
+  svdEnergy: number;
+  outDtype: DesktopLoraOutDtype;
+  q8RefineIters: number | null;
+  pruneThreshold: number;
+  rankBudgetMib: number | null;
+  outputPath: string | null;
+}
+
+export interface VerifySuperLoraCliCommand {
+  script: string;
+  argv: string[];
+  command: string;
+  mergedPath: string;
+  osProfile: DesktopOsProfileId;
+}
+
+export interface AutoTuneSuperLoraCliCommand {
+  script: string;
+  argv: string[];
+  command: string;
+  presetId: DesktopLoraStackPresetId;
+  osProfile: DesktopOsProfileId;
+}
+
 export interface DesktopMixLoraValidationResult {
   valid: boolean;
   warnings: string[];
+}
+
+export interface DoubleUncensoringConflictAdapter {
+  path: string;
+  scale: number;
+  label: string;
+}
+
+export interface DoubleUncensoringConflictResult {
+  hasConflict: boolean;
+  conflictingAdapters: DoubleUncensoringConflictAdapter[];
+  warning: string | null;
+  warningJa: string | null;
 }
 
 export interface DesktopMixUiPrefs {
@@ -239,6 +296,9 @@ export function clampLoraScale(value: number): number;
 export function normalizeDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraEntry>[]): DesktopMixLoraEntry[];
 export function estimateDesktopLorasVramMib(loras?: readonly Partial<DesktopMixLoraEntry>[]): number;
 export function validateDesktopMixLoras(loras?: readonly Partial<DesktopMixLoraEntry>[]): DesktopMixLoraValidationResult;
+export function detectDoubleUncensoringConflict(
+  loras?: readonly (Partial<DesktopMixLoraEntry> | string)[]
+): DoubleUncensoringConflictResult;
 export function formatDesktopMixLorasEnv(loras?: readonly Partial<DesktopMixLoraEntry>[]): string;
 export function formatDesktopMixCliFlags(loras?: readonly Partial<DesktopMixLoraEntry>[]): string[];
 export function buildLoraScaleApiRequest(index: number, scale: number): LoraScaleApiRequest;
@@ -259,6 +319,29 @@ export function buildLoraMergeCliCommand(
     svdEnergy?: number;
   }
 ): LoraMergeCliCommand;
+export function buildSuperLoraCliCommand(
+  presetId?: DesktopLoraStackPresetId,
+  options?: {
+    method?: DesktopLoraMergeMethod;
+    normCapRatio?: number;
+    sparseLayerBoost?: number;
+    svdEnergy?: number;
+    outDtype?: DesktopLoraOutDtype;
+    q8RefineIters?: number;
+    pruneThreshold?: number;
+    rankBudgetMib?: number | null;
+    outputPath?: string;
+    outPath?: string;
+  }
+): SuperLoraCliCommand;
+export function buildVerifySuperLoraCliCommand(
+  mergedPath: string,
+  osProfile?: DesktopOsProfileId
+): VerifySuperLoraCliCommand;
+export function buildAutoTuneSuperLoraCliCommand(
+  presetId?: DesktopLoraStackPresetId,
+  osProfile?: DesktopOsProfileId
+): AutoTuneSuperLoraCliCommand;
 
 export function saveLastLoadedModel(
   model: { path: string; name?: string; plePath?: string | null; format?: string; loadedAt?: string },

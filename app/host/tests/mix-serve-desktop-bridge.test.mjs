@@ -7,8 +7,11 @@ import {
   DESKTOP_LORA_PRESETS,
   DESKTOP_LORA_STACK_PRESETS,
   DESKTOP_LORA_TASK_ROUTES,
+  buildAutoTuneSuperLoraCliCommand,
   buildDesktopMixRuntimeConfig,
   buildLoraMergeCliCommand,
+  buildSuperLoraCliCommand,
+  buildVerifySuperLoraCliCommand,
   buildLoraRouteApiRequest,
   buildLoraScaleApiRequest,
   computeDesktopLoraSynergyScore,
@@ -16,6 +19,7 @@ import {
   clampThinkBudget,
   clearLastLoadedModel,
   computeDesktopMixVramBudget,
+  detectDoubleUncensoringConflict,
   estimateDesktopLorasVramMib,
   extendThinkingBudget,
   clampLoraScale,
@@ -466,7 +470,7 @@ test("buildLoraScaleApiRequest validates index and clamps scale", () => {
   }
 });
 
-test("DESKTOP_LORA_PRESETS includes all 9 frozen LoRA presets with expected metadata", () => {
+test("DESKTOP_LORA_PRESETS includes all 12 frozen LoRA presets with expected metadata", () => {
   const expected = {
     japanese_fix: {
       id: "japanese_fix",
@@ -531,6 +535,27 @@ test("DESKTOP_LORA_PRESETS includes all 9 frozen LoRA presets with expected meta
       scale: 0.35,
       estimatedVramMib: 138,
     },
+    heretic_v3: {
+      id: "heretic_v3",
+      labelJa: "Uncensored Heretic v3 LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf",
+      scale: 1.0,
+      estimatedVramMib: 190.4,
+    },
+    cyber_uncensored: {
+      id: "cyber_uncensored",
+      labelJa: "Cyber Uncensored LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Cyber-LoRA.gguf",
+      scale: 1.0,
+      estimatedVramMib: 69.94,
+    },
+    uncensored_repair: {
+      id: "uncensored_repair",
+      labelJa: "Uncensored Repair LoRA",
+      defaultFilename: "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+      scale: 1.0,
+      estimatedVramMib: 53.07,
+    },
   };
 
   assert.deepEqual(Object.keys(DESKTOP_LORA_PRESETS), Object.keys(expected));
@@ -545,7 +570,7 @@ test("DESKTOP_LORA_PRESETS includes all 9 frozen LoRA presets with expected meta
   }
 });
 
-test("DESKTOP_LORA_STACK_PRESETS exposes 5 frozen stacks with consistent VRAM sums", () => {
+test("DESKTOP_LORA_STACK_PRESETS exposes 9 frozen stacks (5 existing + 3 Uncensored + 1 Super-LoRA) with consistent VRAM sums", () => {
   const expectedStacks = [
     {
       id: "ja_fix_plus_omp_v3",
@@ -586,6 +611,72 @@ test("DESKTOP_LORA_STACK_PRESETS exposes 5 frozen stacks with consistent VRAM su
         "uncensored_r2",
       ],
     },
+    {
+      id: "ja_heretic_v3_omp_antislop",
+      labelJa: "Flagship JA + Uncensored Heretic v3 + OMP v3 + AntiSlop v2",
+      estimatedVramMib: 300.4,
+      estimatedQ8_0VramMib: 159.59,
+      presetKeys: [
+        "japanese_fix_lite",
+        "heretic_v3",
+        "omp_v3",
+        "antislop_v2",
+        "stem_rft_v4",
+        "cot_compress_rft",
+      ],
+      scaleOverrides: { omp_v3: 0.8 },
+    },
+    {
+      id: "ja_cyber_coding_uncensored",
+      labelJa: "JA + Cyber Uncensored コーディング特化（6段）",
+      estimatedVramMib: 242.94,
+      estimatedQ8_0VramMib: 129.06,
+      presetKeys: [
+        "japanese_fix_lite",
+        "cyber_uncensored",
+        "omp_v3",
+        "swiftfly_2_0",
+        "pi_coding_070",
+        "stem_rft_v4",
+      ],
+      scaleOverrides: { omp_v3: 0.7, swiftfly_2_0: 0.6 },
+    },
+    {
+      id: "ja_atomic_uncensored_repair",
+      labelJa: "JA + Atomic Uncensored + Repair 修復セット（5段）",
+      estimatedVramMib: 212.14,
+      estimatedQ8_0VramMib: 112.7,
+      presetKeys: [
+        "japanese_fix_lite",
+        "uncensored_r2",
+        "uncensored_repair",
+        "omp_v3",
+        "antislop_v2",
+      ],
+      scaleOverrides: { uncensored_r2: 1.0, omp_v3: 0.8 },
+      vramOverrides: { uncensored_r2: 53.07, uncensored_repair: 53.07 },
+      skipPathOnlyEstimate: true,
+    },
+    {
+      id: "all_in_one_super_lora",
+      labelJa: "All-in-One Super-LoRA フラッグシップ（9段統合）",
+      estimatedVramMib: 394.22,
+      estimatedQ8_0VramMib: 209.43,
+      presetKeys: [
+        "japanese_fix_lite",
+        "heretic_v3",
+        "uncensored_repair",
+        "omp_v3",
+        "antislop_v2",
+        "swiftfly_2_0",
+        "pi_coding_070",
+        "stem_rft_v4",
+        "cot_compress_rft",
+      ],
+      scaleOverrides: { omp_v3: 0.8, swiftfly_2_0: 0.6 },
+      vramOverrides: { uncensored_repair: 3.82, stem_rft_v4: 1.0 },
+      skipPathOnlyEstimate: true,
+    },
   ];
 
   assert.deepEqual(
@@ -613,19 +704,31 @@ test("DESKTOP_LORA_STACK_PRESETS exposes 5 frozen stacks with consistent VRAM su
         spec.scaleOverrides && Object.prototype.hasOwnProperty.call(spec.scaleOverrides, presetKey)
           ? spec.scaleOverrides[presetKey]
           : preset.scale;
+      const expectedVram =
+        spec.vramOverrides && Object.prototype.hasOwnProperty.call(spec.vramOverrides, presetKey)
+          ? spec.vramOverrides[presetKey]
+          : preset.estimatedVramMib;
       assert.deepEqual(entry, {
         path: preset.defaultFilename,
         scale: expectedScale,
         enabled: true,
         label: preset.labelJa,
-        estimatedVramMib: preset.estimatedVramMib,
+        estimatedVramMib: expectedVram,
       });
     });
 
+    if (spec.estimatedQ8_0VramMib !== undefined) {
+      assert.equal(stack.estimatedQ8_0VramMib, spec.estimatedQ8_0VramMib);
+      const synergy = computeDesktopLoraSynergyScore(stack.entries, "ubuntu_2404_display");
+      assert.equal(synergy.q8_0VramMib, spec.estimatedQ8_0VramMib);
+    }
+
     assert.equal(estimateDesktopLorasVramMib(stack.entries), spec.estimatedVramMib);
-    // Also verify filename-only estimation (without explicit estimatedVramMib) matches exactly
-    const pathOnlyEntries = stack.entries.map(({ path, scale, enabled }) => ({ path, scale, enabled }));
-    assert.equal(estimateDesktopLorasVramMib(pathOnlyEntries), spec.estimatedVramMib);
+    if (!spec.skipPathOnlyEstimate) {
+      // Also verify filename-only estimation (without explicit estimatedVramMib) matches exactly
+      const pathOnlyEntries = stack.entries.map(({ path, scale, enabled }) => ({ path, scale, enabled }));
+      assert.equal(estimateDesktopLorasVramMib(pathOnlyEntries), spec.estimatedVramMib);
+    }
     assert.equal(validateDesktopMixLoras(stack.entries).valid, true);
   }
 });
@@ -713,7 +816,7 @@ test("DESKTOP_LORA_TASK_ROUTES exposes frozen route profiles matching TASK_LORA_
   assert.equal(codeReq.body.recommended_method, "orthogonal");
   assert.equal(codeReq.body.scales.pi_lora, 0.8);
   assert.equal(codeReq.body.scales.japanese_fix, 1.0);
-  assert.ok(codeReq.body.loras.length === 8);
+  assert.ok(codeReq.body.loras.length === 9);
 
   // hasImages=true always routes to vision-safe profile
   const visionReq = buildLoraRouteApiRequest("coding", true);
@@ -776,7 +879,7 @@ test("computeDesktopLoraSynergyScore scores VRAM headroom, multiplicative index,
 });
 
 test("buildLoraMergeCliCommand builds scripts/mix_lora_merge.py commands for ties, dare, orthogonal, and q8_0", () => {
-  assert.deepEqual(DESKTOP_LORA_MERGE_METHODS, ["additive", "ties", "dare", "orthogonal"]);
+  assert.deepEqual(DESKTOP_LORA_MERGE_METHODS, ["additive", "ties", "dare", "orthogonal", "knots"]);
   assert.deepEqual(DESKTOP_LORA_OUT_DTYPES, ["f16", "q8_0"]);
 
   const loras = [
@@ -847,4 +950,275 @@ test("desktop UI prefs persist loraAutoRoute (default false) and loraMergeMethod
   const fallback = loadDesktopMixUiPrefs(storage);
   assert.equal(fallback.loraAutoRoute, false);
   assert.equal(fallback.loraMergeMethod, "orthogonal");
+});
+
+test("DESKTOP_LORA_TASK_ROUTES maintains exact heretic_v3 and cyber_uncensored parity across all 7 routes", () => {
+  const expectedUncensoredRoutes = {
+    vision: { heretic_v3: 0.5, cyber_uncensored: 0.0 },
+    coding: { heretic_v3: 0.0, cyber_uncensored: 1.0 },
+    math_stem: { heretic_v3: 0.5, cyber_uncensored: 0.0 },
+    japanese_chat: { heretic_v3: 1.0, cyber_uncensored: 0.0 },
+    uncensored_creative: { heretic_v3: 1.0, cyber_uncensored: 0.0 },
+    fast_reasoning: { heretic_v3: 0.8, cyber_uncensored: 0.0 },
+    full_synergy: { heretic_v3: 1.0, cyber_uncensored: 0.0 },
+  };
+
+  for (const [routeId, expected] of Object.entries(expectedUncensoredRoutes)) {
+    const route = DESKTOP_LORA_TASK_ROUTES[routeId];
+    assert.ok(route, `Missing route ${routeId}`);
+    assert.equal(route.scales.heretic_v3, expected.heretic_v3, `${routeId}.heretic_v3`);
+    assert.equal(route.scales.cyber_uncensored, expected.cyber_uncensored, `${routeId}.cyber_uncensored`);
+
+    const req = buildLoraRouteApiRequest(routeId, routeId === "vision");
+    assert.equal(req.body.scales.heretic_v3, expected.heretic_v3);
+    assert.equal(req.body.scales.cyber_uncensored, expected.cyber_uncensored);
+  }
+});
+
+test("detectDoubleUncensoringConflict flags >=2 uncensoring adapters at scale > 0.5 while excluding repair-lora", () => {
+  // Empty / single adapter -> no conflict
+  assert.equal(detectDoubleUncensoringConflict([]).hasConflict, false);
+  assert.equal(
+    detectDoubleUncensoringConflict([
+      { path: "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", scale: 1.0, enabled: true },
+    ]).hasConflict,
+    false
+  );
+
+  // All 3 new Uncensored presets are conflict-free (ja_atomic_uncensored_repair excludes repair-lora)
+  assert.equal(
+    detectDoubleUncensoringConflict(DESKTOP_LORA_STACK_PRESETS.ja_heretic_v3_omp_antislop.entries).hasConflict,
+    false
+  );
+  assert.equal(
+    detectDoubleUncensoringConflict(DESKTOP_LORA_STACK_PRESETS.ja_cyber_coding_uncensored.entries).hasConflict,
+    false
+  );
+  assert.equal(
+    detectDoubleUncensoringConflict(DESKTOP_LORA_STACK_PRESETS.ja_atomic_uncensored_repair.entries).hasConflict,
+    false
+  );
+  assert.equal(
+    detectDoubleUncensoringConflict(DESKTOP_LORA_STACK_PRESETS.all_in_one_super_lora.entries).hasConflict,
+    false
+  );
+
+  // Existing full stack has uncensored_r2 at 0.35 (<= 0.5) -> no conflict
+  assert.equal(
+    detectDoubleUncensoringConflict(DESKTOP_LORA_STACK_PRESETS.ja_fix_omp_all_alpha.entries).hasConflict,
+    false
+  );
+
+  // Boundary: second uncensoring adapter at exactly 0.5 -> no conflict
+  assert.equal(
+    detectDoubleUncensoringConflict([
+      { path: "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", scale: 1.0, enabled: true },
+      { path: "Qwen4-35B-A3B-Cyber-LoRA.gguf", scale: 0.5, enabled: true },
+    ]).hasConflict,
+    false
+  );
+
+  // Disabled second uncensoring adapter -> no conflict
+  assert.equal(
+    detectDoubleUncensoringConflict([
+      { path: "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", scale: 1.0, enabled: true },
+      { path: "Qwen4-35B-A3B-Cyber-LoRA.gguf", scale: 1.0, enabled: false },
+    ]).hasConflict,
+    false
+  );
+
+  // Two uncensoring adapters both > 0.5 -> conflict flagged
+  const conflict = detectDoubleUncensoringConflict([
+    { path: "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf", scale: 1.0, enabled: true },
+    { path: "Qwen4-35B-A3B-Cyber-LoRA.gguf", scale: 0.8, enabled: true },
+    { path: "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", scale: 1.0, enabled: true },
+  ]);
+  assert.equal(conflict.hasConflict, true);
+  assert.equal(conflict.conflictingAdapters.length, 2);
+  assert.equal(conflict.conflictingAdapters[0].path, "Qwen4-35B-A3B-Uncensored-Heretic-v3-LoRA.gguf");
+  assert.equal(conflict.conflictingAdapters[1].path, "Qwen4-35B-A3B-Cyber-LoRA.gguf");
+  assert.match(conflict.warning, /Double-uncensoring conflict/i);
+  assert.match(conflict.warningJa, /二重Uncensored干渉警告/);
+
+  // Also supports string path@scale inputs
+  const strConflict = detectDoubleUncensoringConflict([
+    "Qwen4-35B-A3B-Uncensored-Heretic-v2-Japanese-Fix-LoRA.gguf@1.0",
+    "Qwen4-35B-A3B-Uncensored-LoRA.gguf@0.6",
+  ]);
+  assert.equal(strConflict.hasConflict, true);
+  assert.equal(strConflict.conflictingAdapters.length, 2);
+});
+
+test("buildSuperLoraCliCommand builds scripts/mix_lora_tool.py build-super-lora one-liner with knots defaults, ALS q8 refinement, pruning, and validation", () => {
+  assert.equal(DESKTOP_LORA_STACK_PRESETS.all_in_one_super_lora.recommendedMergeMethod, "knots");
+
+  const defaultCmd = buildSuperLoraCliCommand();
+  assert.equal(defaultCmd.script, "scripts/mix_lora_tool.py");
+  assert.equal(defaultCmd.presetId, "all_in_one_super_lora");
+  assert.equal(defaultCmd.method, "knots");
+  assert.equal(defaultCmd.normCapRatio, 1.35);
+  assert.equal(defaultCmd.sparseLayerBoost, 1.15);
+  assert.equal(defaultCmd.svdEnergy, 0.99);
+  assert.equal(defaultCmd.outDtype, "q8_0");
+  assert.equal(defaultCmd.q8RefineIters, 2);
+  assert.equal(defaultCmd.pruneThreshold, 0.0001);
+  assert.equal(defaultCmd.rankBudgetMib, null);
+  assert.equal(defaultCmd.outputPath, null);
+  assert.deepEqual(defaultCmd.argv, [
+    "python3",
+    "scripts/mix_lora_tool.py",
+    "build-super-lora",
+    "--preset",
+    "all_in_one_super_lora",
+    "--method",
+    "knots",
+    "--norm-cap-ratio",
+    "1.35",
+    "--sparse-layer-boost",
+    "1.15",
+    "--svd-energy",
+    "0.99",
+    "--out-dtype",
+    "q8_0",
+    "--q8-refine-iters",
+    "2",
+    "--prune-threshold",
+    "0.0001",
+  ]);
+  assert.equal(
+    defaultCmd.command,
+    "python3 scripts/mix_lora_tool.py build-super-lora --preset all_in_one_super_lora --method knots --norm-cap-ratio 1.35 --sparse-layer-boost 1.15 --svd-energy 0.99 --out-dtype q8_0 --q8-refine-iters 2 --prune-threshold 0.0001"
+  );
+
+  // f16 omits --q8-refine-iters while preserving --prune-threshold
+  const customCmd = buildSuperLoraCliCommand("ja_heretic_v3_omp_antislop", {
+    method: "ties",
+    normCapRatio: 1.25,
+    sparseLayerBoost: 1.0,
+    svdEnergy: 0.95,
+    outDtype: "f16",
+    pruneThreshold: 0.0005,
+    rankBudgetMib: 180,
+    outputPath: "/models/loras/my super lora.gguf",
+  });
+  assert.equal(customCmd.presetId, "ja_heretic_v3_omp_antislop");
+  assert.equal(customCmd.method, "ties");
+  assert.equal(customCmd.normCapRatio, 1.25);
+  assert.equal(customCmd.sparseLayerBoost, 1);
+  assert.equal(customCmd.svdEnergy, 0.95);
+  assert.equal(customCmd.outDtype, "f16");
+  assert.equal(customCmd.q8RefineIters, null);
+  assert.equal(customCmd.pruneThreshold, 0.0005);
+  assert.equal(customCmd.rankBudgetMib, 180);
+  assert.equal(customCmd.outputPath, "/models/loras/my super lora.gguf");
+  assert.deepEqual(customCmd.argv, [
+    "python3",
+    "scripts/mix_lora_tool.py",
+    "build-super-lora",
+    "--preset",
+    "ja_heretic_v3_omp_antislop",
+    "--method",
+    "ties",
+    "--norm-cap-ratio",
+    "1.25",
+    "--sparse-layer-boost",
+    "1",
+    "--svd-energy",
+    "0.95",
+    "--out-dtype",
+    "f16",
+    "--prune-threshold",
+    "0.0005",
+    "--rank-budget-mib",
+    "180",
+    "-o",
+    "/models/loras/my super lora.gguf",
+  ]);
+  assert.equal(
+    customCmd.command,
+    'python3 scripts/mix_lora_tool.py build-super-lora --preset ja_heretic_v3_omp_antislop --method ties --norm-cap-ratio 1.25 --sparse-layer-boost 1 --svd-energy 0.95 --out-dtype f16 --prune-threshold 0.0005 --rank-budget-mib 180 -o "/models/loras/my super lora.gguf"'
+  );
+
+  // Explicit 0 values disable refinement/pruning cleanly
+  const zeroCmd = buildSuperLoraCliCommand("all_in_one_super_lora", {
+    q8RefineIters: 0,
+    pruneThreshold: 0,
+  });
+  assert.equal(zeroCmd.q8RefineIters, 0);
+  assert.equal(zeroCmd.pruneThreshold, 0);
+  assert.match(zeroCmd.command, /--q8-refine-iters 0 --prune-threshold 0$/);
+
+  assert.throws(() => buildSuperLoraCliCommand("unknown_preset"), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { method: "invalid" }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { outDtype: "bf16" }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { svdEnergy: 0 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { svdEnergy: 1.5 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { normCapRatio: 0 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { sparseLayerBoost: -1 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { rankBudgetMib: 0 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { q8RefineIters: -1 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { q8RefineIters: 1.5 }), RangeError);
+  assert.throws(() => buildSuperLoraCliCommand("all_in_one_super_lora", { pruneThreshold: -0.001 }), RangeError);
+});
+
+test("buildVerifySuperLoraCliCommand builds scripts/mix_lora_tool.py verify-super-lora command with validation", () => {
+  const defaultCmd = buildVerifySuperLoraCliCommand("/models/super-q8_0.gguf");
+  assert.equal(defaultCmd.script, "scripts/mix_lora_tool.py");
+  assert.equal(defaultCmd.mergedPath, "/models/super-q8_0.gguf");
+  assert.equal(defaultCmd.osProfile, "ubuntu_2404_display");
+  assert.deepEqual(defaultCmd.argv, [
+    "python3",
+    "scripts/mix_lora_tool.py",
+    "verify-super-lora",
+    "/models/super-q8_0.gguf",
+    "--os-profile",
+    "ubuntu_2404_display",
+  ]);
+  assert.equal(
+    defaultCmd.command,
+    "python3 scripts/mix_lora_tool.py verify-super-lora /models/super-q8_0.gguf --os-profile ubuntu_2404_display"
+  );
+
+  const winCmd = buildVerifySuperLoraCliCommand("/models/my super lora.gguf", "windows_11_wddm");
+  assert.equal(winCmd.mergedPath, "/models/my super lora.gguf");
+  assert.equal(winCmd.osProfile, "windows_11_wddm");
+  assert.equal(
+    winCmd.command,
+    'python3 scripts/mix_lora_tool.py verify-super-lora "/models/my super lora.gguf" --os-profile windows_11_wddm'
+  );
+
+  assert.throws(() => buildVerifySuperLoraCliCommand(""), RangeError);
+  assert.throws(() => buildVerifySuperLoraCliCommand("   "), RangeError);
+  assert.throws(() => buildVerifySuperLoraCliCommand("/models/super.gguf", "unknown_os"), RangeError);
+});
+
+test("buildAutoTuneSuperLoraCliCommand builds scripts/bench_mix_lora.py --auto-tune-super-lora command with validation", () => {
+  const defaultCmd = buildAutoTuneSuperLoraCliCommand();
+  assert.equal(defaultCmd.script, "scripts/bench_mix_lora.py");
+  assert.equal(defaultCmd.presetId, "all_in_one_super_lora");
+  assert.equal(defaultCmd.osProfile, "ubuntu_2404_display");
+  assert.deepEqual(defaultCmd.argv, [
+    "python3",
+    "scripts/bench_mix_lora.py",
+    "--auto-tune-super-lora",
+    "--preset",
+    "all_in_one_super_lora",
+    "--os-profile",
+    "ubuntu_2404_display",
+  ]);
+  assert.equal(
+    defaultCmd.command,
+    "python3 scripts/bench_mix_lora.py --auto-tune-super-lora --preset all_in_one_super_lora --os-profile ubuntu_2404_display"
+  );
+
+  const winCmd = buildAutoTuneSuperLoraCliCommand("ja_heretic_v3_omp_antislop", "windows_11_wddm");
+  assert.equal(winCmd.presetId, "ja_heretic_v3_omp_antislop");
+  assert.equal(winCmd.osProfile, "windows_11_wddm");
+  assert.equal(
+    winCmd.command,
+    "python3 scripts/bench_mix_lora.py --auto-tune-super-lora --preset ja_heretic_v3_omp_antislop --os-profile windows_11_wddm"
+  );
+
+  assert.throws(() => buildAutoTuneSuperLoraCliCommand("unknown_preset"), RangeError);
+  assert.throws(() => buildAutoTuneSuperLoraCliCommand("all_in_one_super_lora", "unknown_os"), RangeError);
 });
