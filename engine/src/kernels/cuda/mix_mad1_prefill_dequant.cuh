@@ -143,15 +143,17 @@ mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, 
     const int base = (static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x)) * 4;
     if (base + 3 < n4) {
         const float4* in4 = reinterpret_cast<const float4*>(in) + base;
-        uint2* out2 = reinterpret_cast<uint2*>(out) + base;
+        uint4* out4 = reinterpret_cast<uint4*>(out) + (base >> 1);
         const float4 v0 = in4[0];
         const float4 v1 = in4[1];
         const float4 v2 = in4[2];
         const float4 v3 = in4[3];
-        out2[0] = make_uint2(f32x2_to_f16x2(v0.x, v0.y), f32x2_to_f16x2(v0.z, v0.w));
-        out2[1] = make_uint2(f32x2_to_f16x2(v1.x, v1.y), f32x2_to_f16x2(v1.z, v1.w));
-        out2[2] = make_uint2(f32x2_to_f16x2(v2.x, v2.y), f32x2_to_f16x2(v2.z, v2.w));
-        out2[3] = make_uint2(f32x2_to_f16x2(v3.x, v3.y), f32x2_to_f16x2(v3.z, v3.w));
+        out4[0] = make_uint4(
+            f32x2_to_f16x2(v0.x, v0.y), f32x2_to_f16x2(v0.z, v0.w),
+            f32x2_to_f16x2(v1.x, v1.y), f32x2_to_f16x2(v1.z, v1.w));
+        out4[1] = make_uint4(
+            f32x2_to_f16x2(v2.x, v2.y), f32x2_to_f16x2(v2.z, v2.w),
+            f32x2_to_f16x2(v3.x, v3.y), f32x2_to_f16x2(v3.z, v3.w));
         return;
     }
     for (int i = base; i < n4 && i < base + 4; ++i) {
@@ -374,16 +376,17 @@ static inline bool env_mix_pf_hipblaslt_f16() {
 
 __global__ void __launch_bounds__(256)
 mix_f16_to_f32_from_tail_kernel(const uint16_t* __restrict__ src_f16, float* __restrict__ dst_f32, size_t n) {
-    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
-    if (i + 3 < n) {
-        const uint2 v = *reinterpret_cast<const uint2*>(src_f16 + i);
-        const __half2 h0 = *reinterpret_cast<const __half2*>(&v.x);
-        const __half2 h1 = *reinterpret_cast<const __half2*>(&v.y);
-        const float2 f0 = __half22float2(h0);
-        const float2 f1 = __half22float2(h1);
+    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (i + 7 < n) {
+        const uint4 v = *reinterpret_cast<const uint4*>(src_f16 + i);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
         *reinterpret_cast<float4*>(dst_f32 + i) = make_float4(f0.x, f0.y, f1.x, f1.y);
+        *reinterpret_cast<float4*>(dst_f32 + i + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
     } else {
-        for (size_t j = i; j < n && j < i + 4; ++j) {
+        for (size_t j = i; j < n && j < i + 8; ++j) {
             dst_f32[j] = __half2float(*reinterpret_cast<const __half*>(src_f16 + j));
         }
     }
@@ -453,7 +456,7 @@ static bool try_hipblaslt_f16_gemm_to_f32(
                         &plan.algo, st.ws, st.ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
         return false;
     }
-    const unsigned blocks = static_cast<unsigned>((mn + 1023u) / 1024u);
+    const unsigned blocks = static_cast<unsigned>((mn + 2047u) / 2048u);
     hipLaunchKernelGGL(mix_f16_to_f32_from_tail_kernel, dim3(blocks), dim3(256), 0, s, st.tmp_f16, d_y_f32, mn);
     return true;
 }
