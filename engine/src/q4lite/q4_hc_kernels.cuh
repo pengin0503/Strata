@@ -20,6 +20,11 @@ static __device__ __forceinline__ uint2 q4_hc_ldcg_u2(const uint2* p) {
     const uint64_t raw = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(p));
     return make_uint2(static_cast<uint32_t>(raw), static_cast<uint32_t>(raw >> 32));
 }
+#define Q4_HC_NT_F32(p) q4_hc_ldcg_f32(p)
+#define Q4_HC_NT_U2(p)  q4_hc_ldcg_u2(p)
+#else
+#define Q4_HC_NT_F32(p) (*(p))
+#define Q4_HC_NT_U2(p)  (*(p))
 #endif
 
 template <int M>
@@ -67,8 +72,8 @@ __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf
 __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
 
 // grid (hc, N), block 256: one group of D = 2048 values per block (D must be 2048: 8 warps x 2 slices x 128)
-__global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn, float* __restrict__ rot) {
-    __shared__ float sh[32];
+__global__ void __launch_bounds__(256, 4) k_hc_norm_rot(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn, float* __restrict__ rot) {
+    __shared__ float sh[8];
     __shared__ float tile[2048];
     const size_t base = (static_cast<size_t>(blockIdx.y) * hc + blockIdx.x) * D;
     const size_t wb = static_cast<size_t>(blockIdx.x) * D;
@@ -77,7 +82,7 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h
     ss = hc_warp_sum(ss);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (lane == 0) sh[warp] = ss;
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     float tot = 0.0f;
     for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];   // fixed order
     const float r = rsqrtf(tot / static_cast<float>(D) + eps);
@@ -86,7 +91,7 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h
         hn[base + d] = v;
         tile[d] = v;
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     for (int sl = warp; sl < D / 128; sl += (blockDim.x >> 5)) {
         float v[4];
 #pragma unroll
@@ -99,7 +104,7 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h
 
 // one row per block of 4 warps over a packed S8_K matrix with nsb = K / 256 superblocks split over the 4 warps; block b < rows_a reads matrix A, else matrix B; NT tokens share the weight reads
 template <int NT>
-__global__ void __launch_bounds__(128) k_s8_split2(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
+__global__ void __launch_bounds__(128, 4) k_s8_split2(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
                                                    const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
@@ -110,10 +115,10 @@ __global__ void __launch_bounds__(128) k_s8_split2(const int8_t* __restrict__ qa
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-#pragma unroll 8
+#pragma unroll 4
     for (int sb = warp; sb < nsb; sb += 4) {
-        const float eff = er[sb * 4 + g];
-        const uint2 w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
+        const float eff = Q4_HC_NT_F32(er + sb * 4 + g);
+        const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
         const uint32_t ww[2] = {w.x, w.y};
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
@@ -133,7 +138,7 @@ __global__ void __launch_bounds__(128) k_s8_split2(const int8_t* __restrict__ qa
 #pragma unroll
     for (int t = 0; t < NT; ++t)
         if (lane == 0) part[warp][t] = acc[t];
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int t = 0; t < NT; ++t) (isb ? out_b + static_cast<size_t>(t) * rows_b : out_a + static_cast<size_t>(t) * rows_a)[row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
@@ -141,7 +146,7 @@ __global__ void __launch_bounds__(128) k_s8_split2(const int8_t* __restrict__ qa
 }
 
 // grid (D / 2, N), block 256 (8 warps = 2 output positions d x 4 branches c).  t [N][rank = 256] (the down GEMV output).  up: packed S8_K [hc * D rows, K = rank = 256].
-__global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D, float inv_hc,
+__global__ void __launch_bounds__(256, 4) k_hc_up_mix(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D, float inv_hc,
                                                    float* __restrict__ x_all) {
     __shared__ float trot[256];
     __shared__ float part[8];
@@ -151,28 +156,28 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_a
     float* x = x_all + static_cast<size_t>(tok) * D;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
-        float v[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+        float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
         dk::fwht128_warp(v, lane);
+        const int base = warp * 128 + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+        for (int i = 0; i < 4; ++i) trot[hc_lds_swiz(base + i)] = v[i];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     const int dloc = warp >> 2, c = warp & 3;
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    const float eff = epu[static_cast<size_t>(row) * 4 + g];
-    const uint2 w = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    const float eff = Q4_HC_NT_F32(epu + static_cast<size_t>(row) * 4 + g);
+    const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
     const uint32_t ww[2] = {w.x, w.y};
     float s = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[hc_lds_swiz(idx0 + j)];
     float acc = eff * s;
     acc = hc_warp_sum(acc);
     if (lane == 0) part[warp] = sigmoidf_(acc) * hn[static_cast<size_t>(c) * D + d];
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x < 2) {
         const int dd = blockIdx.x * 2 + threadIdx.x;
         float sum = 0.0f;
@@ -185,7 +190,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_a
 // HIP: the same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
 // 2-position block, 1024 times) and the DPB / 2 row loads of a warp are issued together.  grid (D / DPB, N), block 256.
 template <int DPB>
-__global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
+__global__ void __launch_bounds__(256, 4) k_hc_up_mix_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
                                                      float inv_hc, float* __restrict__ x_all) {
     constexpr int IT = DPB / 2;
     __shared__ float trot[256];
@@ -203,19 +208,18 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
     for (int it = 0; it < IT; ++it) {   // the weight rows do not depend on trot: issue their loads before the FWHT
         const int d = blockIdx.x * DPB + it * 2 + pj;
         const int row = c * D + d;
-        eff[it] = epu[static_cast<size_t>(row) * 4 + g];
-        w[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+        eff[it] = q4_hc_ldcg_f32(epu + static_cast<size_t>(row) * 4 + g);
+        w[it] = q4_hc_ldcg_u2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
         hv[it] = (lane == 0) ? hn[static_cast<size_t>(c) * D + d] : 0.0f;
     }
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
-        float v[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+        float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
         dk::fwht128_warp(v, lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) trot[hc_lds_swiz(warp * 128 + lane * 4 + i)] = v[i];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
 #pragma unroll
     for (int it = 0; it < IT; ++it) {
         const uint32_t ww[2] = {w[it].x, w[it].y};
@@ -226,7 +230,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
         acc = hc_warp_sum(acc);
         if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hv[it];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x < DPB) {
         float sum = 0.0f;
         for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];   // fixed order over the branches (hc == 4)
@@ -236,7 +240,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
 
 // HIP 2-launch companion for k_hc_nd (opt-in STRATA_Q4_D_HC=1): DPB=4 positions/block with on-the-fly hn = h * rstd * (1 + w), bit-identical to k_hc_up_mix_r
 template <int DPB>
-__global__ void __launch_bounds__(256) k_hc_up_mix_r_m(
+__global__ void __launch_bounds__(256, 4) k_hc_up_mix_r_m(
     const float* __restrict__ t, const int8_t* __restrict__ qu, const float* __restrict__ epu,
     const float* __restrict__ h, const float* __restrict__ w, const float* __restrict__ rstd,
     int hc, int D, float inv_hc, float* __restrict__ x) {
@@ -253,22 +257,21 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(
     for (int it = 0; it < IT; ++it) {
         const int d = blockIdx.x * DPB + it * 2 + pj;
         const int row = c * D + d;
-        eff[it] = epu[static_cast<size_t>(row) * 4 + g];
-        wq[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+        eff[it] = q4_hc_ldcg_f32(epu + static_cast<size_t>(row) * 4 + g);
+        wq[it] = q4_hc_ldcg_u2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
         hnv[it] = (lane == 0)
             ? __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rc),
                         __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]))
             : 0.0f;
     }
     if (warp < 2) {
-        float v[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+        float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
         dk::fwht128_warp(v, lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) trot[hc_lds_swiz(warp * 128 + lane * 4 + i)] = v[i];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
 #pragma unroll
     for (int it = 0; it < IT; ++it) {
         const uint32_t ww[2] = {wq[it].x, wq[it].y};
@@ -280,7 +283,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r_m(
         acc = hc_warp_sum(acc);
         if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hnv[it];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x < DPB) {
         float sum = 0.0f;
         for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];
@@ -613,7 +616,7 @@ __global__ void __launch_bounds__(256, 4) k_hc_up_mix_r_w32(
 // memory with the very operations of the three-kernel path (the summation order of the 256-thread block of k_hc_norm_rot is emulated; the products h * r * (1 + w) are explicit __fmul_rn / __fadd_rn: the
 // compiler would contract them into an FMA and change the last bit, see phaseA-tests/qwen4/decode/hctest.cu), after it has issued every global load up front (weight row, the warp's group of h and of w).
 // It writes t (down), raw (inject) and the four group rstd values (rstd_out, read by k_hc_up_mix_r: hn = h * rstd * (1 + w) is formed there, bit-identical to hn).
-__global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, const float* __restrict__ h,
+__global__ void __launch_bounds__(128, 2) k_hc_nd(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, const float* __restrict__ h,
                                                 const float* __restrict__ w, float eps, float* __restrict__ out_a, float* __restrict__ out_b, float* __restrict__ rstd_out) {
     constexpr int D = 2048, K = 8192;
     __shared__ __align__(16) float rot[K];
@@ -629,8 +632,8 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int sb = warp + 4 * i;
-        ev[i] = er[sb * 4 + g];
-        wv[i] = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
+        ev[i] = Q4_HC_NT_F32(er + sb * 4 + g);
+        wv[i] = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qr + sb * 256 + idx0));
     }
     dk::pdl_trigger();   // STRATA_Q4_D_PDL: k_hc_up_mix_r (launched with the programmatic attribute) may start once every block of this grid is here; it waits for our completion before it reads t / rstd
     const float4* hg4 = reinterpret_cast<const float4*>(h + static_cast<size_t>(warp) * D);
@@ -659,7 +662,7 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
         dk::fwht128_warp(v, lane);
         *reinterpret_cast<float4*>(mine + sl * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     float acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -672,12 +675,12 @@ __global__ void __launch_bounds__(128) k_hc_nd(const int8_t* __restrict__ qa, co
     }
     acc = hc_warp_sum(acc);
     if (lane == 0) part[warp] = acc;
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((part[0] + part[1]) + part[2]) + part[3];
 }
 
 // k_hc_up_mix reading hn as h * rstd * (1 + w) (the same float operations that formed hn), for k_hc_nd
-__global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
+__global__ void __launch_bounds__(256, 4) k_hc_up_mix_r(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
                                                      const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
     __shared__ float trot[256];
     __shared__ float part[8];
@@ -688,28 +691,28 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    const float eff = epu[static_cast<size_t>(row) * 4 + g];   // the weight loads first
-    const uint2 wq = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    const float eff = Q4_HC_NT_F32(epu + static_cast<size_t>(row) * 4 + g);   // the weight loads first
+    const uint2 wq = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
     dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
     float hnv = 0.0f;
     if (lane == 0) hnv = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rstd[c]), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
-        float v[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+        float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
         dk::fwht128_warp(v, lane);
+        const int base = warp * 128 + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+        for (int i = 0; i < 4; ++i) trot[hc_lds_swiz(base + i)] = v[i];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     const uint32_t ww[2] = {wq.x, wq.y};
     float s = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[hc_lds_swiz(idx0 + j)];
     float acc = eff * s;
     acc = hc_warp_sum(acc);
     if (lane == 0) part[warp] = sigmoidf_(acc) * hnv;
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x < 2) {
         const int dd = blockIdx.x * 2 + threadIdx.x;
         float sum = 0.0f;
@@ -734,7 +737,7 @@ __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint
     }
 }
 
-__global__ void __launch_bounds__(128) k_s8_split2f(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int K, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
+__global__ void __launch_bounds__(128, 4) k_s8_split2f(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int K, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
     const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
@@ -757,23 +760,23 @@ __global__ void __launch_bounds__(128) k_s8_split2f(const uint8_t* __restrict__ 
     acc = hc_warp_sum(acc);
     __shared__ float part[4];
     if (lane == 0) part[warp] = acc;
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((part[0] + part[1]) + part[2]) + part[3];
 }
 
-__global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t, const uint8_t* __restrict__ wu, const float* __restrict__ hn, int hc, int D, float inv_hc, float* __restrict__ x) {
+__global__ void __launch_bounds__(256, 4) k_hc_up_mix_f(const float* __restrict__ t, const uint8_t* __restrict__ wu, const float* __restrict__ hn, int hc, int D, float inv_hc, float* __restrict__ x) {
     __shared__ float trot[256];
     __shared__ float part[8];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp < 2) {
-        float v[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+        float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
         dk::fwht128_warp(v, lane);
+        const int base = warp * 128 + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+        for (int i = 0; i < 4; ++i) trot[hc_lds_swiz(base + i)] = v[i];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     const int dloc = warp >> 2, c = warp & 3;
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
@@ -783,11 +786,11 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t
     ld_s8f(wu + static_cast<size_t>(row) * 262, g, idx0, ww, eff);
     float s = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+    for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[hc_lds_swiz(idx0 + j)];
     float acc = eff * s;
     acc = hc_warp_sum(acc);
     if (lane == 0) part[warp] = sigmoidf_(acc) * hn[static_cast<size_t>(c) * D + d];
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x < 2) {
         const int dd = blockIdx.x * 2 + threadIdx.x;
         float sum = 0.0f;
@@ -799,7 +802,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t
 // Wide windows (NT 5..16): RB rows per block share every activation load (rot[t] is read once per superblock and token for RB rows).  The arithmetic of each (row, token) is the one of k_s8_split2:
 // the superblocks split over the 4 warps by parity, the same sequence per lane, the same butterfly and the same ((p0 + p1) + p2) + p3 combine.  rows_a and rows_b are multiples of RB.
 template <int NT, int RB>
-__global__ void __launch_bounds__(128) k_s8_split2_nt(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
+__global__ void __launch_bounds__(128, 2) k_s8_split2_nt(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
                                                       const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = blockIdx.x * RB;
@@ -819,8 +822,8 @@ __global__ void __launch_bounds__(128) k_s8_split2_nt(const int8_t* __restrict__
         float eff[RB];
 #pragma unroll
         for (int r = 0; r < RB; ++r) {
-            eff[r] = ep[static_cast<size_t>(row0 + r) * (K >> 6) + sb * 4 + g];
-            w[r] = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(row0 + r) * K + sb * 256 + idx0);
+            eff[r] = Q4_HC_NT_F32(ep + static_cast<size_t>(row0 + r) * (K >> 6) + sb * 4 + g);
+            w[r] = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(q + static_cast<size_t>(row0 + r) * K + sb * 256 + idx0));
         }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
@@ -848,7 +851,7 @@ __global__ void __launch_bounds__(128) k_s8_split2_nt(const int8_t* __restrict__
 #pragma unroll
         for (int t = 0; t < NT; ++t)
             if (lane == 0) part[warp][r][t] = acc[r][t];
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     for (int i = threadIdx.x; i < RB * NT; i += blockDim.x) {
         const int r = i / NT, t = i % NT;
         (isb ? out_b + static_cast<size_t>(t) * rows_b : out_a + static_cast<size_t>(t) * rows_a)[row0 + r] = ((part[0][r][t] + part[1][r][t]) + part[2][r][t]) + part[3][r][t];
@@ -857,7 +860,7 @@ __global__ void __launch_bounds__(128) k_s8_split2_nt(const int8_t* __restrict__
 
 // the same for NT = 2..4 tokens in one block: the up weights of a position are read once for all NT tokens (grid D / 2, no token axis); every token's arithmetic is the one of k_hc_up_mix
 template <int NT>
-__global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
+__global__ void __launch_bounds__(256, 2) k_hc_up_mix_n(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
                                                      float inv_hc, float* __restrict__ x_all) {
     __shared__ float trot[NT][256];
     __shared__ float part[NT][8];
@@ -866,32 +869,32 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t
 #pragma unroll
         for (int tk = 0; tk < NT; ++tk) {
             const float* t = t_all + static_cast<size_t>(tk) * 256;
-            float v[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+            const float4 tv = reinterpret_cast<const float4*>(t)[warp * 32 + lane];
+            float v[4] = {siluf_(tv.x * inv_hc), siluf_(tv.y * inv_hc), siluf_(tv.z * inv_hc), siluf_(tv.w * inv_hc)};
             dk::fwht128_warp(v, lane);
+            const int base = warp * 128 + lane * 4;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) trot[tk][warp * 128 + lane * 4 + i] = v[i];
+            for (int i = 0; i < 4; ++i) trot[tk][hc_lds_swiz(base + i)] = v[i];
         }
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     const int dloc = warp >> 2, c = warp & 3;
     const int d = blockIdx.x * 2 + dloc;
     const int row = c * D + d;
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
-    const float eff = epu[static_cast<size_t>(row) * 4 + g];
-    const uint2 w = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    const float eff = Q4_HC_NT_F32(epu + static_cast<size_t>(row) * 4 + g);
+    const uint2 w = Q4_HC_NT_U2(reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0));
     const uint32_t ww[2] = {w.x, w.y};
 #pragma unroll
     for (int tk = 0; tk < NT; ++tk) {
         float s = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][idx0 + j];
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][hc_lds_swiz(idx0 + j)];
         float acc = eff * s;
         acc = hc_warp_sum(acc);
         if (lane == 0) part[tk][warp] = sigmoidf_(acc) * hn_all[static_cast<size_t>(tk) * hc * D + static_cast<size_t>(c) * D + d];
     }
-    __syncthreads();
+    Q4_HC_LDS_BARRIER();
     if (threadIdx.x < 2 * NT) {
         const int tk = threadIdx.x >> 1, dd = blockIdx.x * 2 + (threadIdx.x & 1);
         float sum = 0.0f;

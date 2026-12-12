@@ -61,7 +61,7 @@ function AppShell() {
     useEffect(() => {
         if (!autoUpdateCheck || connection !== 'live' || didAutoUpdateCheck.current)
             return;
-        if (Date.now() - lastAutoUpdateCheckAt < 24 * 60 * 60 * 1000)
+        if (Number.isFinite(lastAutoUpdateCheckAt) && Date.now() - lastAutoUpdateCheckAt < 24 * 60 * 60 * 1000)
             return;
         didAutoUpdateCheck.current = true;
         const controller = new AbortController();
@@ -140,9 +140,14 @@ function AppShell() {
  */
 function ConnectionBar() {
     const connection = useStore((s) => s.connection);
+    const mountedRef = useRef(true);
     const [retrying, setRetrying] = useState(false);
     const [failedRetries, setFailedRetries] = useState(0);
     const [connectingElapsed, setConnectingElapsed] = useState(false);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
     useEffect(() => { if (connection === 'live') setFailedRetries(0); }, [connection]);
     useEffect(() => {
         if (connection !== 'connecting') {
@@ -163,7 +168,7 @@ function ConnectionBar() {
       </span>
       {tr(offline ? (<Btn variant="secondary" size="sm" icon="refresh" disabled={retrying} onClick={() => {
                 setRetrying(true);
-                void bootstrap().finally(() => { setRetrying(false); setFailedRetries(n => failedRetriesAfter(n, getState().connection)); });
+                void bootstrap().finally(() => { if (!mountedRef.current) return; setRetrying(false); setFailedRetries(n => failedRetriesAfter(n, getState().connection)); });
             }}>
           {tr(retrying ? 'Retrying…' : 'Retry')}
         </Btn>) : null)}
@@ -262,11 +267,14 @@ class AppBoundary extends Component<{
     failed: boolean;
 }> {
     state = { failed: false };
+    #mounted = false;
+    componentDidMount() { this.#mounted = true; }
+    componentWillUnmount() { this.#mounted = false; }
     static getDerivedStateFromError() { return { failed: true }; }
     render() {
         if (!this.state.failed)
             return this.props.children;
-        return <div className="app-recovery"><h1 className="h2">{tr("Strata couldn\u2019t show this screen")}</h1><p>{tr("Your saved conversations and settings are still available.")}</p><Btn variant="primary" onClick={() => { void bootstrap().then(() => this.setState({ failed: false })); }}>{tr("Retry")}</Btn></div>;
+        return <div className="app-recovery"><h1 className="h2">{tr("Strata couldn\u2019t show this screen")}</h1><p>{tr("Your saved conversations and settings are still available.")}</p><Btn variant="primary" onClick={() => { void bootstrap().then(() => { if (this.#mounted) this.setState({ failed: false }); }); }}>{tr("Retry")}</Btn></div>;
     }
 }
 
@@ -285,9 +293,13 @@ function HelperWindow() {
       const search = new URLSearchParams({ sessionId, helperId });
       let timer: ReturnType<typeof setTimeout>;
       async function read() {
+        const reqController = new AbortController();
+        const onParentAbort = () => reqController.abort(controller.signal.reason);
+        if (controller.signal.aborted) { reqController.abort(controller.signal.reason); return; }
+        controller.signal.addEventListener('abort', onParentAbort, { once: true });
+        const reqTimeout = setTimeout(() => reqController.abort(), 5000);
         try {
-          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
-          const result = await api.get<{ agent: SessionAgent | null; active: boolean }>(`/api/chat/helper/state?${search}`, signal);
+          const result = await api.get<{ agent: SessionAgent | null; active: boolean }>(`/api/chat/helper/state?${search}`, reqController.signal);
           if (controller.signal.aborted) return;
           setAgent(result.agent);
           setDisconnected(false);
@@ -295,6 +307,9 @@ function HelperWindow() {
         } catch {
           if (controller.signal.aborted) return;
           setDisconnected(true);
+        } finally {
+          clearTimeout(reqTimeout);
+          controller.signal.removeEventListener('abort', onParentAbort);
         }
         timer = setTimeout(() => void read(), 1000);
       }

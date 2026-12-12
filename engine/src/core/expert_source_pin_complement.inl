@@ -459,19 +459,28 @@ bool FileExpertSource::pin_cache_complement(
                 std::fflush(stderr);
             }
             errno = 0;
-            if (paced) {   // page-aligned: the steps are registered on page boundaries
+            if (paced) {   // page-aligned: 2 MiB THP alignment when not NUMA-split cuts PCIe IOMMU/GPUVM TLB walks 512x
 #if !defined(_WIN32)
                 void* aligned = nullptr;
-                const uint64_t page = 4096;
-                if (posix_memalign(&aligned, (size_t) page, (size_t) ((bytes + page - 1) / page * page)) == 0) arena = aligned;
+#if defined(__linux__)
+                const uint64_t page = numa.place ? 4096ull : (2ull << 20);
+#else
+                const uint64_t page = 4096ull;
+#endif
+                const size_t alloc_bytes = (size_t) ((bytes + page - 1) / page * page);
+                if (posix_memalign(&aligned, (size_t) page, alloc_bytes) == 0) arena = aligned;
 #endif
 #if defined(__linux__)
                 // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
-                // takes 4 KiB pages (one call, no VMA split)
-                if (arena != nullptr && numa.place) {
-                    if (madvise(arena, (size_t) ((bytes + page - 1) / page * page), MADV_NOHUGEPAGE) != 0)
-                        std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
-                                             "failed (errno %d)\n", errno);
+                // takes 4 KiB pages (one call, no VMA split). Otherwise hint MADV_HUGEPAGE for DDR5->PCIe streaming.
+                if (arena != nullptr) {
+                    if (numa.place) {
+                        if (madvise(arena, alloc_bytes, MADV_NOHUGEPAGE) != 0)
+                            std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
+                                                 "failed (errno %d)\n", errno);
+                    } else {
+                        (void) madvise(arena, alloc_bytes, MADV_HUGEPAGE);
+                    }
                 }
 #endif
             } else {
@@ -525,7 +534,23 @@ bool FileExpertSource::pin_cache_complement(
                         if (numa.place) numa.touch_step((uint8_t*) arena, got, got + step);   // slices on their nodes
                         else
 #endif
+                        if (step >= (256ull << 20)) {
+                            // Parallel 4-thread page-fault touch accelerates 1 GiB DDR5-5600 pre-faulting.
+                            constexpr int kTouchThreads = 4;
+                            const uint64_t part = ((step / kTouchThreads) + kPage - 1) & ~(kPage - 1);
+                            auto touch_part = [&](int tid) {
+                                const uint64_t lo = got + (uint64_t) tid * part;
+                                const uint64_t hi = std::min<uint64_t>(got + step, lo + part);
+                                for (uint64_t at = lo; at < hi; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
+                            };
+                            std::vector<std::thread> tpool;
+                            tpool.reserve(kTouchThreads - 1);
+                            for (int tid = 1; tid < kTouchThreads; ++tid) tpool.emplace_back(touch_part, tid);
+                            touch_part(0);
+                            for (auto& t : tpool) t.join();
+                        } else {
                             for (uint64_t at = got; at < got + step; at += kPage) ((volatile uint8_t*) arena)[at] = 0;
+                        }
                         got += step;
                     }
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
@@ -647,11 +672,15 @@ bool FileExpertSource::pin_cache_complement(
         failed.store(true);
     };
     auto worker = [&]() {
+        std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
+        batch.reserve(32);
+        std::vector<std::pair<int32_t, int32_t>> ahead;
+        if (direct_.empty()) ahead.reserve((size_t) n_expert_);
         for (;;) {
             const int64_t layer = next_layer.fetch_add(1);
             if (layer >= n_layers_ || failed.load()) return;
             const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
-            std::vector<Fill> batch;   // #286, unbuffered: 32 blobs' reads in flight at once, merged where near
+            batch.clear();
             auto flush = [&]() {
                 if (batch.empty()) return true;
                 bool ok = read_direct(batch.data(), batch.size());
@@ -662,7 +691,7 @@ bool FileExpertSource::pin_cache_complement(
                 return true;
             };
             if (direct_.empty()) {   // mapped reads: ask for the layer's blobs before copying them
-                std::vector<std::pair<int32_t, int32_t>> ahead;
+                ahead.clear();
                 for (int64_t expert = 0; expert < n_expert_; ++expert)
                     if (offsets[(size_t) layer * (size_t) n_expert_ + (size_t) expert] != kNoComplement)
                         ahead.emplace_back((int32_t) layer, (int32_t) expert);

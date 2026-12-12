@@ -366,9 +366,9 @@ export function ChatScreen() {
         const sent = Promise.resolve().then(() => (queuedPhotos.length ? false : steerMessage(id, out)));
         void sent.then(delivered => {
           if (!delivered) parkMessage(id, out);
-          if (getSavedDraftRaw(key) === rawDraft || actions.getDraft() === rawDraft) {
+          if (getSavedDraftRaw(key) === rawDraft || (mountedRef.current && actions.getDraft() === rawDraft)) {
             writeSavedDraft(key, '');
-            if (getState().activeSession === id) { actions.setDraft(''); actions.clearAttachments(); }
+            if (mountedRef.current && getState().activeSession === id) { actions.setDraft(''); actions.clearAttachments(); }
           }
           if (getState().quotes[id] === quotes) clearQuotes(id);
         }, error => {
@@ -382,11 +382,11 @@ export function ChatScreen() {
         ok => {
           if (ok) { clearQuotes(sid); return; }
           if (plan === 'goal') { clearQuotes(session.id); parkMessage(session.id, out); return; }
-          if (getState().activeSession === sid) actions.setDraft(text);
+          if (mountedRef.current && getState().activeSession === sid) actions.setDraft(text);
           pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.'));
         },
         e => {
-          if (getState().activeSession === sid) actions.setDraft(text);
+          if (mountedRef.current && getState().activeSession === sid) actions.setDraft(text);
           pushToast('error', tr('The message was not queued'), plainFailureText(e instanceof Error ? e.message : String(e)).message);
         },
       );
@@ -448,6 +448,7 @@ export function ChatScreen() {
           onTouchMove={() => { readerInput.current = Date.now(); }}
           onPointerDown={() => { readerInput.current = Date.now(); }}
           onKeyDown={e => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process') return;
             readerInput.current = Date.now();
             if (KEYS_UP.has(e.key) && e.target === e.currentTarget && e.currentTarget.scrollTop > 0) pinned.current = false;
           }}

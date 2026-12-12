@@ -73,7 +73,7 @@ export function ServingScreen() {
     const loaded = instances.find(i => i.apiModelId === guideModel) ?? instances.find(i => i.id === runtime?.defaultId);
     const scopeRequests = filterId === 'all' ? allRequests : allRequests.filter(r => r.instanceId === filterId);
     const scopeStats = filterId === 'all'
-        ? { running: serving.stats?.running ?? 0, waiting: serving.stats?.waiting ?? 0, completed: serving.stats?.completed ?? 0 }
+        ? { running: Number.isFinite(serving.stats?.running) ? serving.stats!.running : 0, waiting: Number.isFinite(serving.stats?.waiting) ? serving.stats!.waiting : 0, completed: Number.isFinite(serving.stats?.completed) ? serving.stats!.completed : 0 }
         : { running: scopeRequests.filter(r => r.state === 'generating').length, waiting: scopeRequests.filter(r => r.state === 'queued').length, completed: scopeRequests.filter(r => r.state === 'done').length };
     const modelOptions = instances.map(i => ({ value: i.apiModelId, label: `${instanceLabel(i)} · ${deviceLabel(i.gpuIds, hardware)}` }));
     const requests = allRequests.filter(r => (filterId === 'all' || r.instanceId === filterId) && (filter === 'all' || (filter === 'active' ? ['generating', 'queued'].includes(r.state) : r.state === filter)) && `${r.client ?? ''} ${r.id ?? ''} ${r.endpoint ?? ''} ${r.model ?? ''}`.toLowerCase().includes(query.toLowerCase())).sort((a, b) => sort === 'durationMs' ? (Number.isFinite(b.durationMs) ? b.durationMs : -1) - (Number.isFinite(a.durationMs) ? a.durationMs : -1) : String(b.at ?? '').localeCompare(String(a.at ?? '')));

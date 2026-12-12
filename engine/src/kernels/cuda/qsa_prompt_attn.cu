@@ -57,6 +57,10 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 #define STRATA_QSA_PA_DPP_W32 0
 #endif
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa_prompt_attn RDNA3 path requires Wave32");
+#endif
+
 template <int O>
 __device__ __forceinline__ float qsa_pa_shfl_xor(float v) {
 #if STRATA_QSA_PA_DPP_W32
@@ -64,7 +68,7 @@ __device__ __forceinline__ float qsa_pa_shfl_xor(float v) {
     if constexpr (O == 16) {
         return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
     } else {
-        return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 | O, 0xf, 0xf, false));
+        return __int_as_float(__builtin_amdgcn_mov_dpp(x, 0x160 | O, 0xf, 0xf, false));
     }
 #else
     return __shfl_xor_sync(0xffffffffu, v, O);
@@ -168,7 +172,7 @@ struct Smem {
 };
 
 template <int KV_MODE, bool PF = false>
-__global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
+__global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
                                                               int page_size, float scale_log2, float* __restrict__ attn,
@@ -438,7 +442,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 sum += e;
             }
             sum = qsa_pa_sub8_sum_asc(sum);
+#if !defined(__HIPCC__)
             __syncwarp();
+#endif
             if (sub == 0) {
                 const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
                 S.alpha[r] = a;
@@ -601,12 +607,22 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
 #endif
 }
 void qsa_prompt_attn_set_imma(int on) { g_pa_imma.store(on < 0 ? -1 : (on ? 1 : 0), std::memory_order_release); }
+namespace {
+#if defined(__HIPCC__)
+inline bool qsa_prompt_attn_matrix_cores_requested_dev(int dev) {
+    const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
+    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) &&
+           (mode >= 1 || rdna3_bf16_fa_on() || (arch == 1 && qsa_prefill_fuse_gfx11_on()) ||
+            (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
+}
+#endif
+}  // namespace
+
 bool qsa_prompt_attn_matrix_cores_requested() {
 #if defined(__HIPCC__)
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-    const int mode = hip_wmma_mode_env(), arch = hip_wmma_arch(dev);
-    return mode != 0 && arch != 3 && !g_wmma_failed.load(std::memory_order_relaxed) && (mode >= 1 || rdna3_bf16_fa_on() || (arch == 1 && qsa_prefill_fuse_gfx11_on()) || (arch == 2 && strata::core::kGfx12PromptDefaultsOn));
+    return qsa_prompt_attn_matrix_cores_requested_dev(dev);
 #else
     return false;
 #endif
@@ -616,7 +632,7 @@ bool qsa_prompt_attn_matrix_cores_gfx12() {
 #if defined(__HIPCC__)
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-    return qsa_prompt_attn_matrix_cores_requested() && hip_wmma_arch(dev) == 2;
+    return qsa_prompt_attn_matrix_cores_requested_dev(dev) && hip_wmma_arch(dev) == 2;
 #else
     return false;
 #endif
@@ -642,14 +658,21 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+#if defined(STRATA_HIP_GFX906)
+    return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
+#elif defined(__HIPCC__)
+    // Direct HIP RDNA3/4 WMMA fast path: skip CUDA compute-capability attribute queries completely.
+    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
+        return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
+    return false;
+#else
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
         // no cp.async, so it runs the v1 kernel (launch<1>, same accuracy, another summation order).  An older card
         // keeps the old kernel.
         // #371: the compute capability with its minor - sm_70 (V100) has no m16n8k8 (the kernels trap below sm_75)
-#if defined(STRATA_HIP_GFX906)
-        return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
-#endif
         static std::atomic<int> cc[64] = {};
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -679,16 +702,6 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         turing = dev_cc < 80;
         t75 = dev_cc == 75;       // a Turing card, or one run as such (STRATA_EMULATE_CC=75, STRATA_QSA_WARP=1)
     }
-#if defined(__HIPCC__)
-    // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA4 has its own int8-KV
-    // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
-    (void) turing; (void) volta;
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
-        pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
-        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
-        return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
-    return false;
-#endif
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
@@ -745,6 +758,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (!pools.k_pool || !pools.v_pool) return false;
     if (volta) return launch70<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
+#endif
 }
 
 }  // namespace strata::kernels

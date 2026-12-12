@@ -211,14 +211,21 @@ export function createTurnOrchestrator(tctx) {
         if (!turn.parentOpen) { turn.parentOpen = true; clearTimeout(turn.settleTimer); }
         break;
       case 'tool/call':
-        if (d.name === 'subagent' || d.name === 'subagent_fork' || d.name === 'send_message') turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
+        if (d.name === 'subagent' || d.name === 'subagent_fork' || d.name === 'send_message') {
+          turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
+          if (turn.subagentCalls.size > 200) turn.subagentCalls.delete(turn.subagentCalls.keys().next().value);
+        }
         break;
       case 'subagent/catalog':
-        knownChildren.set(d.childId, d);
+        if (d.childId) {
+          knownChildren.set(d.childId, d);
+          if (knownChildren.size > 200) knownChildren.delete(knownChildren.keys().next().value);
+        }
         openChild(d);
         break;
       case 'tool/result': {
         const call = turn.subagentCalls.get(d.message?.toolCallId);
+        if (d.message?.toolCallId) turn.subagentCalls.delete(d.message.toolCallId);
         const text = (d.message?.content ?? []).map(p => p.text ?? '').join(' ');
         if (call?.agent_id && !d.message?.isError) {
           const target = knownChildren.get(call.agent_id);
@@ -256,7 +263,7 @@ export function createTurnOrchestrator(tctx) {
       // falls through
       case 'agent/inbox/spliced': {
         if (e.type === 'agent/inbox/spliced') fix.since = Date.now();
-        const hit = JSON.stringify(d);
+        const hit = JSON.stringify(d) ?? '';
         if (!/Background subagent/.test(hit)) break;
         for (const child of turn.children.values()) if (hit.includes(child.id)) child.noticed = true;
         break;
@@ -370,8 +377,8 @@ export function createTurnOrchestrator(tctx) {
       try { await runtime.gw.rpc('session/prompt', { request: { requestId: `queued-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: item.text }] } }); }
       catch { emit({ type: 'queued-release', messages: [{ id: item.id, text: item.text }] }); continue; }
       const t0 = Date.now();
-      while (!turn.parentOpen && Date.now() - t0 < 4000 && !turn.finished) await new Promise(r => setTimeout(r, 50));
-      while (turn.parentOpen && !turn.finished && !turn.stopping) await new Promise(r => setTimeout(r, 100));
+      while (!turn.parentOpen && Date.now() - t0 < 4000 && !turn.finished) await new Promise(r => after(50, r));
+      while (turn.parentOpen && !turn.finished && !turn.stopping) await new Promise(r => after(100, r));
     }
   }
 

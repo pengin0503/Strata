@@ -48,7 +48,8 @@ const FixedEnv& fixed_env() {
         c.on = e != nullptr && e[0] == '1';
         if (const char* tab = std::getenv("STRATA_SPEC_FIXED_TABLE"); c.on && tab != nullptr && tab[0] != '\0') {
             for (const char* q = tab; *q != '\0' && c.n < DraftPolicy::kMaxT;) {
-                c.ms[c.n++] = std::atof(q);
+                const double v = std::atof(q);
+                c.ms[c.n++] = (std::isfinite(v) && v > 0.0) ? v : 0.0;
                 while (*q != '\0' && *q != ',') ++q;
                 if (*q == ',') ++q;
             }
@@ -58,7 +59,11 @@ const FixedEnv& fixed_env() {
     return cfg;
 }
 
+inline bool is_valid_ms(double ms) { return std::isfinite(ms) && ms > 0.0; }
+inline double sanitize_prob(double p) { return std::isfinite(p) ? std::clamp(p, 0.0, 1.0) : 0.0; }
+
 thread_local std::vector<float> tls_scratch;
+thread_local std::vector<float> tls_pool;
 
 struct StateEffectHint {
     const CostLearner* learner = nullptr;
@@ -97,23 +102,33 @@ double trimmed_mean(const float* data, size_t n) {
 
 double trimmed_mean(const std::vector<float>& v) { return trimmed_mean(v.data(), v.size()); }
 
-double median_of(const std::vector<float>& v) {
-    if (v.empty()) return 0.0;
-    tls_scratch.assign(v.begin(), v.end());
-    const auto mid = tls_scratch.begin() + (std::ptrdiff_t) (tls_scratch.size() / 2);
+double median_of(const float* data, size_t n) {
+    if (n == 0) return 0.0;
+    tls_scratch.assign(data, data + n);
+    const auto mid = tls_scratch.begin() + (std::ptrdiff_t) (n / 2);
     std::nth_element(tls_scratch.begin(), mid, tls_scratch.end());
     return *mid;
 }
 
-double exact_median(const std::vector<float>& v) {
-    const size_t n = v.size();
+double exact_median(const float* data, size_t n) {
     if (n == 0) return 0.0;
-    tls_scratch.assign(v.begin(), v.end());
+    tls_scratch.assign(data, data + n);
     const auto mid = tls_scratch.begin() + (std::ptrdiff_t) (n / 2);
     std::nth_element(tls_scratch.begin(), mid, tls_scratch.end());
     if (n & 1u) return (double) *mid;
     const float lo = *std::max_element(tls_scratch.begin(), mid);
     return 0.5 * ((double) lo + (double) *mid);
+}
+
+// Returns a pointer + count for bucket/t without allocating a 16-vector copy of the entire bucket.
+inline std::pair<const float*, size_t> pool_slice(const std::vector<float>& fresh, const std::vector<float>& late, bool pooled) {
+    if (!pooled || late.empty()) return {fresh.data(), fresh.size()};
+    if (fresh.empty()) return {late.data(), late.size()};
+    tls_pool.clear();
+    tls_pool.reserve(fresh.size() + late.size());
+    tls_pool.insert(tls_pool.end(), fresh.begin(), fresh.end());
+    tls_pool.insert(tls_pool.end(), late.begin(), late.end());
+    return {tls_pool.data(), tls_pool.size()};
 }
 
 }  // namespace
@@ -187,31 +202,36 @@ int CostLearner::samples(int bucket, int t) const {
 std::vector<double> CostLearner::table(int bucket, int min_n, int upto) const {
     std::vector<double> out;
     if (bucket < 0 || bucket >= kCtxBuckets) return out;
-    const std::array<std::vector<float>, kMaxT + 1> b = sets(bucket, !state_effect(bucket, min_n));
+    const bool pooled = !state_effect(bucket, min_n);
+    const int need = std::max(1, min_n);
     int top = 0;
     std::array<double, kMaxT + 1> got{};
-    std::vector<int> seen;   // the measured sizes (min_n samples), ascending; a rough one (kWeakN samples) joins when it is accepted below
+    int seen[kMaxT];
+    int n_seen = 0;
     for (int t = 1; t <= kMaxT; ++t) {
-        if (!b[(size_t) t].empty()) top = t;
-        if ((int) b[(size_t) t].size() >= std::max(1, min_n)) {
-            got[(size_t) t] = trimmed_mean(b[(size_t) t]);
-            seen.push_back(t);
+        const auto [ptr, cnt] = pool_slice(s_[(size_t) bucket][(size_t) t], late_s_[(size_t) bucket][(size_t) t], pooled);
+        if (cnt > 0) top = t;
+        if ((int) cnt >= need) {
+            got[(size_t) t] = trimmed_mean(ptr, cnt);
+            seen[n_seen++] = t;
         }
     }
-    if (top == 0 || seen.empty()) return out;
+    if (top == 0 || n_seen == 0) return out;
     top = std::max(top, std::min(upto, kMaxT));
+    out.reserve((size_t) top);
     // the cost of an unmeasured size from the measured ones: linear between two, the prior shape below them, above them the straight line with the
     // steeper of the last segment's slope and the slope over all measured sizes (never flatter than the measured trend)
     const auto fill = [&](int t) {
         int lo = 0, hi = 0;
-        for (const int u : seen) {
+        for (int i = 0; i < n_seen; ++i) {
+            const int u = seen[i];
             if (u < t) lo = u;
             if (u > t && hi == 0) hi = u;
         }
         if (lo > 0 && hi > 0) return got[(size_t) lo] + (got[(size_t) hi] - got[(size_t) lo]) * (t - lo) / (double) (hi - lo);
         if (hi > 0) return got[(size_t) hi] * kShape[t] * kInvShape[hi];
-        if (seen.size() < 2) return got[(size_t) lo] * kShape[t] * kInvShape[lo];
-        const int u2 = seen.back(), u1 = seen[seen.size() - 2], u0 = seen.front();
+        if (n_seen < 2) return got[(size_t) lo] * kShape[t] * kInvShape[lo];
+        const int u2 = seen[n_seen - 1], u1 = seen[n_seen - 2], u0 = seen[0];
         const double slope = std::max({0.0, (got[(size_t) u2] - got[(size_t) u1]) / (double) (u2 - u1), (got[(size_t) u2] - got[(size_t) u0]) / (double) (u2 - u0)});
         return got[(size_t) u2] + slope * (t - u2);
     };
@@ -221,13 +241,19 @@ std::vector<double> CostLearner::table(int bucket, int min_n, int upto) const {
             continue;
         }
         double v = fill(t);
-        const int n = (int) b[(size_t) t].size();
-        if (n >= kWeakN) {   // a few rounds: their median counts when it is not below the trend and not far above it (a stalled handful does not)
-            const double med = exact_median(b[(size_t) t]);
-            if (med >= v && med <= kWeakMax * v) {
+        const auto [ptr, cnt] = pool_slice(s_[(size_t) bucket][(size_t) t], late_s_[(size_t) bucket][(size_t) t], pooled);
+        if ((int) cnt >= kWeakN) {   // a few rounds: their median counts when it is not below the trend and not far above it (a stalled handful does not)
+            const double med = exact_median(ptr, cnt);
+            if (std::isfinite(med) && med >= v && med <= kWeakMax * v) {
                 v = med;
                 got[(size_t) t] = med;
-                seen.insert(std::upper_bound(seen.begin(), seen.end(), t), t);
+                int pos = n_seen;
+                while (pos > 0 && seen[pos - 1] > t) {
+                    seen[pos] = seen[pos - 1];
+                    --pos;
+                }
+                seen[pos] = t;
+                ++n_seen;
             }
         }
         out.push_back(v);
@@ -240,19 +266,19 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
     Verdict v;
     char b[160];
     bool any = false, every_bucket_ok = true, effect = false;
+    const int need = std::max(1, min_n);
     for (int k = 0; k < kCtxBuckets; ++k) {
         bool has = false, measured = false;
         double prev_ms = 0.0;
         int prev_t = 0;
         const bool eff = state_effect(k, min_n);
         effect = effect || eff;
-        const std::array<std::vector<float>, kMaxT + 1> use = sets(k, !eff);
         for (int t = 1; t <= kMaxT; ++t) {
-            const auto& s = use[(size_t) t];
-            has = has || !s.empty();
-            if ((int) s.size() < std::max(1, min_n)) continue;
+            const auto [ptr, cnt] = pool_slice(s_[(size_t) k][(size_t) t], late_s_[(size_t) k][(size_t) t], !eff);
+            has = has || cnt > 0;
+            if ((int) cnt < need) continue;
             measured = true;
-            const double tm = trimmed_mean(s);
+            const double tm = trimmed_mean(ptr, cnt);
             if (prev_t > 0 && tm < prev_ms * (1.0 - kOrderSlack) && v.why.empty()) {
                 std::snprintf(b, sizeof b, "bucket %d: T%d %.2f ms below T%d %.2f ms", k, t, tm, prev_t, prev_ms);
                 v.disturbed = true;
@@ -260,20 +286,20 @@ CostLearner::Verdict CostLearner::check(int64_t min_rounds, int min_n) const {
             }
             prev_ms = tm;
             prev_t = t;
-            if ((int) s.size() < 2 * std::max(1, min_n)) continue;
-            const size_t h = s.size() / 2;
-            const double a = trimmed_mean(s.data(), h);
-            const double c = trimmed_mean(s.data() + h, s.size() - h);
+            if ((int) cnt < 2 * need) continue;
+            const size_t h = cnt / 2;
+            const double a = trimmed_mean(ptr, h);
+            const double c = trimmed_mean(ptr + h, cnt - h);
             if (a > 0.0 && std::fabs(c - a) / a > kDriftMax && v.why.empty()) {
                 std::snprintf(b, sizeof b, "bucket %d: T%d first half %.2f ms, second half %.2f ms", k, t, a, c);
                 v.disturbed = true;
                 v.why = b;
             }
-            const double med = median_of(s);
+            const double med = median_of(ptr, cnt);
             size_t spikes = 0;
-            for (const float x : s) spikes += x > 2.0 * med ? 1 : 0;
-            if ((double) spikes > kSpikeMax * (double) s.size() && v.why.empty()) {
-                std::snprintf(b, sizeof b, "bucket %d: T%d %zu of %zu rounds above twice the median %.2f ms", k, t, spikes, s.size(), med);
+            for (size_t i = 0; i < cnt; ++i) spikes += ptr[i] > 2.0 * med ? 1 : 0;
+            if ((double) spikes > kSpikeMax * (double) cnt && v.why.empty()) {
+                std::snprintf(b, sizeof b, "bucket %d: T%d %zu of %zu rounds above twice the median %.2f ms", k, t, spikes, cnt, med);
                 v.disturbed = true;
                 v.why = b;
             }
@@ -476,7 +502,7 @@ void mark_learned_real(CostFile& cf) {
         std::vector<double>& tab = cf.tables[(size_t) k];
         for (size_t i = 0; i < tab.size(); ++i) {
             const double v = std::round(tab[i] * 1000.0) / 1000.0;
-            if (!(v > 0.0)) continue;   // never for a valid table; the size then stays not real (held, as before)
+            if (!is_valid_ms(v)) continue;   // never for a valid table; the size then stays not real (held, as before)
             tab[i] = v;
             cf.real[(size_t) k] |= 1u << i;
             cf.real_cost[(size_t) k][i + 1] = v;
@@ -487,7 +513,7 @@ void mark_learned_real(CostFile& cf) {
 // ---------------------------------------------------------------------------------------------------- DraftPolicy
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(std::isfinite(margin) ? margin : 0.0) {
     const FixedEnv& f = fixed_env();
     if (f.on)
         for (int k = 0; k < kCtxBuckets; ++k) set_fixed_costs(f.n > 0 ? f.ms : nullptr, f.n, k);
@@ -506,7 +532,7 @@ void DraftPolicy::set_fixed_costs(const double* ms, int n, int bucket) {
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
     fixed_n_[(size_t) bucket] = std::min(n, kMaxT);
     for (int t = 1; t <= kMaxT; ++t) {   // the table replaces what was measured; sizes past its end scale from it (cost_ms)
-        const bool in = t <= n && ms[t - 1] > 0.0;
+        const bool in = t <= n && is_valid_ms(ms[t - 1]);
         cost_[bucket][t] = in ? ms[t - 1] : 0.0;
         cost_n_[bucket][t] = in ? 1e6 : 0.0;
         learned_[(size_t) bucket][(size_t) t] = cost_[bucket][t];
@@ -550,8 +576,9 @@ double DraftPolicy::cost_ms(int t) const {
 }
 
 double DraftPolicy::clamp_sample(int t, double ms) const {
-    if (!robust_) return ms;
     const double known = cost_ms(t);           // the measured value, or the scaled guess from the other widths
+    if (!is_valid_ms(ms)) return known;
+    if (!robust_) return ms;
     if (cost_n_[bk_][t] == 0) {
         // the first use of a width captures its graph: that round says nothing about its cost, the guess from the other widths stands in
         for (int u = 1; u <= kMaxT; ++u)
@@ -562,9 +589,10 @@ double DraftPolicy::clamp_sample(int t, double ms) const {
 }
 
 void DraftPolicy::seed_costs(const double* ms, int n, double weight, int bucket) {
+    if (ms == nullptr || n <= 0 || !is_valid_ms(weight)) return;
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
     for (int t = 1; t <= std::min(n, kMaxT); ++t)
-        if (ms[t - 1] > 0.0 && cost_n_[bucket][t] == 0) {
+        if (is_valid_ms(ms[t - 1]) && cost_n_[bucket][t] == 0) {
             cost_[bucket][t] = ms[t - 1];
             cost_n_[bucket][t] = weight;
         }
@@ -594,6 +622,7 @@ void DraftPolicy::set_context(long long pos) {
 
 std::string DraftPolicy::cost_table_text() const {
     std::string out;
+    out.reserve(256);
     char b[64];
     for (int k = 0; k < kCtxBuckets; ++k) {
         bool any = false;
@@ -712,8 +741,9 @@ int DraftPolicy::explore_window(int t, int cap) const {
 
 void DraftPolicy::observe_forced(int t, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
-    if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
-    if (round_ms > 0 && !fixed_) {
+    const bool valid_ms = is_valid_ms(round_ms);
+    if (learning_ && valid_ms) learner_.add(bk_, t, round_ms, busy_age_);
+    if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
@@ -731,9 +761,10 @@ void DraftPolicy::reset_learning() {
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
-    if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
-    if (calib_on_ && round_ms > 0) calib_add(bk_, t, round_ms, busy_age_);
-    if (round_ms > 0 && !fixed_) {
+    const bool valid_ms = is_valid_ms(round_ms);
+    if (learning_ && valid_ms) learner_.add(bk_, t, round_ms, busy_age_);
+    if (calib_on_ && valid_ms) calib_add(bk_, t, round_ms, busy_age_);
+    if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
@@ -882,9 +913,10 @@ void DraftPolicy::use_table() {
 
 void DraftPolicy::calib_add(int bucket, int t, double ms, double age) {
     static_assert(kCalibN <= CalAcc::kVals, "a size's rounds are all kept for the median");
+    if (!is_valid_ms(ms)) return;
     if (bucket < 0 || bucket >= kCtxBuckets || t < 1 || t > fixed_n_[(size_t) bucket]) return;
     if (real_[(size_t) bucket] >> (t - 1) & 1u) return;
-    if (calib_fresh_only_ && age > CostLearner::kFreshS) return;   // the table is what rounds of the first seconds of a busy run cost
+    if (calib_fresh_only_ && std::isfinite(age) && age > CostLearner::kFreshS) return;   // the table is what rounds of the first seconds of a busy run cost
     double base = learned_[(size_t) bucket][(size_t) t];
     if (!(base > 0.0) && passive_) base = cost_n_[bucket][t] > 0 ? cost_[bucket][t] : 0.0;   // no learned table: the live cost of the size is the reference
     if (!(base > 0.0)) return;
@@ -990,7 +1022,7 @@ void DraftPolicy::observe_committed(bool lookup, int t, int accepted, int match)
 }
 
 void DraftPolicy::defer_cost(int64_t end, int t, double round_ms) {
-    if (round_ms > 0 && (learning_ || calib_on_ || !fixed_)) held_.push_back({end, bk_, std::clamp(t, 1, kMaxT), round_ms, busy_age_});
+    if (is_valid_ms(round_ms) && (learning_ || calib_on_ || !fixed_)) held_.push_back({end, bk_, std::clamp(t, 1, kMaxT), round_ms, busy_age_});
 }
 
 void DraftPolicy::apply_costs(int64_t committed) {
@@ -1010,12 +1042,14 @@ void DraftPolicy::apply_costs(int64_t committed) {
         last_[bk_][h.t] = rounds_;
     }
     bk_ = bucket_now;
-    held_.erase(held_.begin(), held_.begin() + (std::ptrdiff_t) n);
+    if (n == held_.size()) held_.clear();
+    else if (n > 0) held_.erase(held_.begin(), held_.begin() + (std::ptrdiff_t) n);
 }
 
 namespace {
 int p_bucket(double p) {
-    const int b = (int) (p * 8.0);
+    const double sp = sanitize_prob(p);
+    const int b = (int) (sp * 8.0);
     return b < 0 ? 0 : b > 7 ? 7 : b;
 }
 }  // namespace
@@ -1023,14 +1057,16 @@ int p_bucket(double p) {
 // Until a bucket has data a draft is as likely to hold as the MTP says (worth kPriorN observations); measured
 // acceptance of the MTP chain is not the same as its own softmax (code and thinking text are over-confident).
 double DraftPolicy::draft_rate(double p) const {
-    const int b = p_bucket(p);
-    const double centre = std::clamp(p, 0.0, 1.0);
+    const double centre = sanitize_prob(p);
+    const int b = p_bucket(centre);
     return (pa_ok_[b] + kPriorN * centre) / (pa_n_[b] + kPriorN);
 }
 
 void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
+    if (p == nullptr || n <= 0) return;
     // draft j was reached when the drafts before it held; it held when j < accepted
     for (int j = 0; j < n && j <= accepted; ++j) {
+        if (!std::isfinite(p[j])) continue;
         const int b = p_bucket(p[j]);
         pa_ok_[b] = kCalDecay * pa_ok_[b] + (j < accepted ? 1.0 : 0.0);
         pa_n_[b] = kCalDecay * pa_n_[b] + 1.0;
@@ -1038,10 +1074,12 @@ void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
 }
 
 bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
+    if (idx < 0) return false;
     cap = std::clamp(cap, 1, max_t_);
     if (idx == 0) {
         st = ChainState{};
-        st.best_v = 1.0 / cost_ms(1);
+        const double c1 = cost_ms(1);
+        st.best_v = is_valid_ms(c1) ? 1.0 / c1 : 0.0;
     }
     const double a = draft_rate(p);
     st.q *= a;
@@ -1076,7 +1114,7 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
     const int kmax = std::min(k_avail, max_t_ - t_mtp);
     if (kmax <= 0) return 0;
     const double e0 = mtp_tokens(t_mtp), base = e0 / cost_ms(t_mtp), c = chain_rate(match);
-    p_mtp = std::clamp(p_mtp, 0.0, 1.0);
+    p_mtp = sanitize_prob(p_mtp);
     double gain = 0.0, ci = 1.0, best = 0.0;
     int best_k = 0;
     for (int k = 1; k <= kmax; ++k) {
@@ -1098,9 +1136,11 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 }
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
+    t_mtp = std::clamp(t_mtp, 1, kMaxT);
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
-    if (learning_ && round_ms > 0) learner_.add(bk_, t, round_ms, busy_age_);
-    if (round_ms > 0 && !fixed_) {
+    const bool valid_ms = is_valid_ms(round_ms);
+    if (learning_ && valid_ms) learner_.add(bk_, t, round_ms, busy_age_);
+    if (valid_ms && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;

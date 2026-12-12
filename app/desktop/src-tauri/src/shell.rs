@@ -94,7 +94,8 @@ pub fn holder_from(attempt: Option<std::io::ErrorKind>) -> Holder {
 /// Windows (about 2 s, measured on the owner PC: an 800 ms limit gave TimedOut), so the limit is 4 s; it is paid only when the wanted port could not be bound.
 pub fn holder_of(port: u16) -> Holder {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    holder_from(match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(4000)) {
+    let timeout_ms = if cfg!(windows) { 4000 } else { 800 };
+    holder_from(match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(timeout_ms)) {
         Ok(_) => None,
         Err(e) => Some(e.kind()),
     })
@@ -129,7 +130,12 @@ pub fn write_fallback(wanted: u16, port: u16) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, fallback_text(wanted, port));
+    let tmp = path.with_file_name(format!("shell-fallback-port.json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, fallback_text(wanted, port)).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// `%41%20b` -> "A b" (a query value from the host). Bad escapes are kept as typed.
@@ -315,7 +321,17 @@ pub fn macos_launchagent_plist(exe: &str) -> String {
 }
 
 pub fn linux_desktop_entry(exe: &str) -> String {
-    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+    let mut escaped = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{escaped}\"\nX-GNOME-Autostart-enabled=true\n")
 }
 
 /// Register or unregister Strata to start when the user logs in.

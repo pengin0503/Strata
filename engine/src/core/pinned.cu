@@ -372,17 +372,40 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             // 64 GB PC pins 30 GiB past that budget without trouble, and capping it at 26 cost ~20% prompt speed.
             if (!capped && env_gib == -2) limited = sliced_pin_limit(limit, limit_why);
 #endif
-            slice_starts.reserve(bounds.size() - 1);
-            for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-                const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
-                if (limited && (off > limit || n > limit - off)) break;
-                if (register_range(*this, (uint8_t*) base + off, n) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    break;
+            // When capped, try a single coalesced registration of the contiguous prefix [0, capped_end) first
+            // to minimize KFD/GPUVM page-table entries on ROCm/HIP; fall back to slice-by-slice if refused.
+            bool coalesced_ok = false;
+            if (limited && bounds[0] == 0) {
+                uint64_t capped_end = 0;
+                for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+                    const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
+                    if (off != capped_end || off > limit || n > limit - off) break;
+                    capped_end = off + n;
                 }
-                slice_starts.push_back(off);
-                registered_bytes = off + n;
-                ++registered_slices;
+                if (capped_end > 0) {
+                    if (register_range(*this, base, capped_end) == cudaSuccess) {
+                        slice_starts.push_back(0);
+                        registered_bytes = capped_end;
+                        registered_slices = 1;
+                        coalesced_ok = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+            if (!coalesced_ok) {
+                slice_starts.reserve(bounds.size() - 1);
+                for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+                    const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
+                    if (limited && (off > limit || n > limit - off)) break;
+                    if (register_range(*this, (uint8_t*) base + off, n) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        break;
+                    }
+                    slice_starts.push_back(off);
+                    registered_bytes = off + n;
+                    ++registered_slices;
+                }
             }
             char gib[32];
             std::snprintf(gib, sizeof gib, "%.1f", (double) limit / (double) (1ull << 30));
@@ -465,35 +488,44 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
 #endif
     constexpr uint64_t kPage = 4096;
-    std::map<uint64_t, uint64_t> done;   // registered [start, end), by start: ranges never overlap
-    uint64_t total = 0;
+    std::map<uint64_t, uint64_t> selected;   // priority-selected [start, end), non-overlapping
+    std::map<uint64_t, uint64_t> done;       // actually registered [start, end), coalesced
+    uint64_t sel_total = 0, total = 0;
     int refused = 0;
     bool capped = false;
     const bool none = arena_no_register();   // 153-igpu UMA mode: register no range at all; every byte is a locked "hole" below
     for (const auto& rg : ranges) {
         if (none) break;
         if (rg.second == 0 || rg.first >= bytes) continue;
-        // INWARD: a registered page holds no byte of an unpinned neighbour blob (a copy that STARTS in a registered page
-        // and runs past the registration is rejected by CUDA); the boundary pages stay unregistered
+        // INWARD: a registered page holds no byte of an unpinned neighbour blob; the boundary pages stay unregistered
         uint64_t a = (rg.first + kPage - 1) & ~(kPage - 1);
         uint64_t b = std::min<uint64_t>(rg.first + rg.second, bytes) & ~(kPage - 1);
-        // a page shared with a range registered before (blobs smaller than a page, or odd offsets) is already
-        // registered: registering it twice is an error, so trim to what is left; a range inside one is skipped
-        auto it = done.upper_bound(a);
-        if (it != done.begin()) {
+        auto it = selected.upper_bound(a);
+        if (it != selected.begin()) {
             auto p = std::prev(it);
             if (p->second > a) a = p->second;
         }
-        if (it != done.end() && it->first < b) b = it->first;
+        if (it != selected.end() && it->first < b) b = it->first;
         if (a >= b) continue;
-        if (cap > 0 && total + (b - a) > cap) { capped = true; break; }
-        if (register_range(*this, (uint8_t*) base + a, b - a) != cudaSuccess) {
+        if (cap > 0 && sel_total + (b - a) > cap) { capped = true; break; }
+        selected[a] = b;
+        sel_total += b - a;
+    }
+    // Coalesce contiguous intervals before hipHostRegister to minimize KFD/IOMMU mapping count and ioctl overhead.
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    spans.reserve(selected.size());
+    for (const auto& kv : selected) {
+        if (!spans.empty() && spans.back().second == kv.first) spans.back().second = kv.second;
+        else spans.emplace_back(kv.first, kv.second);
+    }
+    for (const auto& sp : spans) {
+        if (register_range(*this, (uint8_t*) base + sp.first, sp.second - sp.first) != cudaSuccess) {
             (void) cudaGetLastError();
             refused = 1;
             break;
         }
-        done[a] = b;
-        total += b - a;
+        done[sp.first] = sp.second;
+        total += sp.second - sp.first;
     }
     pin_ranges.reserve(done.size());
     for (const auto& d : done) pin_ranges.emplace_back(d.first, d.second - d.first);
@@ -831,6 +863,9 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                 err = "seek to " + std::to_string(off) + " B failed in layer " + std::to_string(L);
                 return;
             }
+#if defined(__linux__)
+            if (remaining > 0) (void) posix_fadvise(::fileno(f), (off_t) off, (off_t) remaining, POSIX_FADV_SEQUENTIAL);
+#endif
             while (remaining > 0) {
                 const uint64_t n = remaining < chunk ? remaining : chunk;
                 uint8_t* const read_dst = (pad == nullptr) ? (dst + off + pos) : buf.data();
@@ -915,19 +950,22 @@ StreamStats stream_bandwidth(const uint8_t* src, uint64_t bytes, uint64_t chunk,
     }
 
     // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
-    for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-        cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+    cudaError_t e = cudaSuccess;
+    for (uint64_t off = 0; off + chunk <= bytes && e == cudaSuccess; off += chunk) {
+        e = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
     }
-    cudaStreamSynchronize(s);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(s);
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int it = 0; it < iters; ++it) {
-        for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-            cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
+    for (int it = 0; it < iters && e == cudaSuccess; ++it) {
+        for (uint64_t off = 0; off + chunk <= bytes && e == cudaSuccess; off += chunk) {
+            e = cudaMemcpyAsync(dst, src + off, (size_t) chunk, cudaMemcpyHostToDevice, s);
         }
     }
-    cudaStreamSynchronize(s);
-    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (e == cudaSuccess) e = cudaStreamSynchronize(s);
+    st.seconds = (e == cudaSuccess)
+        ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()
+        : -1.0;
 
     cudaStreamDestroy(s);
     cudaFree(dst);

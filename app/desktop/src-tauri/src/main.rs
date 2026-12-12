@@ -126,12 +126,56 @@ fn control_dir(res: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Preserve and prepend `$ROCM_PATH/lib` and `$ROCM_PATH/lib64` (falling back to `/opt/rocm`)
+/// into `LD_LIBRARY_PATH` so the App Host and spawned `strata-serve` processes always resolve
+/// ROCm 10.2 shared libraries on Ubuntu 24.04.5 LTS even inside an AppImage or desktop launcher.
+#[cfg(target_os = "linux")]
+pub(crate) fn rocm_ld_library_path(rocm_path: Option<&str>, existing_ld: Option<&str>) -> Option<String> {
+    let root = rocm_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+    let mut merged: Vec<String> = Vec::new();
+    for sub in ["lib", "lib64"] {
+        let dir = root.join(sub);
+        if dir.is_dir() {
+            let text = dir.to_string_lossy().into_owned();
+            if !merged.iter().any(|p| p == &text) {
+                merged.push(text);
+            }
+        }
+    }
+    if merged.is_empty() {
+        return None;
+    }
+    if let Some(existing) = existing_ld {
+        for entry in existing.split(':').filter(|e| !e.is_empty()) {
+            if !merged.iter().any(|p| p == entry) {
+                merged.push(entry.to_string());
+            }
+        }
+    }
+    Some(merged.join(":"))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_rocm_library_path(cmd: &mut Command) {
+    let rocm_path = std::env::var("ROCM_PATH").ok();
+    let existing_ld = std::env::var("LD_LIBRARY_PATH").ok();
+    if let Some(ld) = rocm_ld_library_path(rocm_path.as_deref(), existing_ld.as_deref()) {
+        cmd.env("LD_LIBRARY_PATH", ld);
+    }
+}
+
 /// What every host start gets, packaged or self-test: acquiring is forbidden, Control is where the bundle put it.
 fn apply_runtime_policy(cmd: &mut Command, res: &Path) {
     cmd.env("STRATA_NO_ACQUIRE", "1");
     if let Some(dir) = control_dir(res) {
         cmd.env("STRATA_CONTROL_DIR", dir);
     }
+    #[cfg(target_os = "linux")]
+    apply_rocm_library_path(cmd);
 }
 
 /// Ask the OS for an unused loopback port.
@@ -391,6 +435,11 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         .stderr(Stdio::inherit());
     apply_runtime_policy(&mut cmd, res);
     hide_console(&mut cmd);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     if let Some(notice) = PORT_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
     }
@@ -495,6 +544,40 @@ fn kill_host(app: &tauri::AppHandle) {
     }
 }
 
+/// Linux: terminate a child's entire process group (`process_group(0)`) with SIGTERM -> brief grace -> SIGKILL,
+/// then always reap with `wait()` so neither zombie children nor orphaned `strata-serve` / WebKit processes leak.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_child_process_group(child: &mut Child) {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id();
+    if pid > 1 && pid <= i32::MAX as u32 {
+        let pgid = -(pid as std::ffi::c_int);
+        // SAFETY: `pgid` is strictly negative (< -1), targeting only the child's own process group.
+        unsafe {
+            let _ = kill(pgid, SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < grace {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        unsafe {
+            let _ = kill(pgid, SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// A clean stop first: the host stops, through Control, the engines this app started, then exits. Engines another client
 /// started (the Terminal) are not touched. If it does not finish in time the process is ended.
 fn stop_host_child(child: &mut Child, port: Option<u16>, token: Option<&str>) {
@@ -508,8 +591,13 @@ fn stop_host_child(child: &mut Child, port: Option<u16>, token: Option<&str>) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(target_os = "linux")]
+    terminate_child_process_group(child);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Where a packaged build keeps `bundle.resources`, found from the executable's own path.
@@ -548,7 +636,17 @@ fn main() {
         // WebKitGTK's DMA-BUF renderer shows a blank window on several NVIDIA + Wayland desktops (and some virtual GPUs); the plain
         // renderer always works but paints on the CPU, which made typing and scrolling crawl on a 4K Radeon desktop (#5417). It
         // is chosen only where it is needed (renderer_choice.rs). Anyone who set the variable themselves keeps their choice.
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && renderer_choice::disable_dmabuf_here(std::path::Path::new("/sys")) {
+        let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+        let display = std::env::var("DISPLAY").ok();
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && renderer_choice::disable_dmabuf_for_session(
+                std::path::Path::new("/sys"),
+                session_type.as_deref(),
+                wayland_display.as_deref(),
+                display.as_deref(),
+            )
+        {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
@@ -664,7 +762,7 @@ fn devtools_wanted(value: Option<&str>) -> bool {
 #[cfg_attr(windows, allow(unused_variables))]
 fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box<dyn std::error::Error>> {
     let origin = format!("http://127.0.0.1:{port}");
-    let url = origin.parse().expect("a valid loopback URL");
+    let url = origin.parse().map_err(|e| format!("invalid loopback URL {origin}: {e}"))?;
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()));
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
@@ -818,8 +916,12 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             view.connect_drag_data_received(move |_, _, _, _, data, _, _| {
                 let list: Vec<String> = data.uris().iter().filter_map(|u| file_uri_to_path(u.as_str())).collect();
                 if list.is_empty() { return; }
-                *paths.borrow_mut() = list;
-                generation.set(generation.get() + 1);
+                if let Ok(mut guard) = paths.try_borrow_mut() {
+                    *guard = list;
+                } else {
+                    return;
+                }
+                generation.set(generation.get().wrapping_add(1));
                 if !hovering.replace(true) { let _ = target.eval(&drag_script("enter")); }
             });
         }
@@ -828,7 +930,7 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             // the shell accepts it (as a copy) itself, so GTK goes on to deliver the drop.
             let paths = paths.clone();
             view.connect_drag_motion(move |_, ctx, _, _, time| {
-                if paths.borrow().is_empty() { return false; }
+                if paths.try_borrow().map(|p| p.is_empty()).unwrap_or(true) { return false; }
                 ctx.drag_status(gtk::gdk::DragAction::COPY, time);
                 true
             });
@@ -837,8 +939,11 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             let (paths, hovering, generation, target) = (paths.clone(), hovering.clone(), generation.clone(), target.clone());
             let token = token.clone();
             view.connect_drag_drop(move |_, ctx, _, _, time| {
-                generation.set(generation.get() + 1);
-                let list = std::mem::take(&mut *paths.borrow_mut());
+                generation.set(generation.get().wrapping_add(1));
+                let list = match paths.try_borrow_mut() {
+                    Ok(mut guard) => std::mem::take(&mut *guard),
+                    Err(_) => return false,
+                };
                 if list.is_empty() { return false; }   // not a file: the page deals with it
                 hovering.set(false);
                 ctx.drop_finish(true, time);
@@ -853,8 +958,13 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
                 // WebKit's own handling of a drop never reaches this widget's drop signal, but GTK does say "leave" at the moment of the drop:
                 // a leave with every mouse button already up (and a file drag known) is the drop. A leave with the button still down is the
                 // pointer going out of the window.
-                if hovering.get() && !paths.borrow().is_empty() && pointer_buttons_up(widget) {
-                    let list = std::mem::take(&mut *paths.borrow_mut());
+                let has_paths = paths.try_borrow().map(|p| !p.is_empty()).unwrap_or(false);
+                if hovering.get() && has_paths && pointer_buttons_up(widget) {
+                    let list = match paths.try_borrow_mut() {
+                        Ok(mut guard) => std::mem::take(&mut *guard),
+                        Err(_) => return,
+                    };
+                    if list.is_empty() { return; }
                     hovering.set(false);
                     let _ = target.eval(&drag_script("leave"));
                     hand_over_drop(target.clone(), port, token.clone(), list);
@@ -867,7 +977,9 @@ fn hook_linux_drops(window: &tauri::WebviewWindow, port: u16, token: &str) {
             let (paths, hovering, generation, target) = (paths.clone(), hovering.clone(), generation.clone(), target.clone());
             gtk::glib::idle_add_local_once(move || {
                 if generation.get() == seen && hovering.replace(false) {
-                    paths.borrow_mut().clear();
+                    if let Ok(mut guard) = paths.try_borrow_mut() {
+                        guard.clear();
+                    }
                     let _ = target.eval(&drag_script("leave"));
                 }
             });
@@ -960,18 +1072,21 @@ fn run_window_process() -> ! {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host where it is.
+            // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host off the GTK main thread.
             let bridge_token = random_token();
             if let Some(bridge) = updater::start(app.handle(), bridge_token, port) {
                 let body = serde_json::json!({ "bridge": { "url": bridge.url, "token": bridge.token } }).to_string();
-                if let Err(e) = http_request_body(
-                    "POST",
-                    &format!("http://127.0.0.1:{port}/api/control/ui"),
-                    &[("x-strata-shutdown", token.as_str()), ("content-type", "application/json")],
-                    Some(&body),
-                ) {
-                    eprintln!("[strata] the app updater could not be registered with the host: {e}");
-                }
+                let reg_token = token.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = http_request_body(
+                        "POST",
+                        &format!("http://127.0.0.1:{port}/api/control/ui"),
+                        &[("x-strata-shutdown", reg_token.as_str()), ("content-type", "application/json")],
+                        Some(&body),
+                    ) {
+                        eprintln!("[strata] the app updater could not be registered with the host: {e}");
+                    }
+                });
             }
             open_window(app, port, &token)
         })
@@ -981,7 +1096,10 @@ fn run_window_process() -> ! {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building the Strata application")
+        .unwrap_or_else(|e| {
+            eprintln!("[strata] error while building the Strata application: {e}");
+            std::process::exit(1);
+        })
         .run(|_app, _event| {});
     std::process::exit(0)
 }

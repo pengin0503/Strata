@@ -10,7 +10,7 @@ import { MODE_PRESETS, modeOf, localOutputBudget, compactionThreshold } from './
 import { ChildProjector } from './children.mjs';
 import { buildAnswer } from './user-questions.mjs';
 import { BASE_TOKENS, COUNT_ABOVE_CHARS, FIT_TEXT, countTokens, decideFit, fill } from './context-fit.mjs';
-import { AgentUnavailable, beforeAbort, safeParseJsonObject, withEarlierConversation } from './agent-bridge-util.mjs';
+import { AgentUnavailable, after, beforeAbort, safeParseJsonObject, withEarlierConversation } from './agent-bridge-util.mjs';
 
 export function createBridgeControls(ctx) {
   const {
@@ -48,6 +48,12 @@ export function createBridgeControls(ctx) {
     cp.endedAt = null;
     const entry = { id: helperId, parentSessionId, cp, done: false, sawLiveEvent: false, close: null };
     c.idleHelpers.set(helperId, entry);
+    if (c.idleHelpers.size > 32) {
+      for (const [oldId, oldEntry] of c.idleHelpers) {
+        if (c.idleHelpers.size <= 32) break;
+        if (oldEntry.done) c.idleHelpers.delete(oldId);
+      }
+    }
     const syncLast = () => {
       const snap = cp.agent();
       if (c.last) {
@@ -67,18 +73,19 @@ export function createBridgeControls(ctx) {
       }
       cp.consume(item);
       syncLast();
-      if (!replay && entry.sawLiveEvent && cp.finished) { entry.done = true; stream?.close?.(); }
+      if (!replay && entry.sawLiveEvent && cp.finished) { entry.done = true; stream?.close?.(); scheduleIdleReap(); }
     };
+    const finishIdle = () => { entry.done = true; scheduleIdleReap(); };
     const stream = typeof runtime.gw.openStream === 'function'
       ? runtime.gw.openStream('session/follow', {
           request: { address: { kind: 'subagent', parentSessionId, childSessionId: helperId, mode: 'continuable' }, assistantStream: true },
         }, {
           onItem: item => handleItem(item),
-          onEnd: () => { entry.done = true; },
-          onError: () => { entry.done = true; },
+          onEnd: finishIdle,
+          onError: finishIdle,
         })
-      : runtime.gw.follow?.(helperId, item => handleItem(item), () => { entry.done = true; });
-    entry.close = () => { entry.done = true; stream?.close?.(); };
+      : runtime.gw.follow?.(helperId, item => handleItem(item), finishIdle);
+    entry.close = () => { entry.done = true; stream?.close?.(); scheduleIdleReap(); };
     return entry;
   }
 
@@ -210,8 +217,8 @@ export function createBridgeControls(ctx) {
     const ownHelper = callId.includes(':') && chats.get(chatId)?.turn?.children.has(maybeChild);
     const key = ownHelper ? callId : `${sessionId}:${callId}`;
     let entry = sessionId ? pending.get(key) : null;
-    for (let i = 0; !entry && sessionId && i < 40; i++) {
-      await new Promise(r => setTimeout(r, 50));
+    for (let i = 0; !entry && sessionId && i < 40 && getRt()?.hp.running; i++) {
+      await new Promise(r => after(50, r));
       entry = pending.get(key);
     }
     if (!entry) throw new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone');
@@ -275,7 +282,7 @@ export function createBridgeControls(ctx) {
 
   function summarizedNote(before, after, window) {
     const w = after?.window || before?.window || window || 0;
-    const pct = v => Math.max(0, Math.min(100, Math.round(100 * v.tokens / w)));
+    const pct = v => Math.max(0, Math.min(100, Math.round(100 * (Number(v.tokens) || 0) / w)));
     const known = w > 0 && before && after;
     const template = known ? FIT_TEXT.summarized : FIT_TEXT.summarizedShort;
     const values = known ? [pct(before), pct(after)] : [];
@@ -357,7 +364,7 @@ export function createBridgeControls(ctx) {
       const end = Date.now() + ms;
       while (!check()) {
         if (Date.now() >= end) throw new Error(reason);
-        await new Promise(resolve => setTimeout(resolve, 25));
+        await new Promise(resolve => after(25, resolve));
       }
     };
     try {

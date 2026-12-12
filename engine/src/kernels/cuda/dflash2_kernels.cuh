@@ -14,16 +14,11 @@ void check(const char* what) {
 
 __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
-// Unified lock-free atomic per-device property cache (replaces repeated GetDeviceProperties / DeviceGetAttribute queries).
+// Lock-free atomic per-device property cache for RX 7800 XT / HIP (eliminates per-step hipGetDeviceProperties).
 struct Df2DevicePropsEntry {
     std::atomic<int> state{0};  // 0 = uninit, 1 = populating, 2 = valid, 3 = failed
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
     bool is_gfx11_wmma = false;
     bool is_rdna34 = false;
-#endif
-#if !defined(__HIPCC__)
-    int cc_major = 0;
-#endif
 };
 
 static const Df2DevicePropsEntry* df2_device_props_for(int dev) {
@@ -35,30 +30,17 @@ static const Df2DevicePropsEntry* df2_device_props_for(int dev) {
     if (s == 3) return nullptr;
     int expected = 0;
     if (e.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        bool ok = true;
-#if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
         cudaDeviceProp p{};
-        ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
+        const bool ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
         if (ok) {
             e.is_gfx11_wmma = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
             e.is_rdna34 = e.is_gfx11_wmma || strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+            e.state.store(2, std::memory_order_release);
+            return &e;
         }
-#endif
-#if !defined(__HIPCC__)
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            e.cc_major = major;
-        } else {
-            ok = false;
-        }
-#endif
-        if (!ok) {
-            (void) cudaGetLastError();
-            e.state.store(3, std::memory_order_release);
-            return nullptr;
-        }
-        e.state.store(2, std::memory_order_release);
-        return &e;
+        (void) cudaGetLastError();
+        e.state.store(3, std::memory_order_release);
+        return nullptr;
     }
     while ((s = e.state.load(std::memory_order_acquire)) == 1) {}
     return s == 2 ? &e : nullptr;
@@ -73,25 +55,20 @@ static const Df2DevicePropsEntry* df2_current_device_props() {
     return df2_device_props_for(dev);
 }
 
-// Bit-exact Wave32 register-only butterfly shuffles/reductions via permlanex16 + DPP row_xmask on AMD Wave32,
-// with exact __shfl_xor_sync fallback on CUDA and Wave64/gfx906.
+// RX 7800 XT (gfx1101) Wave32 register-only butterfly shuffles/reductions via permlanex16 + DPP row_xmask.
 template <int O>
 __device__ __forceinline__ int df2_xmov_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && !defined(STRATA_HIP_GFX906)
-    if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
-    else return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xf, 0xf, false);
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
+    if constexpr (O == 16) {
+        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+    } else {
+        static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid gfx1101 DPP row_xmask");
+        return __builtin_amdgcn_update_dpp(0, v, 0x160 | O, 0xf, 0xf, false);
+    }
 }
 
 template <int O>
 __device__ __forceinline__ float df2_xmov_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32 && !defined(STRATA_HIP_GFX906)
     return __int_as_float(df2_xmov_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
 }
 
 __device__ __forceinline__ float df2_wave_sum(float v) {
@@ -141,12 +118,7 @@ __device__ __forceinline__ void df2_reduce_store_cols(float (&acc)[R][8], int la
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
 #define STRATA_DF2_WMMA_GFX11 1
-#else
-#define STRATA_DF2_WMMA_GFX11 0
-#endif
 
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 __global__ void __launch_bounds__(256) conv_kernel(const float* __restrict__ x, const float* __restrict__ dyn, int dyn_stride, const float* __restrict__ base,
@@ -205,7 +177,7 @@ __global__ void __launch_bounds__(64) rope_table_inv_kernel(const int32_t* __res
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query, O += P V in 4 x 8 register tiles (128 threads).
 constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
-__global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
+__global__ void __launch_bounds__(128, 2) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
                                                        const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
@@ -362,21 +334,14 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
-// Wave32 FP16 WMMA DFlash2 attention (gfx1100..gfx1151, STRATA_DFLASH_WMMA=1):
+// Wave32 FP16 WMMA DFlash2 attention (RX 7800 XT gfx1101, STRATA_DFLASH_WMMA=1):
 // Stages Q[32][136] and K[32][136] / V^T[128][36] in _Float16 (~24.4 KiB LDS vs ~42 KiB FP32 -> 2x CTA occupancy).
 // All 4 Wave32s stay 100% active on S = Q * K^T (2x2 tiles of 16x16x16) and O += P * V (2x8 tiles of 16x16x16)
 // via direct __builtin_amdgcn_wmma_f32_16x16x16_f16_w32 (zero rocWMMA dependency).
 typedef _Float16 df2_h16 __attribute__((ext_vector_type(16)));
 typedef float df2_f8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ df2_f8 df2_wmma_f16(df2_h16 a, df2_h16 b, df2_f8 c) {
-#if STRATA_DF2_WMMA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-    (void) a; (void) b;
-    __builtin_trap();
-    return c;
-#endif
 }
 __device__ __forceinline__ df2_h16 df2_ld_h16(const _Float16* p) {
     const uint4 a = *reinterpret_cast<const uint4*>(p);
@@ -394,7 +359,6 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ kblk, const float* __restrict__ vblk,
     const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
     const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int nh, int nkv, bool causal) {
-#if STRATA_DF2_WMMA_GFX11
     __shared__ __align__(16) _Float16 Qs[32 * AS_H];
     __shared__ __align__(16) union {
         _Float16 Ks[32 * AS_H];
@@ -553,11 +517,6 @@ __global__ void __launch_bounds__(128, 2) attn_part_wmma_gfx11_kernel(
             pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
         }
     }
-#else
-    (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
-    (void) ring_slots; (void) window; (void) part; (void) tag; (void) epoch_ptr;
-    __builtin_trap();
-#endif
 }
 
 static bool df2_attn_wmma_enabled() {
@@ -577,250 +536,7 @@ static bool df2_attn_wmma_enabled() {
     }();
     return defaults_on;
 }
-#endif  // __HIP_PLATFORM_AMD__
 
-// Clean-room MIT sm_80+ BF16 Tensor Core DFlash2 attention (Ampere RTX 3090 + Blackwell RTX 5090).
-// Uses PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 for both S = Q * K^T (all 128 threads active)
-// and O = O * corr + P * V, keeping exact FP32 online softmax and full FP32 dynamic range via BF16 operands.
-#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
-#define STRATA_DF2_TC_SM80 1
-#else
-#define STRATA_DF2_TC_SM80 0
-#endif
-
-#if STRATA_DF2_TC_SM80
-__device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                                      uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-#endif
-
-constexpr int AS16 = 136;   // 128 bf16 + 8 pad (16-byte aligned, bank-conflict-free)
-constexpr int VS16 = 36;    // 32 bf16 + 4 pad (8-byte aligned)
-__global__ void __launch_bounds__(128) attn_part_tc_kernel(
-    const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
-    const float* __restrict__ kblk, const float* __restrict__ vblk,
-    const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
-    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
-#if STRATA_DF2_TC_SM80
-    __shared__ __align__(16) uint16_t Qs[32 * AS16];        // 8,704 B
-    __shared__ __align__(16) union {
-        uint16_t K[32 * AS16];                              // 8,704 B: [t][d]
-        uint16_t VT[HD * VS16];                             // 9,216 B: [d][t]
-    } kv_s;
-    __shared__ __align__(16) uint16_t Ps16[32 * VS16];      // 2,304 B: [qi][t]
-    __shared__ float Sc[32 * 33];                           // 4,224 B
-    __shared__ float m_s[32], l_s[32], corr_s[32];
-    __shared__ unsigned char kvalid[32];
-
-    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-    const int warp = tid >> 5, lane = tid & 31;
-    const int wq = warp >> 1;      // 0..1: 16 queries each
-    const int wk = warp & 1;       // 0..1: 16 keys (S) or 64 dims (PV)
-    const int g = lane >> 2;       // 0..7
-    const int tig = lane & 3;      // 0..3
-
-    const int s = *anchor_pos;
-    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
-    const int nctx = s - lo;
-    const int nkeys = nctx + kDf2Rows;
-    const int k_begin = chunk * kDf2Chunk;
-    const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
-    if (k_begin >= nkeys) {
-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
-        return;
-    }
-
-    auto f2bf16x2 = [](float a, float b) -> uint32_t {
-        const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
-        uint32_t u;
-        memcpy(&u, &h, 4);
-        return u;
-    };
-
-    const float scale = rsqrtf((float) HD);
-    for (int i = tid; i < 32 * (HD / 4); i += 128) {
-        const int a = i / (HD / 4), d4 = i % (HD / 4);
-        const int row = a >> 2, gq = a & 3;
-        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + gq) * HD + d4 * 4);
-        const uint32_t p0 = f2bf16x2(v.x * scale, v.y * scale);
-        const uint32_t p1 = f2bf16x2(v.z * scale, v.w * scale);
-        *reinterpret_cast<uint2*>(&Qs[a * AS16 + d4 * 4]) = make_uint2(p0, p1);
-    }
-    if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
-
-    float O[8][4];
-#pragma unroll
-    for (int nd = 0; nd < 8; ++nd) { O[nd][0] = 0.0f; O[nd][1] = 0.0f; O[nd][2] = 0.0f; O[nd][3] = 0.0f; }
-
-    const int k_end = min(k_begin + kDf2Chunk, nkeys);
-    auto fetch = [&](int k0, float4 (&reg)[8], const float* ring, const float* blk) {
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
-            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
-            reg[u] = v;
-        }
-    };
-    auto put_k = [&](const float4 (&reg)[8]) {
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
-            const uint32_t p0 = f2bf16x2(reg[u].x, reg[u].y);
-            const uint32_t p1 = f2bf16x2(reg[u].z, reg[u].w);
-            *reinterpret_cast<uint2*>(&kv_s.K[t * AS16 + d4 * 4]) = make_uint2(p0, p1);
-        }
-    };
-    auto put_vt = [&](const float4 (&reg)[8]) {
-#pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4);
-            const int d0 = d4 * 4;
-            const __nv_bfloat16 b0 = __float2bfloat16_rn(reg[u].x);
-            const __nv_bfloat16 b1 = __float2bfloat16_rn(reg[u].y);
-            const __nv_bfloat16 b2 = __float2bfloat16_rn(reg[u].z);
-            const __nv_bfloat16 b3 = __float2bfloat16_rn(reg[u].w);
-            uint16_t u0, u1, u2, u3;
-            memcpy(&u0, &b0, 2); memcpy(&u1, &b1, 2); memcpy(&u2, &b2, 2); memcpy(&u3, &b3, 2);
-            kv_s.VT[(d0 + 0) * VS16 + t] = u0;
-            kv_s.VT[(d0 + 1) * VS16 + t] = u1;
-            kv_s.VT[(d0 + 2) * VS16 + t] = u2;
-            kv_s.VT[(d0 + 3) * VS16 + t] = u3;
-        }
-    };
-
-    float4 kreg[8], vreg[8];
-    fetch(k_begin, kreg, kring, kblk);
-
-    for (int k0 = k_begin; k0 < k_end; k0 += 32) {
-        __syncthreads();
-        put_k(kreg);
-        if (tid < 32) {
-            const int k = k0 + tid;
-            kvalid[tid] = (tag == nullptr || k >= nctx || k >= nkeys) ? 1 : (tag[(lo + k) % ring_slots] == (ep | (int64_t) (lo + k)) ? 1 : 0);
-        }
-        fetch(k0, vreg, vring, vblk);
-        __syncthreads();
-
-        // Stage 1: S = Q * K^T (32 x 32 over HD=128) via BF16 Tensor Cores (all 4 warps active!).
-        float sc0[4] = {0.f, 0.f, 0.f, 0.f};
-        float sc1[4] = {0.f, 0.f, 0.f, 0.f};
-        const int q0 = wq * 16;
-        const int kb0 = wk * 16;
-        if (!(variant & 1)) {
-#pragma unroll
-            for (int d = 0; d < HD; d += 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&Qs[(q0 + g) * AS16 + d + 2 * tig]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&Qs[(q0 + g + 8) * AS16 + d + 2 * tig]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&Qs[(q0 + g) * AS16 + d + 8 + 2 * tig]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&Qs[(q0 + g + 8) * AS16 + d + 8 + 2 * tig]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&kv_s.K[(kb0 + g) * AS16 + d + 2 * tig]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&kv_s.K[(kb0 + g) * AS16 + d + 8 + 2 * tig]);
-                df2_mma_bf16_m16n8k16(sc0, a0, a1, a2, a3, b0, b1);
-                const uint32_t b2 = *reinterpret_cast<const uint32_t*>(&kv_s.K[(kb0 + 8 + g) * AS16 + d + 2 * tig]);
-                const uint32_t b3 = *reinterpret_cast<const uint32_t*>(&kv_s.K[(kb0 + 8 + g) * AS16 + d + 8 + 2 * tig]);
-                df2_mma_bf16_m16n8k16(sc1, a0, a1, a2, a3, b2, b3);
-            }
-        }
-        auto store_sc = [&](int qi, int t, float val) {
-            const int k = k0 + t, row = qi >> 2;
-            bool ok = k < nkeys;
-            if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];
-            Sc[qi * 33 + t] = ok ? val : -INFINITY;
-        };
-        store_sc(q0 + g,     kb0 + 2 * tig,     sc0[0]);
-        store_sc(q0 + g,     kb0 + 2 * tig + 1, sc0[1]);
-        store_sc(q0 + g + 8, kb0 + 2 * tig,     sc0[2]);
-        store_sc(q0 + g + 8, kb0 + 2 * tig + 1, sc0[3]);
-        store_sc(q0 + g,     kb0 + 8 + 2 * tig,     sc1[0]);
-        store_sc(q0 + g,     kb0 + 8 + 2 * tig + 1, sc1[1]);
-        store_sc(q0 + g + 8, kb0 + 8 + 2 * tig,     sc1[2]);
-        store_sc(q0 + g + 8, kb0 + 8 + 2 * tig + 1, sc1[3]);
-        __syncthreads();
-
-        // Stage 2: Exact FP32 online softmax -> write Ps16[qi][t] as BF16.
-        {
-            const int qi = tid >> 2, sub = tid & 3;
-            float v[8], tmax = -INFINITY;
-#pragma unroll
-            for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
-            tmax = fmaxf(tmax, df2_xmov_f32<1>(tmax));
-            tmax = fmaxf(tmax, df2_xmov_f32<2>(tmax));
-            const float m_old = m_s[qi];
-            const float mn = fmaxf(m_old, tmax);
-            const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
-            float psum = 0.0f;
-            float pf[8];
-#pragma unroll
-            for (int u = 0; u < 8; ++u) {
-                const float p = v[u] == -INFINITY ? 0.0f : __expf(v[u] - mn);
-                pf[u] = p;
-                psum += p;
-            }
-            uint32_t* pdst = reinterpret_cast<uint32_t*>(&Ps16[qi * VS16 + sub * 8]);
-            pdst[0] = f2bf16x2(pf[0], pf[1]);
-            pdst[1] = f2bf16x2(pf[2], pf[3]);
-            pdst[2] = f2bf16x2(pf[4], pf[5]);
-            pdst[3] = f2bf16x2(pf[6], pf[7]);
-            psum += df2_xmov_f32<1>(psum);
-            psum += df2_xmov_f32<2>(psum);
-            if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
-        }
-        __syncthreads();
-
-        // Stage 3: Transpose-store V into kv_s.VT, prefetch next K, run O = O*corr + P * V via BF16 TC!
-        put_vt(vreg);
-        if (k0 + 32 < k_end) fetch(k0 + 32, kreg, kring, kblk);
-        __syncthreads();
-
-        const float cr0 = corr_s[q0 + g];
-        const float cr1 = corr_s[q0 + g + 8];
-#pragma unroll
-        for (int nd = 0; nd < 8; ++nd) {
-            O[nd][0] *= cr0; O[nd][1] *= cr0;
-            O[nd][2] *= cr1; O[nd][3] *= cr1;
-        }
-        if (!(variant & 2)) {
-            const int d_base = wk * 64;
-#pragma unroll
-            for (int t = 0; t < 32; t += 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&Ps16[(q0 + g) * VS16 + t + 2 * tig]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&Ps16[(q0 + g + 8) * VS16 + t + 2 * tig]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&Ps16[(q0 + g) * VS16 + t + 8 + 2 * tig]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&Ps16[(q0 + g + 8) * VS16 + t + 8 + 2 * tig]);
-#pragma unroll
-                for (int nd = 0; nd < 8; ++nd) {
-                    const int d_row = d_base + nd * 8 + g;
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&kv_s.VT[d_row * VS16 + t + 2 * tig]);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&kv_s.VT[d_row * VS16 + t + 8 + 2 * tig]);
-                    df2_mma_bf16_m16n8k16(O[nd], a0, a1, a2, a3, b0, b1);
-                }
-            }
-        }
-    }
-
-    __syncthreads();
-    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
-    const int q0 = wq * 16;
-    const int d_base = wk * 64;
-#pragma unroll
-    for (int nd = 0; nd < 8; ++nd) {
-        const int d_off = 2 + d_base + nd * 8 + 2 * tig;
-        *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g) * 130 + d_off) = make_float2(O[nd][0], O[nd][1]);
-        *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g + 8) * 130 + d_off) = make_float2(O[nd][2], O[nd][3]);
-    }
-#else
-    (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
-    (void) ring_slots; (void) window; (void) part; (void) variant; (void) tag; (void) epoch_ptr;
-#endif
-}
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
 
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int nh) {

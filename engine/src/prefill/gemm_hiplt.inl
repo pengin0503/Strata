@@ -1,12 +1,11 @@
 // src/prefill/gemm_hiplt.inl - Included by src/prefill/gemm.cu inside namespace strata::prefill.
-// Contains HIP range/widening helpers, hipBLASLt (cached descriptors/algos) & rocBLAS tuning states,
-// and Gemm lifecycle / initialization methods.
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) exclusive:
+// HIP range/widening helpers, hipBLASLt (O(1) cached descriptors/algos + reusable workspace)
+// & rocBLAS tuning states, and Gemm lifecycle / initialization methods.
 
 namespace {
-#if defined(__HIPCC__)
 // STRATA_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
-// weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
-// an output rocBLAS wrote as FP16 is Inf there, not saturated).  As the activation counter in kernels.cu.
+// weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16).
 __device__ int g_f16_range_on_g = 0;
 __device__ unsigned g_f16_range_max_g[2] = {0, 0};
 __device__ unsigned long long g_f16_range_over_g[2] = {0, 0};
@@ -16,18 +15,19 @@ __device__ __forceinline__ void f16_range_note_g(int k, float f) {
     if (bits > g_f16_range_max_g[k]) atomicMax(&g_f16_range_max_g[k], bits);
     if (a > 65504.0f || isnan(f)) atomicAdd(&g_f16_range_over_g[k], 1ull);
 }
+
 // Y's rows, written by an FP16-out GEMM as FP16 at the start of each FP32 row (ldc = 2 ldy halves), widened in place.
 // Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
 // registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
 // STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
 __device__ unsigned long long g_f16_nonfinite = 0;
-__global__ void __launch_bounds__(256) widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
+__global__ void __launch_bounds__(256, 2) widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
     const __half* h = reinterpret_cast<const __half*>(y);
     const int64_t nb = (n + blockDim.x - 1) / blockDim.x;
     for (int64_t b = nb - 1; b >= 0; --b) {
         const int64_t c = b * blockDim.x + threadIdx.x;
-        const float v = c < n ? __half2float(h[c]) : 0.0f;
+        const float v = c < n ? __half2float(__ldg(&h[c])) : 0.0f;
         if (count_nonfinite && c < n && !isfinite(v)) atomicAdd(&g_f16_nonfinite, 1ull);
         if (c < n && g_f16_range_on_g) f16_range_note_g(1, v);
         __syncthreads();
@@ -35,60 +35,91 @@ __global__ void __launch_bounds__(256) widen_rows_f16(float* __restrict__ Y, int
         __syncthreads();
     }
 }
-// BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
-__global__ void __launch_bounds__(256) bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
+
+__device__ __forceinline__ __half bf16_u16_to_f16_sat(uint16_t bits) {
+    const float f = __uint_as_float((uint32_t) bits << 16);
+    return __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));
+}
+
+// BF16 weight rows -> FP16, saturated. Vectorized 128-bit (8 x 16-bit) fast path on gfx1101 when range-check is off.
+__global__ void __launch_bounds__(256, 4) bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
+    const bool range_on = g_f16_range_on_g != 0;
+    if (!range_on && ((((uintptr_t) s | (uintptr_t) d) & 15u) == 0)) {
+        const int64_t n8 = n >> 3;
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(s);
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(d);
+        for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n8; i += (int64_t) gridDim.x * blockDim.x) {
+            const uint4 v = s4[i];
+            const uint16_t b[8] = {
+                (uint16_t) (v.x & 0xffffu), (uint16_t) (v.x >> 16),
+                (uint16_t) (v.y & 0xffffu), (uint16_t) (v.y >> 16),
+                (uint16_t) (v.z & 0xffffu), (uint16_t) (v.z >> 16),
+                (uint16_t) (v.w & 0xffffu), (uint16_t) (v.w >> 16),
+            };
+            uint16_t o[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) o[k] = __half_as_ushort(bf16_u16_to_f16_sat(b[k]));
+            d4[i] = make_uint4(
+                (uint32_t) o[0] | ((uint32_t) o[1] << 16),
+                (uint32_t) o[2] | ((uint32_t) o[3] << 16),
+                (uint32_t) o[4] | ((uint32_t) o[5] << 16),
+                (uint32_t) o[6] | ((uint32_t) o[7] << 16));
+        }
+        const int64_t tail = n8 << 3;
+        for (int64_t i = tail + blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+            d[i] = bf16_u16_to_f16_sat(s[i]);
+        }
+        return;
+    }
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float f = __uint_as_float((uint32_t) s[i] << 16);
-        if (g_f16_range_on_g) f16_range_note_g(0, f);
-        d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));   // as hf_sat: a NaN stays NaN
+        if (range_on) f16_range_note_g(0, f);
+        d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));
     }
 }
-#endif
 }  // namespace
 
 void gemm_set_f16_range(bool on) {
-#if defined(__HIPCC__)
     const int v = on ? 1 : 0;
-    if (cudaMemcpyToSymbol(g_f16_range_on_g, &v, sizeof v) != cudaSuccess) {
-        std::fprintf(stderr, "prefill gemm: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+    if (hipMemcpyToSymbol(HIP_SYMBOL(g_f16_range_on_g), &v, sizeof v) != hipSuccess) {
+        std::fprintf(stderr, "prefill gemm: setting the FP16 range check failed: %s\n", hipGetErrorString(hipGetLastError()));
         std::exit(1);
     }
-#else
-    (void) on;
-#endif
 }
+
 bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool reset) {
-#if defined(__HIPCC__)
-    unsigned bits[2] = {0, 0}; unsigned long long o[2] = {0, 0};
-    if (cudaMemcpyFromSymbol(bits, g_f16_range_max_g, sizeof bits) != cudaSuccess ||
-        cudaMemcpyFromSymbol(o, g_f16_range_over_g, sizeof o) != cudaSuccess) { cudaGetLastError(); return false; }
-    for (int k = 0; k < 2; ++k) { union { unsigned u; float f; } c; c.u = bits[k]; max_abs[k] = c.f; over[k] = o[k]; }
+    unsigned bits[2] = {0, 0};
+    unsigned long long o[2] = {0, 0};
+    if (hipMemcpyFromSymbol(bits, HIP_SYMBOL(g_f16_range_max_g), sizeof bits) != hipSuccess ||
+        hipMemcpyFromSymbol(o, HIP_SYMBOL(g_f16_range_over_g), sizeof o) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    for (int k = 0; k < 2; ++k) {
+        union { unsigned u; float f; } c;
+        c.u = bits[k];
+        max_abs[k] = c.f;
+        over[k] = o[k];
+    }
     if (reset) {
-        const unsigned z[2] = {0, 0}; const unsigned long long zz[2] = {0, 0};
-        cudaMemcpyToSymbol(g_f16_range_max_g, z, sizeof z); cudaMemcpyToSymbol(g_f16_range_over_g, zz, sizeof zz);
+        const unsigned z[2] = {0, 0};
+        const unsigned long long zz[2] = {0, 0};
+        (void) hipMemcpyToSymbol(HIP_SYMBOL(g_f16_range_max_g), z, sizeof z);
+        (void) hipMemcpyToSymbol(HIP_SYMBOL(g_f16_range_over_g), zz, sizeof zz);
     }
     return true;
-#else
-    (void) max_abs; (void) over; (void) reset;
-    return false;
-#endif
 }
 
 namespace {
 
 void ck(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d\n", what, (int) s);
+        std::fprintf(stderr, "prefill gemm: %s: hipBLAS status %d\n", what, (int) s);
         std::exit(1);
     }
 }
 
-// #247/#325: on Windows (seen on gfx1201), hipBLAS can return success with the correct BF16/FP16 product for some
-// shapes (hc up once T >= 96, the router) and still leave hipErrorInvalidValue set, which the next kernel's error
-// check turns into an exit. The multiply has finished, so that one stale error is cleared after a GEMM that succeeded;
-// any other error still stops the engine. Windows only: on Linux a stale hipErrorInvalidValue is a real error from
-// an earlier call and keeps being reported. A no-op everywhere else (CUDA compiles none of it).
-#if defined(__HIPCC__) && defined(_WIN32)
+#if defined(_WIN32)
 void absorb_hipblas_sticky(const char* what) {
     const hipError_t sticky = hipGetLastError();
     if (sticky == hipSuccess || sticky == hipErrorInvalidValue) return;
@@ -100,18 +131,17 @@ void absorb_hipblas_sticky(const char* what) {
 #define STRATA_ABSORB_HIPBLAS_STICKY(what) ((void) 0)
 #endif
 
-// A setup call whose failure the engine survives (the handle keeps its defaults), as before #240 - but said.
 void note(cublasStatus_t s, const char* what) {
-    if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what, (int) s);
+    if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: hipBLAS status %d (continuing)\n", what, (int) s);
 }
 
-#if defined(__HIPCC__)
 struct HipDevArchCache {
     std::atomic<int> state{0};   // 0 empty, 1 populating, 2 ready
     char arch_raw[256]{};
     char arch_base[256]{};
     int integrated = 0;
 };
+
 bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_out = nullptr,
                          size_t arch_raw_cap = 0, int* integrated_out = nullptr) {
     constexpr int kMaxDev = 64;
@@ -167,9 +197,8 @@ bool cached_hip_dev_arch(int device, std::string& arch_base_out, char* arch_raw_
     if (integrated_out) *integrated_out = slot.integrated;
     return true;
 }
-#endif
 
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
 inline bool hipblaslt_verbose() {
     static const bool on = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
     return on;
@@ -184,9 +213,25 @@ struct HipLtCallKey {
     int ldb;
     uint32_t beta_bits;
 
-    bool operator<(const HipLtCallKey& other) const {
-        return std::tie(type, n, k, ldy, ldb, t, beta_bits) <
-               std::tie(other.type, other.n, other.k, other.ldy, other.ldb, other.t, other.beta_bits);
+    bool operator==(const HipLtCallKey& o) const {
+        return type == o.type && t == o.t && n == o.n && k == o.k &&
+               ldy == o.ldy && ldb == o.ldb && beta_bits == o.beta_bits;
+    }
+};
+
+struct HipLtCallKeyHash {
+    size_t operator()(const HipLtCallKey& k) const noexcept {
+        uint64_t h = (uint64_t) static_cast<int>(k.type) * 0x9e3779b97f4a7c15ull;
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        };
+        mix((uint64_t) (uint32_t) k.t);
+        mix((uint64_t) (uint32_t) k.n);
+        mix((uint64_t) (uint32_t) k.k);
+        mix((uint64_t) (uint32_t) k.ldy);
+        mix((uint64_t) (uint32_t) k.ldb);
+        mix((uint64_t) k.beta_bits);
+        return (size_t) h;
     }
 };
 
@@ -258,14 +303,54 @@ struct HipLtCachedAlgo {
 };
 
 struct HipLtState {
+    // Cap reusable overflow workspace to 128 MiB on 16 GiB RX 7800 XT (and always <= UINT32_MAX per ROCm 10.2 hipBLASLt 1.5.0).
+    static constexpr size_t kMaxOwnedWorkspace = 128ull << 20;
+
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
+    void* owned_workspace = nullptr;
+    size_t owned_workspace_bytes = 0;
     strata::prefill::hipblaslt::TuningTable table;
-    std::map<HipLtCallKey, HipLtCachedAlgo> cache;
+    std::unordered_map<HipLtCallKey, HipLtCachedAlgo, HipLtCallKeyHash> cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
+
+    // Reuse pre-allocated external workspace when sufficient; otherwise grow and reuse owned_workspace
+    // once without per-call hipMalloc/hipFree overhead.
+    bool select_workspace(size_t need, hipStream_t stream, void*& out_ptr, size_t& out_bytes) {
+        if (need <= workspace_bytes) {
+            out_ptr = workspace;
+            out_bytes = workspace_bytes;
+            return true;
+        }
+        if (need <= owned_workspace_bytes && owned_workspace != nullptr) {
+            out_ptr = owned_workspace;
+            out_bytes = owned_workspace_bytes;
+            return true;
+        }
+        const size_t cap = std::min<size_t>(kMaxOwnedWorkspace, static_cast<size_t>(UINT32_MAX));
+        if (need > cap) return false;
+        // Round up to 4 MiB boundary to minimize reallocations across shapes.
+        const size_t want = std::min<size_t>(cap, (need + ((4ull << 20) - 1ull)) & ~((4ull << 20) - 1ull));
+        if (owned_workspace != nullptr) {
+            (void) hipStreamSynchronize(stream);
+            (void) hipFree(owned_workspace);
+            owned_workspace = nullptr;
+            owned_workspace_bytes = 0;
+        }
+        void* p = nullptr;
+        if (hipMalloc(&p, want) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+        owned_workspace = p;
+        owned_workspace_bytes = want;
+        out_ptr = owned_workspace;
+        out_bytes = owned_workspace_bytes;
+        return true;
+    }
 
     ~HipLtState() {
         if (hipblaslt_verbose()) {
@@ -279,13 +364,11 @@ struct HipLtState {
             }
         }
         cache.clear();
+        if (owned_workspace) { (void) hipFree(owned_workspace); owned_workspace = nullptr; owned_workspace_bytes = 0; }
         if (handle) hipblasLtDestroy(handle);
     }
 };
 
-// The engine package's own tuning folder (<engine folder>/tuning), for a start that did not come through the launcher (a hand-made
-// config, a CLI run): without a table the prompt GEMMs fall back to plain hipBLAS and a Strix Halo reads prompts at half speed
-// (340 against 690 tok/s, IQ3_S 4K).  The launcher sets STRATA_HIPBLASLT_TUNING itself; this is the same table found by the engine.
 std::string own_tuning_dir() {
 #if defined(_WIN32)
     char p[4096] = {};
@@ -311,9 +394,9 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     const char* path = env_lt_tuning.empty() ? nullptr : env_lt_tuning.c_str();
     bool from_package = false, table_forced = false;
     if (!path || !*path) {
-        static const int table_mode = [] {                           // 0 auto, 1 off, 2 on/forced (strata_control/hipblaslt_tuning.py)
+        static const int table_mode = [] {                           // 0 auto, 1 off, 2 on/forced
             const char* sw = std::getenv("STRATA_HIPBLASLT_TABLE");
-            std::string low = sw != nullptr ? sw : "";               // trimmed and lower case, as the launcher reads it
+            std::string low = sw != nullptr ? sw : "";
             while (!low.empty() && std::isspace((unsigned char) low.back())) low.pop_back();
             while (!low.empty() && std::isspace((unsigned char) low.front())) low.erase(low.begin());
             for (char& ch : low) ch = (char) std::tolower((unsigned char) ch);
@@ -325,15 +408,16 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
             if (word({"on", "1", "yes", "true", "force", "enable", "enabled"})) return 2;
             return 0;
         }();
-        if (table_mode == 1) return nullptr;                         // never the packaged table
-        table_forced = (table_mode == 2);                            // any card that has a table beside the engine
-        from_package = true;                                         // the file is found below, once the card and the version are known
+        if (table_mode == 1) return nullptr;
+        table_forced = (table_mode == 2);
+        from_package = true;
     }
 
     auto state = std::make_unique<HipLtState>();
     state->workspace = workspace;
     // ROCm 10.2.0 Known Issue: hipBLASLt 1.5.0 workspace sizes > UINT32_MAX trigger 32-bit internal overflow / UB.
     state->workspace_bytes = std::min<size_t>(workspace_bytes, static_cast<size_t>(UINT32_MAX));
+    state->cache.reserve(256);
     if (hipblasLtCreate(&state->handle) != HIPBLAS_STATUS_SUCCESS) {
         std::fprintf(stderr, "prefill gemm: hipBLASLt handle creation failed; using hipBLASEx\n");
         return nullptr;
@@ -369,9 +453,6 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 #endif
 
     if (from_package) {
-        // Unset or "auto": gfx11 matrix-core parts (RX 7000 discrete RDNA3 + Strix Halo / 780M / 890M gfx1150) take a matching
-        // packaged tuning table automatically unless STRATA_GFX11_DEFAULTS=0 (on RX 7900 XTX, 128K prompt +82%: 926 -> 1,687 tok/s);
-        // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
         static const bool off11_disabled = [] {
             const char* v = std::getenv("STRATA_GFX11_DEFAULTS");
             return v != nullptr && v[0] == '0';
@@ -506,13 +587,13 @@ HipLtCachedAlgo& resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipb
     return state.cache.emplace(key, std::move(resolved)).first->second;
 }
 
-// the hipBLASLt solution index the tuning table gives this call (-1: none / unsupported)
 int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::InputType type, int64_t t, int64_t n, int64_t k,
                            int64_t ldy, float beta) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n) return -1;
     const HipLtCachedAlgo& resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, (int) k);
-    if (!resolved.supported || resolved.workspace_bytes > state->workspace_bytes) return -1;
+    const size_t avail = std::max(state->workspace_bytes, std::max(state->owned_workspace_bytes, HipLtState::kMaxOwnedWorkspace));
+    if (!resolved.supported || resolved.workspace_bytes > avail) return -1;
     auto algo = resolved.algo;
     return hipblaslt_ext::getIndexFromAlgo(algo);
 }
@@ -531,7 +612,9 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
         state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
         return false;
     }
-    if (resolved.workspace_bytes > state->workspace_bytes) {
+    void* active_ws = nullptr;
+    size_t active_ws_bytes = 0;
+    if (!state->select_workspace(resolved.workspace_bytes, (hipStream_t) stream, active_ws, active_ws_bytes)) {
         ++state->fallbacks;
         state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
         if (hipblaslt_verbose()) {
@@ -544,7 +627,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     const float alpha = 1.0f;
     const hipblasStatus_t status = hipblasLtMatmul(state->handle, resolved.desc.op, &alpha, w, resolved.desc.a, x,
                                                    resolved.desc.b, &beta, y, resolved.desc.c, y, resolved.desc.c,
-                                                   &resolved.algo, state->workspace, state->workspace_bytes,
+                                                   &resolved.algo, active_ws, active_ws_bytes,
                                                    (hipStream_t) stream);
     if (status == HIPBLAS_STATUS_SUCCESS) {
         ++state->lt_launches;
@@ -566,20 +649,32 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 }
 #endif
 
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(STRATA_ROCBLAS_AVAILABLE)
 inline bool rocblas_verbose() {
     static const bool on = std::getenv("STRATA_ROCBLAS_VERBOSE") != nullptr;
     return on;
 }
 
-// The rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING: a table file, or a directory holding
-// <arch>-rocblas-<version>.txt for this card and rocBLAS build; src/prefill/rocblas_tuning.hpp).  rocBLAS's own
-// pick for some shapes is up to 6x slower than the best kernel it holds for them (gfx1030: tools/hip/tune_rocblas.cpp).
+struct RocBlasKey {
+    int t, n, k, ldy;
+    bool operator==(const RocBlasKey& o) const { return t == o.t && n == o.n && k == o.k && ldy == o.ldy; }
+};
+
+struct RocBlasKeyHash {
+    size_t operator()(const RocBlasKey& k) const noexcept {
+        uint64_t h = (uint64_t) (uint32_t) k.t * 0x9e3779b97f4a7c15ull;
+        h ^= (uint64_t) (uint32_t) k.n + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (uint64_t) (uint32_t) k.k + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= (uint64_t) (uint32_t) k.ldy + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return (size_t) h;
+    }
+};
+
 struct RocBlasState {
     rocblas_handle handle = nullptr;
     strata::prefill::rocblas_tuning::Table table;
     struct Pick { bool tuned = false; int solution = 0; int refusals = 0; };
-    std::map<std::tuple<int, int, int, int>, Pick> cache;   // (T, N, K, ldy) -> the solution to run, or the default
+    std::unordered_map<RocBlasKey, Pick, RocBlasKeyHash> cache;
     uint64_t tuned_launches = 0;
     uint64_t fallbacks = 0;
 
@@ -592,7 +687,7 @@ struct RocBlasState {
     }
 };
 
-std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
+std::unique_ptr<RocBlasState> create_rocblas_state(void* stream, void* workspace = nullptr, size_t ws_bytes = 0) {
     static const std::string env_rb_tuning = [] {
         const char* v = std::getenv("STRATA_ROCBLAS_TUNING");
         return v ? std::string(v) : std::string();
@@ -600,6 +695,7 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
     if (env_rb_tuning.empty()) return nullptr;
     const char* path = env_rb_tuning.c_str();
     auto state = std::make_unique<RocBlasState>();
+    state->cache.reserve(128);
     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
         return nullptr;
@@ -619,12 +715,10 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
     std::filesystem::path file(path);
     std::error_code ec;
     if (std::filesystem::is_directory(file, ec)) {
-        // the table of this card and this rocBLAS build (its version string, trailing dots dropped)
         std::string tag(version);
         while (!tag.empty() && tag.back() == '.') tag.pop_back();
         file /= arch + "-rocblas-" + tag + ".txt";
     }
-    // The community-made tables (strata/core/amd_community.hpp) load only with STRATA_AMD_COMMUNITY_TUNING on (the default).
     if (!strata::amd_community::rocblas_table_allowed(arch, version)) {
         std::fprintf(stderr, "prefill gemm: the rocBLAS table for %s / %s is community-made and STRATA_AMD_COMMUNITY_TUNING=0; "
                              "rocBLAS's default kernels run\n", arch.c_str(), version);
@@ -636,18 +730,26 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
                      file.string().c_str());
         return nullptr;
     }
-    // rocBLAS loads its kernel library on the first product through a handle; a solution-index call before that
-    // fails (rocblas_status_internal_error) although the index is valid.  One tiny default product opens it.
+    // Warm up rocBLAS kernel library on the handle; reuse pre-allocated workspace to avoid hipMalloc/hipFree + sync.
     {
+        constexpr size_t kTinyBytes = 4 * 64 * 64 * 2;
         uint16_t* tiny = nullptr;
-        if (hipMalloc(&tiny, 4 * 64 * 64 * 2) == hipSuccess) {
+        bool own_tiny = false;
+        if (workspace != nullptr && ws_bytes >= kTinyBytes) {
+            tiny = static_cast<uint16_t*>(workspace);
+        } else if (hipMalloc(&tiny, kTinyBytes) == hipSuccess) {
+            own_tiny = true;
+        }
+        if (tiny != nullptr) {
             const float one = 1.0f, zero = 0.0f;
             (void) rocblas_gemm_ex(state->handle, rocblas_operation_transpose, rocblas_operation_none, 64, 64, 64, &one,
                                    tiny, rocblas_datatype_f16_r, 64, tiny + 64 * 64, rocblas_datatype_f16_r, 64, &zero,
                                    tiny + 2 * 64 * 64, rocblas_datatype_f16_r, 128, tiny + 2 * 64 * 64,
                                    rocblas_datatype_f16_r, 128, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
-            (void) hipStreamSynchronize((hipStream_t) stream);
-            (void) hipFree(tiny);
+            if (own_tiny) {
+                (void) hipStreamSynchronize((hipStream_t) stream);
+                (void) hipFree(tiny);
+            }
         }
     }
     size_t tuned_rows = 0;
@@ -657,13 +759,11 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
     return state;
 }
 
-// Gemm::f16_inplace's product through the table's solution for its shape.  False when the shape has no row, or the
-// launch was refused (then the default kernel runs, and for that shape from now on).
 bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N,
                       int64_t K, int64_t ldy) {
     auto* state = static_cast<RocBlasState*>(opaque_state);
     if (!state || T <= 0 || N <= 0 || K <= 0 || T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX / 2) return false;
-    const auto key = std::make_tuple((int) T, (int) N, (int) K, (int) ldy);
+    const RocBlasKey key{(int) T, (int) N, (int) K, (int) ldy};
     auto it = state->cache.find(key);
     if (it == state->cache.end()) {
         RocBlasState::Pick pick;
@@ -692,9 +792,6 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
         ++state->tuned_launches;
         return true;
     }
-    // A refusal writes nothing (the default kernel runs now).  The first one can be rocBLAS still setting up for the
-    // kernel (its device workspace: seen as invalid_value once, success after); a solution refused three times is
-    // dropped for this shape.
     ++state->fallbacks;
     if (++it->second.refusals >= 3) {
         std::fprintf(stderr, "prefill gemm: rocBLAS solution %d refused (status %d) for T=%lld N=%lld K=%lld ldy=%lld "
@@ -713,15 +810,11 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 }  // namespace
 
 bool prompt_f16() {
-#if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
     static std::atomic<int8_t> cached[kMaxDev] = {};   // 0 unknown, 1 off, 2 on
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
     if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
-    // (#835) STRATA_HIP_PROMPT_F16=1 turns it on.  It changes the prompt path's numbers (an FP16 rounding of each 16-bit GEMM's output), so a card
-    // gets it unasked only where it was measured: the Radeon 780M (gfx1103, integrated, Linux) and the discrete RX 6000 cards (gfx1030 / 1031 / 1032, #5151;
-    // strata::core::prompt_f16_resolve), where =0 is the way back.
     struct CachedEnv { bool set; std::string val; };
     static const CachedEnv env_pf16 = [] {
         const char* v = std::getenv("STRATA_HIP_PROMPT_F16");
@@ -744,73 +837,60 @@ bool prompt_f16() {
     else if (on && std::strncmp(arch_raw, "gfx103", 6) == 0)
         std::fprintf(stderr, "strata prefill: HIP device %d %s - the prompt's 16-bit GEMMs run FP16 in and out by default here (rocBLAS is tuned for that on "
                              "gfx103x; STRATA_HIP_PROMPT_F16=0 keeps the old route)%s", dev, arch_raw, "\n");
-    // (#5151: the start-up tip that asked gfx103x owners to set STRATA_HIP_PROMPT_F16=1 is gone: users never set variables.  On a discrete RX 6000 card the
-    // FP16 route is the default now (prompt_f16_resolve): against the exact FP32 products it is no further from exact than the old route and 11-14 % faster.)
     cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
     return on;
-#else
-    return false;
-#endif
 }
 
-// A padded X (ldx > K) no kernel took: its rows copied to a contiguous FP16 buffer of stride K.  Grown, never shrunk
-// (one buffer per Gemm; a padded X only arrives from STRATA_PF_PAD's producers).  One 2-D copy: the same values, and
-// the ordinary paths below then read them exactly as if the producer had written them unpadded.
 const uint16_t* Gemm::unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx) {
     if (X == nullptr || T <= 0 || K <= 0 || ldx <= K) return nullptr;
     const int64_t need = T * K;
     if (need > unpadded_x_elems_) {
-        if (unpadded_x_ != nullptr) { cudaFree(unpadded_x_); unpadded_x_ = nullptr; unpadded_x_elems_ = 0; }
+        if (unpadded_x_ != nullptr) {
+            (void) hipStreamSynchronize((hipStream_t) stream_);
+            (void) hipFree(unpadded_x_);
+            unpadded_x_ = nullptr;
+            unpadded_x_elems_ = 0;
+        }
         void* p = nullptr;
-        if (cudaMalloc(&p, (size_t) need * sizeof(uint16_t)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        if (hipMalloc(&p, (size_t) need * sizeof(uint16_t)) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
         unpadded_x_ = (uint16_t*) p;
         unpadded_x_elems_ = need;
     }
-    if (cudaMemcpy2DAsync(unpadded_x_, (size_t) K * sizeof(uint16_t), X, (size_t) ldx * sizeof(uint16_t),
-                          (size_t) K * sizeof(uint16_t), (size_t) T, cudaMemcpyDeviceToDevice,
-                          (cudaStream_t) stream_) != cudaSuccess) {
-        cudaGetLastError();
+    if (hipMemcpy2DAsync(unpadded_x_, (size_t) K * sizeof(uint16_t), X, (size_t) ldx * sizeof(uint16_t),
+                         (size_t) K * sizeof(uint16_t), (size_t) T, hipMemcpyDeviceToDevice,
+                         (hipStream_t) stream_) != hipSuccess) {
+        (void) hipGetLastError();
         return nullptr;
     }
     return unpadded_x_;
 }
 
-bool gemm_dequant_side() {
-#if defined(__HIPCC__)
-    return false;
-#else
-    static const bool on = [] { const char* v = std::getenv("STRATA_DEQUANT_SIDE"); return v && v[0] == '1'; }();
-    return on;
-#endif
-}
+bool gemm_dequant_side() { return false; }
 
 Gemm::~Gemm() {
-    for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
+    for (W16Entry& e : w16_) if (e.d) (void) hipFree(e.d);
     for (void* e : side_ready_)
-        if (e) (void) cudaEventDestroy((cudaEvent_t) e);
+        if (e) (void) hipEventDestroy((hipEvent_t) e);
     for (void* e : side_free_)
-        if (e) (void) cudaEventDestroy((cudaEvent_t) e);
-    if (side_stream_) (void) cudaStreamDestroy((cudaStream_t) side_stream_);
-#if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
+        if (e) (void) hipEventDestroy((hipEvent_t) e);
+    if (side_stream_) (void) hipStreamDestroy((hipStream_t) side_stream_);
+#if defined(STRATA_PREFILL_MMQ)
     delete static_cast<strata::prefill::mmq::Context*>(mmq_ctx_);
-    if (mmq_buf_) cudaFree(mmq_buf_);
+    if (mmq_buf_) (void) hipFree(mmq_buf_);
 #endif
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
     delete static_cast<HipLtState*>(hipblaslt_state_);
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+#if defined(STRATA_ROCBLAS_AVAILABLE)
     delete static_cast<RocBlasState*>(rocblas_state_);
 #endif
-#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
-#endif
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
-    if (tc_w_) cudaFree(tc_w_);
-    if (tc_x_) cudaFree(tc_x_);
-    if (unpadded_x_) cudaFree(unpadded_x_);
+    if (tc_w_) (void) hipFree(tc_w_);
+    if (tc_x_) (void) hipFree(tc_x_);
+    if (unpadded_x_) (void) hipFree(unpadded_x_);
     if (!external_) {
-        if (scratch_) cudaFree(scratch_);
-        if (workspace_) cudaFree(workspace_);
+        if (scratch_) (void) hipFree(scratch_);
+        if (workspace_) (void) hipFree(workspace_);
     }
 }
 
@@ -818,24 +898,24 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
                          std::string& err) {
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
-        err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
+        err = "prefill gemm: hipblasCreate: hipBLAS status " + std::to_string((int) s);
         return false;
     }
     handle_ = h;
     stream_ = stream;
     external_ = true;
-    note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
+    note(cublasSetStream(h, (cudaStream_t) stream), "hipblasSetStream");
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-    note(cublasSetWorkspace(h, workspace_, ws_bytes), "cublasSetWorkspace");
-    note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
+    note(cublasSetWorkspace(h, workspace_, ws_bytes), "hipblasSetWorkspace");
+    note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "hipblasSetMathMode");
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws_bytes).release();
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
-    rocblas_state_ = create_rocblas_state(stream).release();
+#if defined(STRATA_ROCBLAS_AVAILABLE)
+    rocblas_state_ = create_rocblas_state(stream, workspace_, ws_bytes).release();
 #endif
     return true;
 }
@@ -846,16 +926,11 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
         state->workspace = workspace_;
-        state->workspace_bytes = ws_bytes;
-    }
-#endif
-#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if (mxfp8_state_) {
-        static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->rebind_ws(workspace_, ws_bytes);
+        state->workspace_bytes = std::min<size_t>(ws_bytes, static_cast<size_t>(UINT32_MAX));
     }
 #endif
 }
@@ -864,19 +939,19 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
     side_scratch_ = scratch2;
     side_cur_ = 0;
     if (scratch2 == nullptr) return true;
-    if (side_stream_ == nullptr) {   // once: the stream and the four events outlive every rebind
-        cudaStream_t s = nullptr;
-        if (const cudaError_t e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking); e != cudaSuccess) {
-            err = std::string("prefill gemm: dequant side stream: ") + cudaGetErrorString(e);
+    if (side_stream_ == nullptr) {
+        hipStream_t s = nullptr;
+        if (const hipError_t e = hipStreamCreateWithFlags(&s, hipStreamNonBlocking); e != hipSuccess) {
+            err = std::string("prefill gemm: dequant side stream: ") + hipGetErrorString(e);
             side_scratch_ = nullptr;
             return false;
         }
         side_stream_ = s;
         for (int i = 0; i < 2; ++i) {
-            cudaEvent_t r = nullptr, f = nullptr;
-            const bool made = cudaEventCreateWithFlags(&r, cudaEventDisableTiming) == cudaSuccess &&
-                              cudaEventCreateWithFlags(&f, cudaEventDisableTiming) == cudaSuccess;
-            side_ready_[i] = r;   // kept even on a failure: the destructor frees what was made
+            hipEvent_t r = nullptr, f = nullptr;
+            const bool made = hipEventCreateWithFlags(&r, hipEventDisableTiming) == hipSuccess &&
+                              hipEventCreateWithFlags(&f, hipEventDisableTiming) == hipSuccess;
+            side_ready_[i] = r;
             side_free_[i] = f;
             if (!made) {
                 err = "prefill gemm: dequant side events";
@@ -885,42 +960,38 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
             }
         }
     }
-    // both scratches are free once what the compute stream holds now is done (a rebind follows a stream sync, so
-    // this is belt and braces; a wait on an event never recorded would pass anyway)
     for (int i = 0; i < 2; ++i)
-        (void) cudaEventRecord((cudaEvent_t) side_free_[i], (cudaStream_t) stream_);
+        (void) hipEventRecord((hipEvent_t) side_free_[i], (hipStream_t) stream_);
     return true;
 }
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
-    // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
-        err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
+        err = "prefill gemm: hipblasCreate: hipBLAS status " + std::to_string((int) s);
         return false;
     }
     handle_ = h;
     stream_ = stream;
-    note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
-    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
+    note(cublasSetStream(h, (cudaStream_t) stream), "hipblasSetStream");
     const size_t ws = 32u << 20;
-    if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
-        err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);
+    if (const hipError_t e = hipMalloc(&workspace_, ws); e != hipSuccess) {
+        err = std::string("prefill gemm: workspace of 32 MiB: ") + hipGetErrorString(e);
         return false;
     }
     ws_bytes_ = ws;
-    note(cublasSetWorkspace(h, workspace_, ws), "cublasSetWorkspace");
-    note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
-#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    note(cublasSetWorkspace(h, workspace_, ws), "hipblasSetWorkspace");
+    note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "hipblasSetMathMode");
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
 #endif
-#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
-    rocblas_state_ = create_rocblas_state(stream).release();
+#if defined(STRATA_ROCBLAS_AVAILABLE)
+    rocblas_state_ = create_rocblas_state(stream, workspace_, ws).release();
 #endif
     if (scratch_elems > 0) {
-        if (const cudaError_t e = cudaMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != cudaSuccess) {
+        if (const hipError_t e = hipMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != hipSuccess) {
             err = "prefill gemm: dequant scratch of " + std::to_string(scratch_elems * 2 >> 20) + " MiB: " +
-                  cudaGetErrorString(e);
+                  hipGetErrorString(e);
             return false;
         }
     }

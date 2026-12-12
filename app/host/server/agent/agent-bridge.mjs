@@ -202,9 +202,13 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const isAttached = () => subscribers.size > 0;
     let hideDeltas = !!researchTopic;
     if (signal && !adopt) {
-      const onInitialAbort = () => { subscribers.delete(onFrame); };
+      const removeInitial = () => {
+        signal.removeEventListener('abort', onInitialAbort);
+        subscriberCleanups.delete(removeInitial);
+      };
+      const onInitialAbort = () => { subscribers.delete(onFrame); subscriberCleanups.delete(removeInitial); };
       signal.addEventListener('abort', onInitialAbort, { once: true });
-      subscriberCleanups.add(() => signal.removeEventListener('abort', onInitialAbort));
+      subscriberCleanups.add(removeInitial);
     }
     const cleanupSubscribers = () => {
       for (const fn of subscriberCleanups) { try { fn(); } catch { /* ignore */ } }
@@ -227,7 +231,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const skills = new SkillsUsed({ emit: raw, info: skillInfoFrom(skillsDir()) });
     const emit = frame => {
       if (frame.type === 'reasoning' && frame.text && written.reasoning.length < 2_000_000) written.reasoning += frame.text;
-      if (frame.type === 'delta' && !frame.own) { written.all += frame.text; written.step += frame.text; if (guard) trip(guard.text(frame.text)); if (hideDeltas) return; }
+      if (frame.type === 'delta' && !frame.own) { if (written.all.length < 4_000_000) written.all += frame.text; if (written.step.length < 2_000_000) written.step += frame.text; if (guard) trip(guard.text(frame.text)); if (hideDeltas) return; }
       if (frame.own) { const { own, ...rest } = frame; frame = rest; }
       if (frame.type === 'delta' && frame.text) groups.text();
       if (frame.type === 'agent-tool' && frame.tool) {
@@ -349,6 +353,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       entry.message.at = new Date().toISOString();
       progress.newInstruction();
       turn.followUps.push(entry.message);
+      if (turn.followUps.length > 200) turn.followUps.splice(0, turn.followUps.length - 200);
       emit({ type: 'agent-follow-up', message: entry.message });
     }
     if (adopt) { log(`agent · ${chatId}: the agent started a turn by itself (a background job finished); following it as ${requestId}`); onWake(chatId, requestId); }
@@ -385,9 +390,13 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       if (!alive || again?.aborted) return;
       subscribers.add(onFrame);
       if (again) {
-        const onAgainAbort = () => { subscribers.delete(onFrame); };
+        const removeAgain = () => {
+          again.removeEventListener('abort', onAgainAbort);
+          subscriberCleanups.delete(removeAgain);
+        };
+        const onAgainAbort = () => { subscribers.delete(onFrame); subscriberCleanups.delete(removeAgain); };
         again.addEventListener('abort', onAgainAbort, { once: true });
-        subscriberCleanups.add(() => again.removeEventListener('abort', onAgainAbort));
+        subscriberCleanups.add(removeAgain);
       }
     };
 
@@ -504,7 +513,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
           for (const record of item.records ?? []) {
             if (record.type === 'event' && record.event.type === 'subagent/catalog') {
               const entry = record.event.data;
-              knownChildren.set(entry.childId, entry);
+              if (entry?.childId) {
+                knownChildren.set(entry.childId, entry);
+                if (knownChildren.size > 200) knownChildren.delete(knownChildren.keys().next().value);
+              }
             }
           }
           if (turn.lastSeq < 0) turn.lastSeq = item.cursor;

@@ -362,7 +362,11 @@ __device__ __forceinline__ float2 tqp_pair(uint32_t s) {
     const uint32_t* lut = (const uint32_t*) tq_lut_f16;
     const uint32_t x = (s & TQ_STATE_MASK) * 0x9e3779b1u;
     const uint32_t pa = lut[x >> 21];
+#if defined(__HIP_PLATFORM_AMD__)
+    return __half22float2(__builtin_bit_cast(__half2, pa));
+#else
     return make_float2(tq_h2f(pa & 0xFFFFu), tq_h2f(pa >> 16));
+#endif
 }
 // one 256-value call = two 128-blocks; thread tid decodes block tid/16, lane (tid>>1)&7, steps
 // 8*l + 4*half .. +3 (8 values, 2 per step)
@@ -419,16 +423,27 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
 }
 
 __device__ __forceinline__ void iq_syncwarp() {
-#if defined(__HIPCC__) && defined(HIP_DISABLE_WARP_SYNC_BUILTINS)
+#if defined(__HIP_PLATFORM_AMD__)
     __builtin_amdgcn_wave_barrier();
 #else
     __syncwarp();
 #endif
 }
 
+__device__ __forceinline__ void iq_lds_barrier() {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 // flat: superblock i -> y + 256 i
 template<typename dst_t>
-__global__ void __launch_bounds__(32) dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y,
+__global__ void __launch_bounds__(32, 16) dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y,
                                     const float* __restrict__ scale) {
     const int64_t i = blockIdx.x;
     dq_dispatch<dst_t>(ty, vx, i, y + i * QK_K, threadIdx.x);
@@ -442,7 +457,7 @@ __global__ void __launch_bounds__(32) dequant_flat_kernel(int ty, const void* __
     }
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
-__global__ void __launch_bounds__(32) dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
+__global__ void __launch_bounds__(32, 16) dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
                                   __half* __restrict__ y, const float* __restrict__ tail) {
     const int64_t i = blockIdx.x;
     const int parity = blockIdx.y;
@@ -670,10 +685,16 @@ template<bool NT> struct S26Split<21, NT> {   // IQ3_S: Split<21>::load with the
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
                                             iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+#if defined(__HIP_PLATFORM_AMD__)
+            const uint32_t s8 = signs_packed_8[l0 / 2];
+            r.g[l0 + 0] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
+            r.g[l0 + 1] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
+#else
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         r.ls = 1 + 2 * ((ld8i<NT>(bq3->scales + iqs / 4) >> ((iqs << 1) & 0x04)) & 0x0F);
         r.dw = ldhalf<NT>(&bq3->d);
@@ -711,10 +732,16 @@ struct S26IQ3S {   // Split<21>::load with the grid from `grid` (LT) or iq3s_gri
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int i0 = qs[l0 + 0] | ((qh << (8 - l0)) & 0x100), i1 = qs[l0 + 1] | ((qh << (7 - l0)) & 0x100);
             const int2 grid_pos = LT ? make_int2(grid[i0], grid[i1]) : make_int2(iq3s_grid[i0], iq3s_grid[i1]);
+#if defined(__HIP_PLATFORM_AMD__)
+            const uint32_t s8 = signs_packed_8[l0 / 2];
+            r.g[l0 + 0] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
+            r.g[l0 + 1] = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
+#else
             const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
             r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
             r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
         r.dw = __half2float(bq3->d);
@@ -732,7 +759,7 @@ template<int I, int NI, int RPW> struct S26Bal {
 };
 
 template<bool LT, bool LX, int RPW, bool SL = false, bool TS = false>
-__global__ void __launch_bounds__(256) s26_gu_l_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 2) s26_gu_l_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                        const int32_t* __restrict__ grp_start,
                                                        const int32_t* __restrict__ n_groups,
                                                        const int32_t* __restrict__ ent_tok,
@@ -766,7 +793,7 @@ __global__ void __launch_bounds__(256) s26_gu_l_kernel(const unsigned long long*
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
-            __syncthreads();   // the previous chunk is done with s_x
+            if (e > e0) iq_lds_barrier();   // the previous chunk is done with s_x
             for (int i = threadIdx.x; i < n * xb; i += 256) {
                 const int c = i / xb, j = i - c * xb;
                 memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
@@ -778,7 +805,8 @@ __global__ void __launch_bounds__(256) s26_gu_l_kernel(const unsigned long long*
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
         }
-        if constexpr (LT || LX) __syncthreads();   // s_grid / s_x ready
+        if constexpr (LX) iq_lds_barrier();   // s_grid / s_x ready
+        else if constexpr (LT) { if (e == e0) iq_lds_barrier(); }
         if (!live) continue;
         float s[RPW][GRP_NC];
 #pragma unroll
@@ -827,7 +855,7 @@ __global__ void __launch_bounds__(256) s26_gu_l_kernel(const unsigned long long*
 constexpr int S26_HMAX = 640 / 32;    // q8_1 blocks of one SwiGLU row (n_ff 640)
 
 template<bool LX, int RPW, bool SL = false, bool TS = false, int BAL = 0>
-__global__ void __launch_bounds__(256) s26_down_l_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, 2) s26_down_l_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                          const int32_t* __restrict__ grp_start,
                                                          const int32_t* __restrict__ n_groups,
                                                          const int32_t* __restrict__ ent_dst,
@@ -850,12 +878,12 @@ __global__ void __launch_bounds__(256) s26_down_l_kernel(const unsigned long lon
         const block_q8_1* hbase = hq;
         int off[GRP_NC];
         if constexpr (LX) {
-            __syncthreads();
+            if (e > e0) iq_lds_barrier();
             for (int i = threadIdx.x; i < n * hb; i += 256) {
                 const int c = i / hb, j = i - c * hb;
                 memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
             }
-            __syncthreads();
+            iq_lds_barrier();
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
             hbase = s_h;
@@ -938,7 +966,7 @@ __global__ void __launch_bounds__(256) s26_down_l_kernel(const unsigned long lon
 
 // S26: swiglu_entries_kernel + quantize_q8_1_kernel in one launch (the same h expression, then the same block quantizer,
 // contraction off so the product cannot fuse into the first sum); h is still written (it is the scratch the old pair used)
-__global__ void __launch_bounds__(256) s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
+__global__ void __launch_bounds__(256, 4) s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                        block_q8_1* __restrict__ y, long long n) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)

@@ -12,6 +12,11 @@ namespace dk = strata::ling32::gpu::dev;
 #else
 #define Q4_LDCG(p) __ldcg(p)
 #endif
+#if defined(STRATA_HIP_LDS_BARRIER)
+#define Q4_MOE_LDS_BARRIER() STRATA_HIP_LDS_BARRIER()
+#else
+#define Q4_MOE_LDS_BARRIER() __syncthreads()
+#endif
 constexpr unsigned kFull = 0xFFFFFFFFu;
 #ifndef Q4_RB
 #define Q4_RB 2
@@ -112,7 +117,7 @@ template <int C>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
     if constexpr (C == 7) {
         for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
-        __syncthreads();
+        Q4_MOE_LDS_BARRIER();
     } else if constexpr (C == 1) {
         for (int b = tid; b < 256; b += nt) {
             uint32_t lo = 0, hi = 0;
@@ -128,7 +133,7 @@ __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, i
             s_tab[2 * b] = lo;
             s_tab[2 * b + 1] = hi;
         }
-        __syncthreads();
+        Q4_MOE_LDS_BARRIER();
     }
 }
 
@@ -247,7 +252,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 // ---------------------------------------------------------------------------------------------------------------------------------------------- per-pair gate/up and down
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
 template <bool DN, bool Q8>
-__global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
+__global__ void __launch_bounds__(128, 4) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
                                               const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -280,19 +285,25 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
 
 // pair p: a = swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> Q8_1 (or float).  grid P, block (I / 128) * 32
 template <bool Q8>
-__global__ void __launch_bounds__(1024) k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
+__global__ void __launch_bounds__(1024, 1) k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
                       void* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs) {
     const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
     if (!slab) return;
     const __half* sxd = reinterpret_cast<const __half*>(slab);
     const float* g = gu + static_cast<size_t>(p) * 2 * I;
-    float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = b * 128 + lane * 4 + i;
-        v[i] = q4_swiglu(g[e], g[I + e], lim, post_silu) / __half2float(sxd[e]);
-    }
+    const int e0 = b * 128 + lane * 4;
+    const float4 ga = *reinterpret_cast<const float4*>(g + e0);
+    const float4 gb = *reinterpret_cast<const float4*>(g + I + e0);
+    const __half2* sxd2 = reinterpret_cast<const __half2*>(sxd + e0);
+    const float2 s0 = __half22float2(sxd2[0]);
+    const float2 s1 = __half22float2(sxd2[1]);
+    float v[4] = {
+        q4_swiglu(ga.x, gb.x, lim, post_silu) / s0.x,
+        q4_swiglu(ga.y, gb.y, lim, post_silu) / s0.y,
+        q4_swiglu(ga.z, gb.z, lim, post_silu) / s1.x,
+        q4_swiglu(ga.w, gb.w, lim, post_silu) / s1.y,
+    };
     dk::fwht128_warp(v, lane);
     if (Q8) dk::q8_store_warp(v, lane, static_cast<Q8Blk*>(out) + (static_cast<size_t>(p) * (I / 64) + b * 2));
     else *reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<size_t>(p) * I + b * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
@@ -309,14 +320,14 @@ __device__ __forceinline__ void ensure_tab(int& kind, uint32_t* s_tab, const uin
     constexpr int want = (C == 1) ? 1 : (C == 7) ? 7 : 0;
     if constexpr (want != 0) {
         if (kind != want) {
-            __syncthreads();   // nobody may still read the old table
+            Q4_MOE_LDS_BARRIER();   // nobody may still read the old table
             fill_tab<C>(s_tab, e8p, tid, nt);
             kind = want;
         }
     }
 }
 
-__global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int D, int I,
+__global__ void __launch_bounds__(256, 2) k_fused(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int D, int I,
                                                const float* __restrict__ act_in, float lim, int post_silu, float* gu, float* __restrict__ ye, int* ctr, const uint8_t* const* __restrict__ slab_ptrs,
                                                const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) float act_s[1024];
@@ -422,14 +433,14 @@ __global__ void __launch_bounds__(256) k_fused(const uint8_t* __restrict__ sec4,
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- grouped by expert
 // one block: sort the pairs by expert (counting sort), list the tiles of up to kGNT pairs
-__global__ void __launch_bounds__(1024) k_route(const int* __restrict__ idx, int P, int E, int* perm, int* tile_e, int* tile_j, int* exp_start, int* exp_cnt, int* ntiles, int tn) {
+__global__ void __launch_bounds__(1024, 1) k_route(const int* __restrict__ idx, int P, int E, int* perm, int* tile_e, int* tile_j, int* exp_start, int* exp_cnt, int* ntiles, int tn) {
     extern __shared__ int sm[];   // cnt[E], cur[E]
     int* cnt = sm;
     int* cur = sm + E;
     for (int e = threadIdx.x; e < 2 * E; e += blockDim.x) sm[e] = 0;
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     for (int p = threadIdx.x; p < P; p += blockDim.x) atomicAdd(&cnt[idx[p]], 1);
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     if (threadIdx.x == 0) {
         int run = 0, nt = 0;
         for (int e = 0; e < E; ++e) {
@@ -453,7 +464,7 @@ __global__ void __launch_bounds__(1024) k_route(const int* __restrict__ idx, int
 
 // grid (row blocks, max_tiles), block 128 = 4 warps x kGRB rows.  DN = false: gu[pp][r] = W_gu(r) . x[pp / top_k]; DN = true: ye[pp][r] = W_dn(r) . act[pp]
 template <bool DN>
-__global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
+__global__ void __launch_bounds__(128, 2) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const float* __restrict__ act,
                                                  float* __restrict__ out, const uint32_t* __restrict__ e8p) {
@@ -541,7 +552,7 @@ constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
 
 // x [n_groups * 64] floats -> hi / lo / mid fp16 [n_groups * 64] and isc [n_groups] (the inverse of the group's power-of-two scale).  One warp per 64-group.
 template <int MODE>
-__global__ void __launch_bounds__(256) k_split_act(const float* __restrict__ x, size_t n_groups, __half* __restrict__ xh, __half* __restrict__ xl, __half* __restrict__ xm, float* __restrict__ isc_out) {
+__global__ void __launch_bounds__(256, 4) k_split_act(const float* __restrict__ x, size_t n_groups, __half* __restrict__ xh, __half* __restrict__ xl, __half* __restrict__ xm, float* __restrict__ isc_out) {
     const size_t gi = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (gi >= n_groups) return;
     const int lane = threadIdx.x & 31;
@@ -655,7 +666,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 const uint32_t w[2] = {w0, w1};
                 wd[c] = dk::decode8_int<code_signed(C) ? 8 : C>(w);
             }
-            __syncthreads();   // the weight tile of the group and the activation tile are complete
+            Q4_MOE_LDS_BARRIER();   // lgkmcnt(0) only: keeps fetch_x(gi + 1) global loads in flight across WMMA
             dk::wacc_t cg[NQ];
 #pragma unroll
             for (int q = 0; q < NQ; ++q) cg[q] = dk::wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
@@ -679,9 +690,9 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
             for (int q = 0; q < NQ; ++q) {
                 const float c0 = Sx[q * 16 + (lane & 15)];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) tot[q][i] += (eff[i] * c0) * cg[q][i];
+                for (int i = 0; i < 8; ++i) tot[q][i] = fmaf(eff[i] * c0, cg[q][i], tot[q][i]);
             }
-            __syncthreads();   // the weight and activation tiles are free again
+            Q4_MOE_LDS_BARRIER();   // the weight and activation tiles are free again
             if (gi + 1 < sb1 * 4) store_x();
         }
     }
@@ -689,7 +700,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     for (int q = 0; q < NQ; ++q)
 #pragma unroll
         for (int i = 0; i < 8; ++i) Cb[(q * 16 + (lane & 15)) * kTcCl + arow[i]] = tot[q][i];
-    __syncthreads();
+    Q4_MOE_LDS_BARRIER();
     for (int i = tid; i < TN * kTcM; i += 128) {
         const int c = i / kTcM, r = i % kTcM;
         if (c < nt && row0 + r < rows) out[static_cast<size_t>(pair_of(c)) * out_stride + row0 + r] = Cb[c * kTcCl + r];
@@ -852,7 +863,7 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 
 // the expert kernel: one tile of one expert per blockIdx.y; only the tiles whose expert has code C work
 template <int C, bool DN, int MODE, int TN>
-__global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
+__global__ void __launch_bounds__(128, 2) k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
                                             const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
@@ -875,7 +886,7 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
 // dense GEMM: out[t][r] = W_row(r) . x[t] for tokens t < N (x pre-split like the experts' activations), tile (row block blockIdx.x, token tile blockIdx.y, K slice blockIdx.z of nz): the slice's
 // partial sums go to out + z * zstride (the caller sums the slices)
 template <int C, int MODE, int TN>
-__global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
+__global__ void __launch_bounds__(128, 2) k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
                                                   const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     return;

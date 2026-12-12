@@ -38,8 +38,8 @@ const clip = (value, max) => {
 };
 
 export function parseArguments(raw) {
-  if (raw && typeof raw === 'object') return raw;
-  try { const v = JSON.parse(String(raw ?? '{}')); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  try { const v = JSON.parse(String(raw ?? '{}')); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
 }
 
 /**
@@ -163,7 +163,7 @@ export function toolVerb(name, state) {
 /** The ToolCall fields the card needs, from one Harness tool call. */
 export function presentTool({ callId, name, args, reason = null } = {}) {
   const safeName = String(name ?? '');
-  const safeArgs = args && typeof args === 'object' ? args : {};
+  const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   const scope = toolScope(safeName);
   const words = Object.hasOwn(WORDS, safeName) ? WORDS[safeName](safeArgs) : null;
   const preview = scope === 'shell' && !words ? safeArgs.command ?? ''
@@ -273,6 +273,32 @@ export class TurnProjector {
     this.composing = new Map();      // callId -> ToolDraft: a tool call the model is still writing (still here at a cut reply = it was lost)
     this.lastOutput = 0;             // tokens the LAST model request produced
     this.running = [];               // callIds of tools that are running, oldest first
+    this._archivedTokens = 0;
+    this._archivedMs = 0;
+  }
+
+  #capTools(max = 500) {
+    if (this.tools.size <= max) return;
+    for (const [id, entry] of this.tools) {
+      if (this.tools.size <= max) break;
+      if (entry.card?.state === 'running' || entry.card?.state === 'proposed') continue;
+      this.tools.delete(id);
+      this.byPolicy.delete(id);
+      this.denied.delete(id);
+      this.blockedSaid?.delete(id);
+    }
+  }
+
+  #capStreams(max = 500) {
+    while (this.streams.size > max) {
+      const oldestKey = this.streams.keys().next().value;
+      const s = this.streams.get(oldestKey);
+      this.streams.delete(oldestKey);
+      if (s) {
+        this._archivedTokens += s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4);
+        this._archivedMs += Math.max(0, s.last - s.first);
+      }
+    }
   }
 
   #status(update) { if (this.onStatus) this.onStatus(update); }
@@ -320,6 +346,7 @@ export class TurnProjector {
     const s = this.streams.get(attemptId) ?? { first: now, last: now, chunks: 0, chars: 0 };
     s.last = now; s.chunks += 1; s.chars += text.length;
     this.streams.set(attemptId, s);
+    this.#capStreams();
     if (now - this.lastStats < 400) return;
     const { tokens, seconds } = this.decode();
     if (seconds < 0.5) return;
@@ -328,8 +355,8 @@ export class TurnProjector {
   }
 
   decode() {
-    let tokens = 0, ms = 0;
-    for (const s of this.streams.values()) { tokens += s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4); ms += s.last - s.first; }
+    let tokens = this._archivedTokens, ms = this._archivedMs;
+    for (const s of this.streams.values()) { tokens += s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4); ms += Math.max(0, s.last - s.first); }
     return { tokens, seconds: ms / 1000 };
   }
 
@@ -407,10 +434,12 @@ export class TurnProjector {
         const args = parseArguments(d.arguments);
         const card = { ...presentTool({ callId: d.callId, name: d.name, args }), state: 'running' };
         this.tools.set(d.callId, { card, calledAt: e.time });
+        this.#capTools();
         const draft = this.composing.get(d.callId);
         this.composing.delete(d.callId);
         if (draft && draft.bytes > 0 && !NO_CARD.has(d.name)) out.push(draft.frame({ done: true }));
-        this.running.push(d.callId);
+        if (!this.running.includes(d.callId)) this.running.push(d.callId);
+        if (this.running.length > 200) this.running.splice(0, this.running.length - 200);
         this.#status(toolUpdate('tool', 'tool', d.name, args, {}, { args: { tool: d.name, verb: card.verb, target: card.target } }));
         out.push({ type: 'agent-tool', tool: card });
         break;
@@ -418,6 +447,7 @@ export class TurnProjector {
       case 'approval/asked': {
         if (!d.callId) break;
         this.asked.set(d.id, d.callId);
+        if (this.asked.size > 500) this.asked.delete(this.asked.keys().next().value);
         if (this.policy === 'never') break;
         const entry = this.tools.get(d.callId);
         this.#status({ phase: 'approval', code: 'waiting-approval', text: 'Waiting for your answer…', args: { tool: entry?.card.name ?? '' } });
@@ -428,6 +458,7 @@ export class TurnProjector {
       }
       case 'approval/decided': {
         const callId = this.asked.get(d.id);
+        this.asked.delete(d.id);
         if (callId && this.policy === 'never' && d.outcome !== 'allowed-once') {
           this.byPolicy.add(callId); this.denied.add(callId);
           const frame = this.#card(callId, { state: 'denied', result: NOT_IN_MODE });

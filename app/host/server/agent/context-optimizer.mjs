@@ -64,7 +64,7 @@ function readCompletion(config, messages, signal) {
           throw new Error('output');
         }
         resolve(JSON.parse(choice.message.content));
-      } catch (error) { res.destroy(); reject(error); }
+      } catch (error) { res.destroy(); req.destroy(); reject(error); }
     });
     req.on('error', reject);
     req.end(payload);
@@ -132,7 +132,8 @@ export async function probeContextOptimizer(config, signal) {
 function callTargetHint(argumentsJson) {
   try {
     const parsed = JSON.parse(argumentsJson);
-    const target = parsed?.file_path ?? parsed?.path ?? parsed?.query ?? parsed?.pattern ?? '';
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+    const target = parsed.file_path ?? parsed.path ?? parsed.query ?? parsed.pattern ?? '';
     return typeof target === 'string' && target.trim() ? target.trim().slice(0, 80) : '';
   } catch {
     return '';

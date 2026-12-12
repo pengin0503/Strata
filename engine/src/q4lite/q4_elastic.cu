@@ -21,7 +21,7 @@
 
 namespace strata::q4lite {
 
-__global__ void __launch_bounds__(128) count_route_kernel(const int* __restrict__ ridx, int n_pairs, int base, int n_exp, float* __restrict__ cnt) {
+__global__ void __launch_bounds__(128, 4) count_route_kernel(const int* __restrict__ ridx, int n_pairs, int base, int n_exp, float* __restrict__ cnt) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pairs) return;
     const int e = ridx[i];
@@ -30,7 +30,9 @@ __global__ void __launch_bounds__(128) count_route_kernel(const int* __restrict_
 
 void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s) {
     if (n_pairs <= 0 || n_exp <= 0) return;
-    count_route_kernel<<<(n_pairs + 127) / 128, 128, 0, s>>>(ridx, n_pairs, il * n_exp, n_exp, d_cnt);
+    // Wave32-granular block sizing avoids idle waves during decode (n_pairs <= 32 -> 1 Wave32).
+    const int blk = n_pairs <= 32 ? 32 : (n_pairs <= 64 ? 64 : 128);
+    count_route_kernel<<<(n_pairs + blk - 1) / blk, blk, 0, s>>>(ridx, n_pairs, il * n_exp, n_exp, d_cnt);
 }
 
 namespace {
@@ -184,12 +186,13 @@ struct ElasticExperts::Impl {
     uint64_t kv_reserve = 0;
     std::string usage_path;
     bool track_on = false;
+    cudaStream_t xfer_stream = nullptr;        // non-blocking HIP DMA stream (avoids legacy default-stream PCIe stalls)
     std::map<uint32_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> tick_cls;   // hoisted per-tick swap candidates (size -> (card, host))
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
-    // writes the table from the current prefix and uploads it
-    bool publish(uint64_t prefix, std::string& err) {
+    // writes the table from the current prefix and uploads it asynchronously on stream `s` (or xfer_stream + sync when s == nullptr)
+    bool publish(uint64_t prefix, std::string& err, cudaStream_t s = nullptr) {
         const uint8_t* vbase = range.base();
         for (int64_t k = 0; k < n_exp_total; ++k) {
             const size_t z = static_cast<size_t>(k);
@@ -207,7 +210,9 @@ struct ElasticExperts::Impl {
                 h_tab[z] = ap(off[z]);
             }
         }
-        cudaError_t e = cudaMemcpy(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice);
+        const cudaStream_t st = s ? s : xfer_stream;
+        cudaError_t e = cudaMemcpyAsync(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice, st);
+        if (e == cudaSuccess && s == nullptr) e = cudaStreamSynchronize(st);
         if (e != cudaSuccess) { err = cu_msg(e, "slab table upload"); return false; }
         if (rescue_on) std::fill(rescue_layer_dirty.begin(), rescue_layer_dirty.end(), 0);
         int nv = 0;
@@ -260,6 +265,7 @@ void ElasticExperts::release() {
     if (p_->h_delta_pinned) { cudaFreeHost(p_->h_delta_pinned); p_->h_delta_pinned = nullptr; }
     if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }
     if (p_->d_tab) { cudaFree(p_->d_tab); p_->d_tab = nullptr; }
+    if (p_->xfer_stream) { cudaStreamDestroy(p_->xfer_stream); p_->xfer_stream = nullptr; }
     if (p_->m) { p_->m->d_slab_ptrs = nullptr; p_->m->d_sec4 = nullptr; p_->m = nullptr; }
     mapped_ = total_chunks_ = 0;
 }
@@ -402,8 +408,9 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         }
         if (at != I.total) { err = "expert bytes do not add up to Section 4"; return false; }
     }
+    if (cudaStreamCreateWithFlags(&I.xfer_stream, cudaStreamNonBlocking) != cudaSuccess) { (void) cudaGetLastError(); I.xfer_stream = nullptr; }
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&model.d_experts), n * sizeof(ExpertDesc));
-    if (e == cudaSuccess) e = cudaMemcpy(model.d_experts, model.experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(model.d_experts, model.experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice, I.xfer_stream);
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&I.d_tab), n * sizeof(void*));
     if (e != cudaSuccess) { err = cu_msg(e, "expert tables"); return false; }
     model.expert_bytes = I.total;
@@ -518,16 +525,29 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             while (j < n && !I.is_ssd[by_file[j]] && file_off[by_file[j]] == w1 && w1 + model.experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += model.experts[by_file[j]].body_bytes; ++j; }
             if (j == i) { err = "slab larger than the staging window"; cudaFreeHost(stage); return false; }
             if (!f.reader().read_at(base + w0, st, static_cast<size_t>(w1 - w0), err)) { cudaFreeHost(stage); return false; }
+            // Issue async PCIe H2D copies for VRAM slabs first, then overlap DDR5 RAM-tier memcpy while DMA runs.
+            bool any_h2d = false;
             for (size_t a = i; a < j; ++a) {
                 const uint32_t k = by_file[a];
-                const uint8_t* src = st + (file_off[k] - w0);
-                const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
                 if (I.end[k] <= P) {
-                    e = cudaMemcpy(I.range.base() + I.off[k], src, nb, cudaMemcpyHostToDevice);
+                    const uint8_t* src = st + (file_off[k] - w0);
+                    const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
+                    e = cudaMemcpyAsync(I.range.base() + I.off[k], src, nb, cudaMemcpyHostToDevice, I.xfer_stream);
                     if (e != cudaSuccess) { err = cu_msg(e, "expert upload"); cudaFreeHost(stage); return false; }
-                } else {
+                    any_h2d = true;
+                }
+            }
+            for (size_t a = i; a < j; ++a) {
+                const uint32_t k = by_file[a];
+                if (I.end[k] > P) {
+                    const uint8_t* src = st + (file_off[k] - w0);
+                    const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
                     std::memcpy(I.ap(I.off[k]), src, nb);
                 }
+            }
+            if (any_h2d) {
+                e = cudaStreamSynchronize(I.xfer_stream);
+                if (e != cudaSuccess) { err = cu_msg(e, "expert upload sync"); cudaFreeHost(stage); return false; }
             }
             i = j;
         }
@@ -566,7 +586,9 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         I.usage_path = opt.usage_path;
         I.score.assign(n, 0.0f);
         if (I.longterm.size() != n) { I.longterm.assign(n, 0.0f); I.lt_tokens = 0.0f; }
-        const bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess && cudaMemset(model.d_usage, 0, n * sizeof(float)) == cudaSuccess &&
+        const bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess &&
+                        cudaMemsetAsync(model.d_usage, 0, n * sizeof(float), I.xfer_stream) == cudaSuccess &&
+                        cudaStreamSynchronize(I.xfer_stream) == cudaSuccess &&
                         cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage), slab_align) == cudaSuccess;
         if (ok) {
             if (cudaMallocHost(reinterpret_cast<void**>(&I.h_delta_pinned), n * sizeof(float)) != cudaSuccess) {
@@ -614,7 +636,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     // a slab cut by the TOP of the card prefix is on the host already (its card part was never written): only whole slabs below it are copied
     const uint64_t hi_copy = hi >= I.total ? I.total : I.slab_floor(hi);
     if (hi_copy > lo) {
-        cudaError_t e = cudaMemcpy(I.ap(lo), I.range.base() + lo, static_cast<size_t>(hi_copy - lo), cudaMemcpyDeviceToHost);
+        cudaError_t e = cudaMemcpyAsync(I.ap(lo), I.range.base() + lo, static_cast<size_t>(hi_copy - lo), cudaMemcpyDeviceToHost, I.xfer_stream);
         if (e != cudaSuccess) return false;
     }
     lo = I.prefix_bytes(new_mapped, gran_);
@@ -641,7 +663,7 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
         const uint64_t lo = I.slab_floor(chunk_lo);   // the part of a slab cut by the boundary that lies in the chunk below was never written to the card
         const uint64_t hi_c = std::min<uint64_t>(hi, I.arena_hi);   // the part beyond the RAM budget (the drive's experts) is not promoted
         if (lo < I.arena_lo || hi_c <= lo) { I.range.unmap(mapped_); break; }
-        if (cudaMemcpy(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpyAsync(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice, I.xfer_stream) != cudaSuccess) {
             I.range.unmap(mapped_);
             break;
         }
@@ -712,9 +734,14 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
             const uint32_t A = card[i], B = host[i];
             if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
             const size_t sz = static_cast<size_t>(kv.first);
-            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
-            e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
-            if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
+            if (done > 0) {
+                // Wait only before reusing swap_stage; the final swap + table upload stays async on stream `s`.
+                e = cudaStreamSynchronize(s);
+                if (e != cudaSuccess) { err = cu_msg(e, "expert swap sync"); return false; }
+            }
+            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                               // the hot expert's bytes out of the RAM tier
+            e = cudaMemcpyAsync(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost, s);                // the cold expert from the card into that slot
+            if (e == cudaSuccess) e = cudaMemcpyAsync(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice, s);   // the hot expert into the card slot
             if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
             std::swap(I.off[A], I.off[B]);
             std::swap(I.end[A], I.end[B]);
@@ -722,7 +749,7 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
         }
     }
     if (done) {
-        if (!I.publish(prefix, err)) return false;
+        if (!I.publish(prefix, err, s)) return false;
         I.swaps += static_cast<uint64_t>(done);
     }
     return true;
@@ -852,9 +879,15 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
             ++done;
         }
     }
-    for (uint32_t k : I.ssd_changed) {
-        e = cudaMemcpyAsync(I.d_tab + k, I.h_tab + k, sizeof(void*), cudaMemcpyHostToDevice, s);
+    std::sort(I.ssd_changed.begin(), I.ssd_changed.end());
+    I.ssd_changed.erase(std::unique(I.ssd_changed.begin(), I.ssd_changed.end()), I.ssd_changed.end());
+    for (size_t idx = 0; idx < I.ssd_changed.size();) {
+        const uint32_t k0 = I.ssd_changed[idx];
+        size_t j = idx + 1;
+        while (j < I.ssd_changed.size() && I.ssd_changed[j] == I.ssd_changed[j - 1] + 1) ++j;
+        e = cudaMemcpyAsync(I.d_tab + k0, I.h_tab + k0, (j - idx) * sizeof(void*), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) { err = cu_msg(e, "SSD tier: table update"); return false; }
+        idx = j;
     }
     I.st_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;

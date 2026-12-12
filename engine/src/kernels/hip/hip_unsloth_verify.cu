@@ -131,27 +131,27 @@ hipError_t cached_hip_device_properties(int ordinal, hipDeviceProp_t& out) {
     return hipGetDeviceProperties(&out, ordinal);
 }
 
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "hip_unsloth_verify requires RDNA3 Wave32 (gfx1101)");
+#endif
+
 __device__ __forceinline__ int warp_reduce_sum_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1101__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32))
     v += __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     v += __builtin_amdgcn_mov_dpp(v, 0x168, 0xF, 0xF, false);
     v += __builtin_amdgcn_mov_dpp(v, 0x164, 0xF, 0xF, false);
     v += __builtin_amdgcn_mov_dpp(v, 0x162, 0xF, 0xF, false);
     v += __builtin_amdgcn_mov_dpp(v, 0x161, 0xF, 0xF, false);
     return v;
-#elif defined(__HIP_PLATFORM_AMD__)
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
-    return v;
 #else
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
     return v;
 #endif
 }
 
 // Device primitive unit test kernel
-__global__ void __launch_bounds__(256) test_primitives_kernel(int* bad_count) {
+__global__ void __launch_bounds__(256, 4) test_primitives_kernel(int* bad_count) {
     const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     int bad = 0;
     if (tid < 4096) {
@@ -208,7 +208,7 @@ __global__ void __launch_bounds__(256) test_primitives_kernel(int* bad_count) {
 }
 
 // Fetch iq3xxs_grid to host once for exact CPU reference
-__global__ void __launch_bounds__(256) copy_iq3xxs_grid_kernel(uint32_t* dst) {
+__global__ void __launch_bounds__(256, 2) copy_iq3xxs_grid_kernel(uint32_t* dst) {
     const int i = threadIdx.x;
     if (i < 256) dst[i] = iq3xxs_grid[i];
 }

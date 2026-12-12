@@ -14,7 +14,18 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #ifndef STRATA_HIP_LDS_BARRIER
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+// WGP-safe LDS-only barrier for RDNA3 (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#else
 #define STRATA_HIP_LDS_BARRIER() __syncthreads()
+#endif
 #endif
 
 #include <atomic>
@@ -92,7 +103,7 @@ bool attn_v3_on() {
 }
 #endif
 
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 2) attn_merge_kernel(const float* __restrict__ part_acc,
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 4) attn_merge_kernel(const float* __restrict__ part_acc,
                                                         const float* __restrict__ part_m,
                                                         const float* __restrict__ part_l, int n_chunks,
                                                         float* __restrict__ attn, long long scratch_stride = 0) {
@@ -167,7 +178,7 @@ __device__ __forceinline__ void merge_sum_block(const float* __restrict__ pm, co
 }
 
 template <int U>
-__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 2) attn_merge_v2_kernel(const float* __restrict__ part_acc,
+__global__ void STRATA_QSA_ATTN_LAUNCH_BOUNDS(HD, 3) attn_merge_v2_kernel(const float* __restrict__ part_acc,
                                                            const float* __restrict__ part_m,
                                                            const float* __restrict__ part_l, int n_chunks,
                                                            const int32_t* __restrict__ steps,
@@ -254,6 +265,48 @@ bool query_swizzle_gfx906_device() {
 #endif
 }
 
+#if defined(__HIPCC__)
+// Lock-free per-device HIP capability bitmask: calls hipGetDeviceProperties at most once per device across all helpers.
+// bit 0: initialized, bit 1: gfx103x, bit 2: Wave32 gfx11/gfx12, bit 3: PHOTON-Hopfield Wave32 supported.
+static inline uint32_t qsa_hip_dev_caps() {
+    static std::atomic<uint32_t> caps[64]{};
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
+        return 0u;
+    }
+    uint32_t v = caps[dev].load(std::memory_order_acquire);
+    if ((v & 1u) == 0u) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+            (void) hipGetLastError();
+            return 0u;
+        }
+        v = 1u;
+        if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) v |= 2u;
+        if (prop.warpSize == 32 &&
+            (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
+             std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)) {
+            v |= 4u;
+        }
+#if !defined(STRATA_HIP_GFX906)
+        const photon_hip::QsaPhotonHipConfig probe = photon_hip::resolve_qsa_photon_hip_config(
+            /*cli_flag=*/false,
+            strata::core::kQsaPhotonDefaultAlpha,
+            strata::core::kQsaPhotonDefaultTopK,
+            /*env_override=*/"1",
+            prop.gcnArchName,
+            prop.warpSize,
+            photon_hip::kPhotonSplits,
+            /*fp16_atoms=*/true);
+        if (probe.enabled) v |= 8u;
+#endif
+        caps[dev].store(v, std::memory_order_release);
+    }
+    return v;
+}
+#endif
+
 #if defined(STRATA_ATTN_PRE75_BUILT)
 // CUDA: the current device is below sm_75 (experimental build) or STRATA_ATTN_DAILY=1 (any card); HIP: it is gfx103x
 // (per device: a layer split can mix cards).
@@ -264,25 +317,17 @@ bool pre75_attn() {
         return e == nullptr ? -1 : e[0] == '0' ? 0 : e[0] == '1' ? 1 : -1;
     }();
     if (env == 0) return false;
-#if !defined(__HIPCC__) && !defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__)
+    if (env == 1) return true;
+    return (qsa_hip_dev_caps() & 2u) != 0u;
+#elif !defined(STRATA_EXPERIMENTAL_SM60)
     return daily_attn();   // the ready-made engine: upstream's attn_chunk_kernel unless STRATA_ATTN_DAILY=1
 #else
-#if !defined(__HIPCC__)
     if (daily_attn()) return true;
-#endif
     static std::atomic<int> per_dev[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     int st = per_dev[dev].load(std::memory_order_acquire);
-#if defined(__HIPCC__)
-    if (st == 0) {   // 2: gfx103x, 1: another card
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
-        st = std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 ? 2 : 1;
-        per_dev[dev].store(st, std::memory_order_release);
-    }
-    return env == 1 || st == 2;
-#else
     if (st == 0) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -295,33 +340,13 @@ bool pre75_attn() {
     }
     return st < 75;
 #endif
-#endif  // ready-made CUDA engine
 }
 // Opt-in (default OFF, ΔKLD=0.0 when unset): RDNA3/4 Wave32 v_permlanex16 cross-half reduction on gfx11/gfx12.
 static inline bool decode_permlane_on() {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     static const bool env_on = env_is_1("STRATA_QSA_DECODE_PERMLANE");
     if (!env_on) return false;
-    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
-    int dev = -1;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
-        (void) hipGetLastError();
-        return false;
-    }
-    int st = per_dev[dev].load(std::memory_order_acquire);
-    if (st == 0) {
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
-            (void) hipGetLastError();
-            return false;
-        }
-        const bool ok = prop.warpSize == 32 &&
-                        (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
-                         std::strncmp(prop.gcnArchName, "gfx12", 5) == 0);
-        st = ok ? 2 : 1;
-        per_dev[dev].store(st, std::memory_order_release);
-    }
-    return st == 2;
+    return (qsa_hip_dev_caps() & 4u) != 0u;
 #else
     return false;
 #endif
@@ -401,32 +426,7 @@ photon_hip::QsaPhotonHipConfig qsa_photon_hip_runtime_config() {
         return photon_hip::QsaPhotonHipConfig{};
     }
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 unsupported, 2 supported
-    int device = -1;
-    if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= 64) {
-        (void) hipGetLastError();
-        return photon_hip::QsaPhotonHipConfig{};
-    }
-    int st = per_dev[device].load(std::memory_order_acquire);
-    if (st == 0) {
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
-            (void) hipGetLastError();
-            return photon_hip::QsaPhotonHipConfig{};
-        }
-        const photon_hip::QsaPhotonHipConfig probe = photon_hip::resolve_qsa_photon_hip_config(
-            /*cli_flag=*/false,
-            strata::core::kQsaPhotonDefaultAlpha,
-            strata::core::kQsaPhotonDefaultTopK,
-            /*env_override=*/"1",
-            prop.gcnArchName,
-            prop.warpSize,
-            photon_hip::kPhotonSplits,
-            /*fp16_atoms=*/true);
-        st = probe.enabled ? 2 : 1;
-        per_dev[device].store(st, std::memory_order_release);
-    }
-    if (st != 2) {
+    if ((qsa_hip_dev_caps() & 8u) == 0u) {
         return photon_hip::QsaPhotonHipConfig{};
     }
     static const photon_hip::QsaPhotonHipConfig kEnabledCfg = photon_hip::resolve_qsa_photon_hip_config(

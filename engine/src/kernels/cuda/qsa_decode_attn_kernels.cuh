@@ -315,7 +315,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
-    __shared__ float sp[G][CHUNK];                // scores, then probabilities
+    __shared__ float sp[G][CHUNK + 1];            // +1 stride eliminates 12-way LDS bank conflicts on score writes
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     static_assert(sizeof(sq) + sizeof(sp) + sizeof(srow) <= kGfx1101MaxLdsBytes,
                   "qsa_decode_attn chunk LDS exceeds gfx1101 64 KB/CU");
@@ -333,9 +333,15 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     // float4 halves of lanes whose bit 2 is set, retaining 16-byte alignment and the 12 KB tile.
     // The scoring reads undo this permutation; FP operands and operation order are unchanged.
     static_assert(!QUERY_SWIZZLE || !LANE_CELL, "query swizzle is for warp scoring only");
+    // RDNA3 Wave32: bijective float4-half XOR eliminates 2-way ds_read_b128 LDS bank conflicts on sq[h][lane*8].
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    constexpr bool kSqSwizzle = !LANE_CELL;
+#else
+    constexpr bool kSqSwizzle = QUERY_SWIZZLE;
+#endif
     for (int i = t; i < G * HD; i += THREADS) {
         const int d = i % HD;
-        const int sd = QUERY_SWIZZLE ? (d ^ ((d >> 3) & 4)) : d;
+        const int sd = kSqSwizzle ? (d ^ ((d >> 3) & 4)) : d;
         sq[i / HD][sd] = q[(size_t) (kvh * G) * HD + i];
     }
     if (t < CHUNK) {
@@ -399,7 +405,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         float part[16];
 #pragma unroll
         for (int h = 0; h < G; ++h) {
-            const int qflip = QUERY_SWIZZLE ? (lane & 4) : 0;
+            const int qflip = kSqSwizzle ? (lane & 4) : 0;
             const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
             const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
             float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
@@ -416,7 +422,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
-            const int qflip = QUERY_SWIZZLE ? (lane & 4) : 0;
+            const int qflip = kSqSwizzle ? (lane & 4) : 0;
             const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
             const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
             float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
@@ -635,7 +641,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads (dead once the scores are done)
-    __shared__ float sp[G][CHUNK];                // scores
+    __shared__ float sp[G][CHUNK + 1];            // +1 stride eliminates 12-way LDS bank conflicts on score writes
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     static_assert(sizeof(sq) + sizeof(sp) + sizeof(srow) <= kGfx1101MaxLdsBytes,
                   "qsa_decode_attn chunk LDS exceeds gfx1101 64 KB/CU");
@@ -654,7 +660,11 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
-    for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    // RDNA3 Wave32: bijective float4-half XOR eliminates 2-way ds_read_b128 LDS bank conflicts on sq[h][lane*8].
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int d = i % HD;
+        sq[i / HD][d ^ ((d >> 3) & 4)] = q[(size_t) (kvh * G) * HD + i];
+    }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -689,9 +699,10 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
             float pp[NC][16];
 #pragma unroll
+            const int qflip = lane & 4;
             for (int h = 0; h < G; ++h) {
-                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
 #pragma unroll
                 for (int j = 0; j < NC; ++j)
                     pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
@@ -715,9 +726,10 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
                 float part[16];
 #pragma unroll
+                const int qflip = lane & 4;
                 for (int h = 0; h < G; ++h) {
-                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + qflip]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + (qflip ^ 4)]);
                     part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
                 }

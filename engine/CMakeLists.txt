@@ -47,11 +47,22 @@ if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
-# Opt-in Zen 5 host codegen, host ThinLTO, and sccache (strictly default-OFF)
-option(STRATA_HOST_ZEN5 "Opt-in: tune host C/C++ codegen for AMD Zen 5 (full-width AVX-512)" OFF)
+# The AVX kernels exist for x86 only.  On aarch64 (DGX Spark / GB10) portable.cpp stands in for them and
+# native experts run on ggml-cpu's NEON dot products.
+if(NOT CMAKE_SYSTEM_PROCESSOR OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64|X64|i[3-6]86|x86|X86)$")   # an unset processor stays the x86 build, as before
+  set(STRATA_CPU_X86 ON)
+else()
+  set(STRATA_CPU_X86 OFF)
+endif()
+
+# Opt-in Zen 5 host codegen, host ThinLTO, and sccache (strictly default-OFF so portable builds stay untouched)
+option(STRATA_HOST_ZEN5 "Opt-in: tune host C/C++ codegen for AMD Zen 5 (Ryzen 7 9700X, native 512-bit AVX-512)" OFF)
 if(STRATA_HOST_ZEN5)
   if(STRATA_PORTABLE OR STRATA_ISA_FLOOR)
     message(FATAL_ERROR "STRATA_HOST_ZEN5 is incompatible with STRATA_PORTABLE and STRATA_ISA_FLOOR")
+  endif()
+  if(NOT STRATA_CPU_X86)
+    message(FATAL_ERROR "STRATA_HOST_ZEN5 requires an x86_64 host (got '${CMAKE_SYSTEM_PROCESSOR}')")
   endif()
   if(MSVC)
     add_compile_options(
@@ -59,12 +70,36 @@ if(STRATA_HOST_ZEN5)
       "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-march=znver5>"
       "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mtune=znver5>"
       "$<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CXX_COMPILER_ID:Clang>>:/clang:-mprefer-vector-width=512>")
+    message(STATUS "Strata: Zen 5 host codegen enabled (MSVC /arch:AVX512)")
   else()
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-march=znver5" STRATA_CXX_HAS_ZNVER5)
+    check_cxx_compiler_flag("-mprefer-vector-width=512" STRATA_CXX_HAS_PREFER_VW512)
+    set(_strata_zen5_cc_flags "")
+    if(STRATA_CXX_HAS_ZNVER5)
+      list(APPEND _strata_zen5_cc_flags "-march=znver5" "-mtune=znver5")
+      set(_strata_zen5_desc "-march=znver5 -mtune=znver5")
+    else()
+      # Ubuntu 24.04 default GCC 13.3 predates -march=znver5; emit explicit Zen 5 ISA flags instead.
+      list(APPEND _strata_zen5_cc_flags
+        "-mavx512f" "-mavx512bw" "-mavx512vl" "-mavx512dq" "-mavx512vnni"
+        "-mavx512vbmi" "-mavx512vpopcntdq" "-mf16c" "-mbmi2" "-mfma")
+      set(_strata_zen5_desc "explicit Zen 5 AVX-512/VNNI/F16C/BMI2/FMA fallback")
+    endif()
+    if(STRATA_CXX_HAS_PREFER_VW512)
+      list(APPEND _strata_zen5_cc_flags "-mprefer-vector-width=512")
+      string(APPEND _strata_zen5_desc " -mprefer-vector-width=512")
+    endif()
+    foreach(_zflag IN LISTS _strata_zen5_cc_flags)
+      add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${_zflag}>")
+    endforeach()
+    # Use SHELL: so CMake never deduplicates -Xarch_host and leaks host flags into AMDGPU device codegen.
     add_compile_options(
-      "$<$<COMPILE_LANGUAGE:C,CXX>:-march=znver5;-mtune=znver5;-mprefer-vector-width=512>"
-      "$<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-march=znver5;-Xarch_host;-mtune=znver5;-Xarch_host;-mprefer-vector-width=512>")
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -march=znver5>"
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -mtune=znver5>"
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-Xarch_host -mprefer-vector-width=512>")
+    message(STATUS "Strata: Zen 5 host codegen enabled (${_strata_zen5_desc})")
   endif()
-  message(STATUS "Strata: Zen 5 host codegen enabled (-march=znver5 -mprefer-vector-width=512)")
 endif()
 
 option(STRATA_ENABLE_THINLTO "Opt-in: enable host ThinLTO with lld (C/C++ TUs only; safe with HIP)" OFF)
@@ -72,6 +107,10 @@ if(STRATA_ENABLE_THINLTO)
   if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/GL>")
     add_link_options("LINKER:/LTCG")
+  elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC does not accept Clang's -flto=thin / --thinlto-jobs; use parallel LTO instead.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto=auto>")
+    add_link_options("-flto=auto")
   else()
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
     if(WIN32)
@@ -80,7 +119,7 @@ if(STRATA_ENABLE_THINLTO)
       add_link_options("-flto=thin" "-fuse-ld=lld" "-Wl,--thinlto-jobs=all")
     endif()
   endif()
-  message(STATUS "Strata: host ThinLTO enabled")
+  message(STATUS "Strata: host LTO/ThinLTO enabled")
 endif()
 
 option(STRATA_ENABLE_SCCACHE "Opt-in: use sccache/ccache as compiler launcher for C/CXX/HIP" OFF)
@@ -104,14 +143,6 @@ function(strata_utf8_manifest target)
     target_sources(${target} PRIVATE ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cmake/strata-utf8.manifest)
   endif()
 endfunction()
-
-# The AVX kernels exist for x86 only.  On aarch64 (DGX Spark / GB10) portable.cpp stands in for them and
-# native experts run on ggml-cpu's NEON dot products.
-if(NOT CMAKE_SYSTEM_PROCESSOR OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64|X64|i[3-6]86|x86|X86)$")   # an unset processor stays the x86 build, as before
-  set(STRATA_CPU_X86 ON)
-else()
-  set(STRATA_CPU_X86 OFF)
-endif()
 if(STRATA_ISA_FLOOR AND NOT STRATA_CPU_X86)
   message(WARNING "STRATA_ISA_FLOOR is an x86 older-CPU build and does not apply to ${CMAKE_SYSTEM_PROCESSOR}; ignored")
   set(STRATA_ISA_FLOOR "" CACHE STRING "" FORCE)
@@ -265,6 +296,10 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
 endif()
 
+find_package(Threads REQUIRED)
+set(_strata_gpu_runtime_target "")
+set(_strata_gpu_blas_target "")
+set(_strata_gpu_include_directories "")
 if(STRATA_HIP_GFX906)
   strata_hip_gfx906_toolchain()
 elseif(STRATA_ENABLE_CUDA)
@@ -314,6 +349,7 @@ target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
 if(STRATA_BUILD_TESTS)
+  enable_testing()
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
   target_include_directories(batch_telemetry_test PRIVATE include)
   add_test(NAME batch_telemetry_test COMMAND batch_telemetry_test)
@@ -906,14 +942,16 @@ if(STRATA_NATIVE_EXPERTS)
   # sets use at 2560/640 (GPU decode kernels, the CPU pool and the prompt path's dequantizers against ggml), and the dense
   # tensor types (Q5_0, Q6_K, the K-quants, IQ4_NL, IQ4_XS, Q2_0) through native_mmvq.
   if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
-    set(_strata_new_gu iq1_m iq2_xxs iq2_xs iq2_s q2_0 iq3_xxs iq4_xs)
-    set(_strata_new_dn q2_0 iq4_nl q5_0 q8_0)
-    foreach(_g ${_strata_new_gu})
-      foreach(_d ${_strata_new_dn})
-        add_test(NAME native_expert_parity_new_${_g}_${_d} COMMAND native_expert_parity --synthetic ${_g}/${_d})
-        set_tests_properties(native_expert_parity_new_${_g}_${_d} PROPERTIES TIMEOUT 300)
+    if(TARGET native_expert_parity)
+      set(_strata_new_gu iq1_m iq2_xxs iq2_xs iq2_s q2_0 iq3_xxs iq4_xs)
+      set(_strata_new_dn q2_0 iq4_nl q5_0 q8_0)
+      foreach(_g ${_strata_new_gu})
+        foreach(_d ${_strata_new_dn})
+          add_test(NAME native_expert_parity_new_${_g}_${_d} COMMAND native_expert_parity --synthetic ${_g}/${_d})
+          set_tests_properties(native_expert_parity_new_${_g}_${_d} PROPERTIES TIMEOUT 300)
+        endforeach()
       endforeach()
-    endforeach()
+    endif()
     add_executable(native_dense_types_parity src/kernels/native_dense_types_parity.cpp)
     target_include_directories(native_dense_types_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_dense_types_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -991,9 +1029,9 @@ if(STRATA_BUILD_TESTS)
         $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
       )
       target_compile_options(${_strata_pr_test} PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->"
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>"
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>"
       )
       if(STRATA_WERROR)
         target_compile_options(${_strata_pr_test} PRIVATE
@@ -1014,7 +1052,7 @@ if(STRATA_BUILD_TESTS)
     wddm_anti_sawtooth_test
     wave_vw_regression_test
     wave_y_q4lite_wave32_test
-        wave_aa_breakthrough_test
+    wave_aa_breakthrough_test
   )
   if(UNIX AND NOT APPLE)
     list(APPEND _strata_wave_core_tests linux_mem_tune_test)
@@ -1032,9 +1070,9 @@ if(STRATA_BUILD_TESTS)
         $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
       )
       target_compile_options(${_strata_core_test} PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4;/utf-8;/permissive->"
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>,$<BOOL:${MSVC}>>:/W4;/utf-8>"
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<BOOL:${MSVC}>>>:-Wall;-Wextra>"
       )
       if(STRATA_WERROR)
         target_compile_options(${_strata_core_test} PRIVATE

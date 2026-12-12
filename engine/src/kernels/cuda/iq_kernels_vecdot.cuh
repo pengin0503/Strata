@@ -38,33 +38,36 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t s = v ^ p << 7;
     return s * 0x01010101;
 }
-__device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
-#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
-    // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
-    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
-    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
-                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+// Direct RDNA3 (gfx1101) v_dot4_i32_i8 helper
+__device__ __forceinline__ int iq_dp4a(int a, int b, int c) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else
-    const uint32_t* table32 = (const uint32_t*) table;
-    uint32_t tmp[2];
-    const uint32_t low_high_selection_indices = (0x32103210 | ((q4 & 0x88888888) >> 1));
-#pragma unroll
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
-        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
-        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
-    }
-    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+    return STRATA_DP4A(a, b, c);
 #endif
 }
-#define ggml_cuda_dp4a(a, b, c) STRATA_DP4A((a), (b), (c))
+
+// Branchless 3-op bytewise two's complement for strictly positive IQ3_XXS / IQ3_S grid bytes
+__device__ __forceinline__ int iq_sign_negate_4(uint32_t grid, uint32_t s4) {
+    const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    return static_cast<int>((grid ^ (t * 0xFFu)) + t);
+}
+
+__device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
+    // RDNA3 v_perm_b32 16-entry LUT lookup: 6 perms per 8 values (even nibbles -> .x, odd -> .y).
+    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
+    const uint32_t q_even = static_cast<uint32_t>(q4);
+    const uint32_t q_odd = q_even >> 4;
+    const uint32_t sel_e = q_even & 0x07070707u;
+    const uint32_t sel_o = q_odd & 0x07070707u;
+    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], sel_e);
+    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], sel_o);
+    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], sel_e);
+    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], sel_o);
+    return make_int2(static_cast<int>(__builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1))),
+                     static_cast<int>(__builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1))));
+}
+#define ggml_cuda_dp4a(a, b, c) iq_dp4a((a), (b), (c))
 
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
 __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
@@ -79,10 +82,19 @@ __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq,
         const int q = qs[j];
         const int u = get_int_b4(bq8_1_chunk->qs, j * 2 + 0);
         const int v = get_int_b4(bq8_1_chunk->qs, j * 2 + 1);
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t ql = static_cast<uint32_t>(q);
+        const uint32_t qh = ql >> 8;
+        const uint32_t sx = (ql & 0x03u) | ((ql & 0x0Cu) << 6) | ((ql & 0x30u) << 12) | ((ql & 0xC0u) << 18);
+        const uint32_t sy = (qh & 0x03u) | ((qh & 0x0Cu) << 6) | ((qh & 0x30u) << 12) | ((qh & 0xC0u) << 18);
+        const int qx = static_cast<int>(__builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sx));
+        const int qy = static_cast<int>(__builtin_amdgcn_perm(0x020100FFu, 0x020100FFu, sy));
+#else
         const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
         const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
         const int qx = __byte_perm(qe, qo, 0x5140);
         const int qy = __byte_perm(qe, qo, 0x7362);
+#endif
         sumi = ggml_cuda_dp4a(u, qx, sumi);
         sumi = ggml_cuda_dp4a(v, qy, sumi);
     }
@@ -190,6 +202,14 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]], iq3xxs_grid[q3[l0 + 1]]);
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t v7 = (aux32 >> (7 * (l0 >> 1))) & 0x7Fu;
+        const uint32_t s8 = v7 | ((static_cast<uint32_t>(__popc(v7)) & 1u) << 7);
+        const int grid_l = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
+        const int grid_h = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
+        const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+#else
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -197,6 +217,7 @@ __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(const void* __restrict__ v
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+#endif
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
@@ -219,10 +240,16 @@ __device__ __forceinline__ float vec_dot_iq3_s_q8_1(const void* __restrict__ vbq
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
                                         iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+#if defined(__HIP_PLATFORM_AMD__)
+        const uint32_t s8 = signs_packed_8[l0 / 2];
+        const int grid_l = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.x), s8 & 0xFu);
+        const int grid_h = iq_sign_negate_4(static_cast<uint32_t>(grid_pos.y), s8 >> 4);
+#else
         const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
         sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
@@ -532,8 +559,12 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int vi = static_cast<int>((static_cast<uint32_t>(vil | vih) + 0x60606060u) ^ 0x80808080u);
+#else
         const int vi = __vsubss4(vil | vih, 0x20202020);   // vi = (vil | vih) - 32
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+#endif
+        sumf = fmaf(d8[i], static_cast<float>(ggml_cuda_dp4a(vi, u[i], 0) * sc), sumf);
     }
     return d * sumf;
 }
@@ -612,11 +643,19 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
     for (int k = 0; k < 4; ++k) {
         const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
         const uint32_t hm0 = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int w0 = static_cast<int>(((ql0 | (hm0 << 2)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+#else
         const int w0 = __vsub4((int) (ql0 | (hm0 << 2)), 0x04040404);
+#endif
         sumi0 = ggml_cuda_dp4a(w0, u[k], sumi0);
         const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
         const uint32_t hm1 = ((uint32_t) get_int_b2(b->hmask, k + 4) >> iqs) & 0x01010101u;
+#if defined(__HIP_PLATFORM_AMD__)
+        const int w1 = static_cast<int>(((ql1 | (hm1 << 2)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+#else
         const int w1 = __vsub4((int) (ql1 | (hm1 << 2)), 0x04040404);
+#endif
         sumi1 = ggml_cuda_dp4a(w1, u[k + 4], sumi1);
     }
     const int s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
@@ -682,8 +721,13 @@ __device__ __forceinline__ void tq_step(uint32_t s, float2& a, float2& b) {
     const uint32_t* lut = (const uint32_t*) tq_lut_f16;
     const uint32_t x = (s & TQ_STATE_MASK) * 0x9e3779b1u;
     const uint32_t pa = lut[x >> 21], pb = lut[(x >> 10) & 2047u];
+#if defined(__HIP_PLATFORM_AMD__)
+    a = __half22float2(__builtin_bit_cast(__half2, pa));
+    b = __half22float2(__builtin_bit_cast(__half2, pb));
+#else
     a = make_float2(tq_h2f(pa & 0xFFFFu), tq_h2f(pa >> 16));
     b = make_float2(tq_h2f(pb & 0xFFFFu), tq_h2f(pb >> 16));
+#endif
 }
 // the states of steps 4l..4l+3 of one block (qs is 2-byte aligned: every trellis block has an even size)
 // Compute capability 6.0 (Tesla P100): the block's words are read with ld.global.nc (the weights are read-only; a generic
@@ -715,11 +759,9 @@ __device__ __forceinline__ void tq_states4(const uint8_t* qs, int l, uint32_t s[
         const int wi3 = wb + 3 >= nwords ? wb + 3 - nwords : wb + 3;
         uint64_t v = (uint64_t) STRATA_TQ_LD16(qs16 + wb) | ((uint64_t) STRATA_TQ_LD16(qs16 + wi1) << 16) |
                      ((uint64_t) STRATA_TQ_LD16(qs16 + wi2) << 32);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-        if constexpr (K == 6) {   // r is 0 or 8 here: bits r .. r + 33 < 48, the fourth word is never read
-        } else
-#endif
-        v |= (uint64_t) STRATA_TQ_LD16(qs16 + wi3) << 48;
+        if constexpr (K != 6) {   // for K == 6, r is 0 or 8: bits r .. r + 33 < 48, 4th word is never read
+            v |= (uint64_t) STRATA_TQ_LD16(qs16 + wi3) << 48;
+        }
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i] = (uint32_t) (v >> (r + (3 - i) * K)) & 0xFFFFu;
     }

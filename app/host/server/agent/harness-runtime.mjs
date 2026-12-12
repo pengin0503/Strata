@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join, resolve } from 'node:path';
 import { externalEnvironment } from '../external-env.mjs';
 import { utf8Script } from '../powershell-utf8.mjs';
+import { endTree, endTreeThenKill, groupAlive, ownGroup } from '../process-tree.mjs';
 
 const URL_PATTERN = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/;
 
@@ -59,7 +60,7 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
     if (!existsSync(bin)) continue;
     if (!existsSync(join(dir, 'node_modules'))) return { ok: false, reason: `The agent component at ${dir} has no installed dependencies.` };
     let version = null;
-    try { version = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')).version ?? null; } catch { /* version is informational */ }
+    try { const pkg = JSON.parse(readFileSync(existsSync(nested) ? join(dir, 'apps', 'cli', 'package.json') : join(dir, 'package.json'), 'utf8')); version = pkg && typeof pkg === 'object' ? (pkg.version ?? null) : null; } catch { /* version is informational */ }
     return { ok: true, dir, bin, version };
   }
   return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
@@ -86,21 +87,23 @@ export class HarnessProcess {
     mkdirSync(this.cwd, { recursive: true });
     const args = [this.harness.bin, '--profile', 'web', '--patch', this.patchFile, '--port', '0', '--no-open'];
     const child = spawn(this.nodePath, args, {
-      cwd: this.cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: this.cwd, windowsHide: true, detached: ownGroup(), stdio: ['ignore', 'pipe', 'pipe'],
       env: agentEnvironment(process.env, { ...this.extraEnv, DSH_HOME: this.home }),
     });
     this.#child = child;
     let text = '';
     const log = [];
-    const keep = chunk => { log.push(chunk.toString()); if (log.length > 200) log.shift(); };
+    const keep = chunk => { log.push(chunk.toString().slice(0, 8192)); if (log.length > 200) log.shift(); };
     child.on('exit', (code, signal) => {
       this.exited = { code, signal };
       if (this.logFile) { try { writeFileSync(this.logFile, redact(log.join(''), Object.values(this.extraEnv))); } catch { /* best effort */ } }
+      log.length = 0;
       this.#onExit(this.exited);
     });
     child.stderr.on('data', keep);
     const info = await new Promise((resolveInfo, reject) => {
       const timer = setTimeout(() => reject(new Error(`the agent did not print its address within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+      timer.unref?.();
       const onExitStart = code => { cleanup(); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); };
       const onErrorStart = e => { cleanup(); reject(e); };
       const cleanup = () => {
@@ -136,22 +139,26 @@ export class HarnessProcess {
   /** Stop this process and its children. Only ever touches the PID this object started. */
   async stop({ graceMs = 3000 } = {}) {
     const child = this.#child;
-    if (!child || this.exited) return;
+    if (!child) return;
+    if (this.exited) {
+      if (process.platform !== 'win32' && groupAlive(child)) endTree(child, 'SIGKILL');
+      if (this.pidFile) rmSync(this.pidFile, { force: true });
+      return;
+    }
     const done = new Promise(r => child.once('exit', r));
     let killTimer = null, waitTimer = null;
     if (process.platform === 'win32') {
       // /T takes the shells and PTYs the agent started; /PID is this child only.
       taskkillTree(child.pid);
     } else {
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs);
-      killTimer.unref?.();
+      killTimer = endTreeThenKill(child, graceMs);
     }
     try {
       await Promise.race([done, new Promise(r => { waitTimer = setTimeout(r, graceMs + 2000); waitTimer.unref?.(); })]);
     } finally {
       clearTimeout(killTimer);
       clearTimeout(waitTimer);
+      if (process.platform !== 'win32' && groupAlive(child)) endTree(child, 'SIGKILL');
     }
     if (this.pidFile) rmSync(this.pidFile, { force: true });
   }
@@ -178,12 +185,19 @@ function commandLineOf(pid) {
 export function stopStaleAgent(pidFile) {
   if (!existsSync(pidFile)) return null;
   let pid = null;
-  try { pid = Number(JSON.parse(readFileSync(pidFile, 'utf8')).pid); } catch { /* unreadable record */ }
+  try {
+    const parsed = JSON.parse(readFileSync(pidFile, 'utf8'));
+    pid = parsed && typeof parsed === 'object' ? Number(parsed.pid) : null;
+  } catch { /* unreadable record */ }
   rmSync(pidFile, { force: true });
   const cmd = commandLineOf(pid);
   if (!cmd || !/lib[\\/]bin\.js/.test(cmd) || !/--profile web/.test(cmd)) return null;
   if (process.platform === 'win32') taskkillTree(pid);
-  else { try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ } }
+  else {
+    try { process.kill(-pid, 'SIGTERM'); } catch {
+      try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+    }
+  }
   return pid;
 }
 

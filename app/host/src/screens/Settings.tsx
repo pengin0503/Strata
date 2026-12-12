@@ -84,7 +84,7 @@ export function SettingsScreen() {
     const matchedPanels = needle ? PANELS.filter(p => `${p.name} ${tr(p.name)}`.toLowerCase().includes(needle)) : [];
     return <div className="settings-layout">
     <nav className="settingsindex" role="tablist" aria-label={tr("Settings sections")} onKeyDown={e => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229)
+            if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === 'Process')
                 return;
             if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key))
                 return;

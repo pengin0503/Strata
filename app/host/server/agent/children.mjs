@@ -85,7 +85,7 @@ export class ChildProjector {
     if (this.status === 'cancelled') description = this.progressStop ?? (this.limitReached ? 'Stopped: it reached the helper time limit.' : 'Stopped.');
     return {
       id: this.id, name: this.name, description, status: this.status,
-      durationMs: Math.max(0, (done ? this.endedAt : at) - this.startedAt), tokens: this.tokens, updatedAt: at,
+      durationMs: Math.max(0, (done && Number.isFinite(this.endedAt) ? this.endedAt : at) - this.startedAt), tokens: this.tokens, updatedAt: at,
       ...(this.steps.length ? { steps: this.steps.slice(-MAX_STEPS) } : {}),
       ...(this.replies.length ? { replies: this.replies.slice(-MAX_REPLIES) } : {}),
     };
@@ -160,6 +160,13 @@ export class ChildProjector {
         const args = parseArguments(d.arguments);
         const card = { ...presentTool({ callId: this.#cardId(d.callId), name: d.name, args }), state: 'running', agentName: this.name };
         this.tools.set(d.callId, { card, calledAt: e.time, asked: false });
+        if (this.tools.size > 200) {
+          for (const [oldId, oldEntry] of this.tools) {
+            if (this.tools.size <= 200) break;
+            if (oldEntry.asked && oldEntry.card?.state === 'proposed') continue;
+            this.tools.delete(oldId);
+          }
+        }
         this.activity = activityOf(d.name, args);
         this.#step({ verb: clip(card.verb, 40), target: clip(card.target, 160) });
         set('working');
@@ -169,6 +176,7 @@ export class ChildProjector {
       case 'approval/asked': {
         if (!d.callId || !this.tools.has(d.callId)) break;
         this.asked.set(d.id, d.callId);
+        if (this.asked.size > 200) this.asked.delete(this.asked.keys().next().value);
         const entry = this.tools.get(d.callId);
         entry.asked = true;
         const frame = this.#card(d.callId, { state: 'proposed', effect: clip(`${this.name} asks: ${d.reason ?? 'to use a tool'}`, 400) });
@@ -177,6 +185,7 @@ export class ChildProjector {
       }
       case 'approval/decided': {
         const callId = this.asked.get(d.id);
+        this.asked.delete(d.id);
         const entry = callId ? this.tools.get(callId) : null;
         if (!entry) break;
         const frame = d.outcome === 'allowed-once'

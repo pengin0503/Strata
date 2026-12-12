@@ -24,6 +24,11 @@ import { nativeMonitorData, withHostSensors } from '../lib/native-monitor';
 const number = (value: number | null | undefined, digits = 0) => hasReading(value) ? value.toLocaleString(localeTag(), { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—';
 const percent = (used: number | null | undefined, total: number | null | undefined) => hasReading(used) && hasReading(total) && total > 0 ? Math.max(0, Math.min(100, used / total * 100)) : null;
 const sourceLabel = (source: string | undefined) => source === 'demo' ? 'Illustrative' : source === 'sensor' || source === 'engine' || source === 'reported' ? 'Measured' : source === 'estimated' ? 'Estimated' : 'Unavailable';
+const formatClock = (value: string | number | Date | null | undefined, options?: Intl.DateTimeFormatOptions) => {
+    if (value == null || value === '') return '—';
+    const d = value instanceof Date ? value : new Date(value);
+    return Number.isFinite(d.getTime()) ? d.toLocaleTimeString(localeTag(), options) : '—';
+};
 function ReadingBar({ label, value, tone = 'accent' }: {
     label: string;
     value: number | null;
@@ -64,11 +69,16 @@ export function MonitorScreen() {
     const native = useNative();
     // While this screen is open and visible the host reads the graphics card every 3 s; otherwise it asks only every 30 s (#4066).
     useEffect(() => {
-        const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-            void api.get('/api/monitor?drives=1').catch(() => undefined); };
+        let controller: AbortController | null = null;
+        const ask = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            controller?.abort();
+            controller = new AbortController();
+            void api.get('/api/monitor?drives=1', controller.signal).catch(() => undefined);
+        };
         ask();
         const timer = setInterval(ask, 10000);
-        return () => clearInterval(timer);
+        return () => { clearInterval(timer); controller?.abort(); };
     }, []);
     return <LegacyMonitorScreen native={native?.instances.length ? native : null}/>;
 }
@@ -95,9 +105,17 @@ function LegacyMonitorScreen({ native }: {
         time: string;
         modelLabel: string;
     } | null>(null);
+    const mountedRef = useRef(true);
     const snapshotRef = useRef<HTMLDivElement>(null);
     const [saving, setSaving] = useState(false), [saveError, setSaveError] = useState('');
     const [snapshotOpen, setSnapshotOpen] = useState(false), [screenshot, setScreenshot] = useState('');
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
+    useEffect(() => () => {
+        if (screenshot.startsWith('blob:')) { try { URL.revokeObjectURL(screenshot); } catch { /* ignore */ } }
+    }, [screenshot]);
     async function saveScreenshot() {
         if (!live || !snapshotRef.current || saving)
             return;
@@ -107,14 +125,21 @@ function LegacyMonitorScreen({ native }: {
         setSaveError('');
         flushSync(() => setFrozen({ data: structuredClone(scoped ?? live), hardware: structuredClone(inventory), time: new Date().toLocaleString(localeTag()), modelLabel: scopeLabel }));
         try {
-            setScreenshot(await monitorPng(snapshotRef.current));
+            const url = await monitorPng(snapshotRef.current);
+            if (!mountedRef.current) {
+                if (url.startsWith('blob:')) { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }
+                return;
+            }
+            setScreenshot(url);
         }
         catch (error) {
-            setSaveError(error instanceof Error ? error.message : 'Screenshot could not be saved.');
+            if (mountedRef.current) setSaveError(error instanceof Error ? error.message : 'Screenshot could not be saved.');
         }
         finally {
-            setFrozen(null);
-            setSaving(false);
+            if (mountedRef.current) {
+                setFrozen(null);
+                setSaving(false);
+            }
         }
     }
     const data = frozen?.data ?? scoped, hardware = frozen?.hardware ?? inventory;
@@ -171,15 +196,15 @@ function LegacyMonitorScreen({ native }: {
     const cpuName = !selectedCpus.length ? 'Processor information unavailable' : selectedCpus.length > 1 ? `${selectedCpus.length} processors · ${selectedCpus.reduce((n, p) => n + p.cores, 0)} cores · ${selectedCpus.reduce((n, p) => n + p.threads, 0)} threads` : `${selectedCpus[0]?.model ?? 'CPU'} · ${hardware?.cpu.topologyKnown === false ? '' : `${selectedCpus[0]?.cores ?? 0} cores · `}${selectedCpus[0]?.threads ?? 0} threads`;
     const phase = writing ? 'generating' : data.queue.waiting > 0 && data.phase === 'idle' ? 'queued' : data.phase;
     const progress = data.phase === 'reading' ? data.prompt.pct : writing ? percent(data.generation?.done, data.generation?.total) : 0;
-    const statusDetail = data.phase === 'reading' && data.prompt.total ? `${tokens(data.prompt.done)} / ${tokens(data.prompt.total)} tokens · ${Math.round(data.prompt.pct)}%` : writing && hasReading(data.generation?.done) ? `${tokens(data.generation.done)} tokens${hasReading(data.outputTps) ? ` · ${tps(data.outputTps)} tok/s` : ''}` : last ? `Last: ${tokens(last.tokensOut)} tokens${hasReading(last.tps) ? ` at ${tps(last.tps)} tok/s` : ''}` : '';
+    const statusDetail = data.phase === 'reading' && data.prompt.total ? `${tokens(data.prompt.done)} / ${tokens(data.prompt.total)} tokens${hasReading(data.prompt.pct) ? ` · ${Math.round(data.prompt.pct)}%` : ''}` : writing && hasReading(data.generation?.done) ? `${tokens(data.generation.done)} tokens${hasReading(data.outputTps) ? ` · ${tps(data.outputTps)} tok/s` : ''}` : last ? `Last: ${tokens(last.tokensOut)} tokens${hasReading(last.tps) ? ` at ${tps(last.tps)} tok/s` : ''}` : '';
     const cache = data.conversationCache;
     const reused = requests.filter(r => hasReading(r.cachedTokens));
     const lastRequest = requests.find(r => r.state === 'done');
     const lastReused = hasReading(lastRequest?.cachedTokens) ? lastRequest : null;
     const reusedTotal = reused.length ? reused.reduce((n, r) => n + (r.cachedTokens ?? 0), 0) : null;
     const lastCacheText = hasReading(cache?.lastReused) && hasReading(cache?.lastPrompt) ? `${tokens(cache.lastReused)} of ${tokens(cache.lastPrompt)} prompt tokens reused` : lastReused ? `${tokens(lastReused.cachedTokens)} of ${tokens(lastReused.tokensIn)} prompt tokens reused` : 'Reuse not reported';
-    const promptSpeed = data.totals.promptMs ? data.totals.uncachedTokens / (data.totals.promptMs / 1000) : null;
-    const outputSpeed = data.totals.decodeMs ? data.totals.tokensOut / (data.totals.decodeMs / 1000) : null;
+    const promptSpeed = hasReading(data.totals.promptMs) && data.totals.promptMs > 0 && hasReading(data.totals.uncachedTokens) ? data.totals.uncachedTokens / (data.totals.promptMs / 1000) : null;
+    const outputSpeed = hasReading(data.totals.decodeMs) && data.totals.decodeMs > 0 && hasReading(data.totals.tokensOut) ? data.totals.tokensOut / (data.totals.decodeMs / 1000) : null;
     const multipleScope = selection === 'all' && (runtime?.instances.length ?? 0) > 1;
     const chooseInstance = (id: string) => { setInstanceSelection(id); setGpuSelection(null); };
     const overview = <div className="stack stack--lg monitor-capture monitor-dashboard" ref={snapshotRef}>
@@ -208,7 +233,7 @@ function LegacyMonitorScreen({ native }: {
         <div className="monitor-bar-reading"><span>{tr("System RAM")}</span><span className="muted num">{tr(hasReading(data.hardware.ramUsedGb) ? `${number(data.hardware.ramUsedGb, 1)} / ${number(data.hardware.ramTotalGb)} GB` : '—')}</span></div><ReadingBar label={tr("System RAM")} value={ramPct} tone={hasReading(ramPct) && ramPct > 92 ? 'danger' : 'accent'}/>
       </section>
       {tr(view === 'detailed' ? <section className="st-card monitor-requests"><div className="section-toolbar"><h2 className="h4">{tr("Recent requests")}</h2>{tr(requests.length > 12 ? <Btn size="sm" onClick={() => setShowAll(!showAll)}>{tr(showAll ? 'Show fewer' : `Show all (${requests.length})`)}</Btn> : null)}</div>
-        <div className="st-tablewrap monitor-request-table" data-expanded={showAll}><table className="st-table"><thead><tr><th>{tr("Time")}</th><th>{tr("Status")}</th>{tr(multipleModels ? <th>{tr("Model")}</th> : null)}<th className="num">{tr("Prompt")}</th><th className="num">{tr("Reused")}</th><th className="num">{tr("Output")}</th><th className="num">{tr("Tok/s")}</th>{tr(anyHit ? <th className="num" title={tr("Experts already in GPU memory; PCIe share is shown separately when reported.")}>{tr("VRAM hit rate")}</th> : null)}<th className="num">{tr("Duration")}</th></tr></thead><tbody>{tr(visibleRequests.length ? visibleRequests.map(r => <tr key={r.id}><td>{tr(new Date(r.at).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', second: '2-digit' }))}</td><td><span className="request-status" data-state={r.state}>{tr(requestStatus(r))}</span>{tr(r.usageSource === 'demo' ? <span className="monitor-request-source xs muted">{tr("Illustrative")}</span> : null)}</td>{tr(multipleModels ? <td><span className="xs">{tr(r.model)}</span></td> : null)}<td className="num">{tr(number(r.tokensIn))}</td><td className="num">{tr(number(r.cachedTokens))}</td><td className="num">{tr(number(r.tokensOut))}</td><td className="num">{tr(number(r.tps, 1))}</td>{tr(anyHit ? <td className="num">{tr(hasReading(r.hitRate) ? `${number(r.hitRate * 100, 1)}%` : '—')}{tr(hasReading(r.pcieShare) && r.pcieShare > 0 ? <span className="xs muted"> +{tr(number(r.pcieShare * 100, 1))}{tr("% PCIe")}</span> : null)}</td> : null)}<td className="num">{tr(r.durationMs ? duration(r.durationMs) : '—')}</td></tr>) : <tr><td colSpan={(multipleModels ? 9 : 8) - (anyHit ? 0 : 1)} className="muted">{tr("No requests yet")}</td></tr>)}</tbody></table></div>
+        <div className="st-tablewrap monitor-request-table" data-expanded={showAll}><table className="st-table"><thead><tr><th>{tr("Time")}</th><th>{tr("Status")}</th>{tr(multipleModels ? <th>{tr("Model")}</th> : null)}<th className="num">{tr("Prompt")}</th><th className="num">{tr("Reused")}</th><th className="num">{tr("Output")}</th><th className="num">{tr("Tok/s")}</th>{tr(anyHit ? <th className="num" title={tr("Experts already in GPU memory; PCIe share is shown separately when reported.")}>{tr("VRAM hit rate")}</th> : null)}<th className="num">{tr("Duration")}</th></tr></thead><tbody>{tr(visibleRequests.length ? visibleRequests.map(r => <tr key={r.id}><td>{tr(formatClock(r.at, { hour: '2-digit', minute: '2-digit', second: '2-digit' }))}</td><td><span className="request-status" data-state={r.state}>{tr(requestStatus(r))}</span>{tr(r.usageSource === 'demo' ? <span className="monitor-request-source xs muted">{tr("Illustrative")}</span> : null)}</td>{tr(multipleModels ? <td><span className="xs">{tr(r.model)}</span></td> : null)}<td className="num">{tr(number(r.tokensIn))}</td><td className="num">{tr(number(r.cachedTokens))}</td><td className="num">{tr(number(r.tokensOut))}</td><td className="num">{tr(number(r.tps, 1))}</td>{tr(anyHit ? <td className="num">{tr(hasReading(r.hitRate) ? `${number(r.hitRate * 100, 1)}%` : '—')}{tr(hasReading(r.pcieShare) && r.pcieShare > 0 ? <span className="xs muted"> +{tr(number(r.pcieShare * 100, 1))}{tr("% PCIe")}</span> : null)}</td> : null)}<td className="num">{tr(r.durationMs ? duration(r.durationMs) : '—')}</td></tr>) : <tr><td colSpan={(multipleModels ? 9 : 8) - (anyHit ? 0 : 1)} className="muted">{tr("No requests yet")}</td></tr>)}</tbody></table></div>
         {/* One request is already the row above: the aggregate sentence would only
             restate it, and in English it also read “In 1 requests”. Show it from two
             requests on, where it carries information the table cannot. */}
@@ -217,7 +242,7 @@ function LegacyMonitorScreen({ native }: {
     </div>
     {tr(view === 'detailed' ? <section className="st-card monitor-cache" data-snapshot-skip><div className="section-toolbar"><h2 className="h4">{tr("Conversation cache")}</h2>{tr(lastReused ? <span className="small muted">{tr("{0} of {1} requests reused prompt tokens", [number(cache?.requestsReused ?? reused.filter(r => (r.cachedTokens ?? 0) > 0).length),number(cache?.requests ?? requests.length)])}</span> : null)}</div>
       {tr(cache?.enabled ? <div className="monitor-cache-bars"><div><div className="monitor-bar-reading"><span>{tr("Parked conversations")}</span><span className="muted num">{tr(number(cache.parked))} / {tr(number(cache.slots))}</span></div><ReadingBar label={tr("Parked conversations")} value={percent(cache.parked, cache.slots)}/></div><div><div className="monitor-bar-reading"><span>{tr("Their memory (RAM)")}</span><span className="muted num">{tr(number(cache.memoryGb, 1))} / {tr(number(cache.budgetGb, 1))}{tr(" GB")}</span></div><ReadingBar label={tr("Conversation cache memory")} value={percent(cache.memoryGb, cache.budgetGb)}/></div></div> : null)}
-      <dl className="monitor-cache-facts"><div><dt>{tr("Last request")}</dt><dd>{tr(lastCacheText)}</dd></div><div><dt>{tr("Reused since start")}</dt><dd>{tr(hasReading(reusedTotal) ? `${tokens(data.totals.cachedTokens)} tokens` : '—')}</dd></div>{tr(cache?.enabled ? <><div><dt>{tr("Parked / restored")}</dt><dd>{tr(number(cache.parks))} / {tr(number(cache.restores))}{tr(cache.evictions ? ` · ${number(cache.evictions)} evicted` : '')}</dd></div>{tr(cache.lastEvent ? <div><dt>{tr("Last switch")}</dt><dd>{tr(cache.lastEvent === 'parked' ? 'Parked' : 'Restored')} {tr(tokens(cache.lastTokens))}{tr(" tokens")}{tr(cache.lastAt ? ` · ${new Date(cache.lastAt * 1000).toLocaleTimeString(localeTag())}` : '')}</dd></div> : null)}</> : null)}</dl>
+      <dl className="monitor-cache-facts"><div><dt>{tr("Last request")}</dt><dd>{tr(lastCacheText)}</dd></div><div><dt>{tr("Reused since start")}</dt><dd>{tr(hasReading(reusedTotal) ? `${tokens(data.totals.cachedTokens)} tokens` : '—')}</dd></div>{tr(cache?.enabled ? <><div><dt>{tr("Parked / restored")}</dt><dd>{tr(number(cache.parks))} / {tr(number(cache.restores))}{tr(cache.evictions ? ` · ${number(cache.evictions)} evicted` : '')}</dd></div>{tr(cache.lastEvent ? <div><dt>{tr("Last switch")}</dt><dd>{tr(cache.lastEvent === 'parked' ? 'Parked' : 'Restored')} {tr(tokens(cache.lastTokens))}{tr(" tokens")}{tr(hasReading(cache.lastAt) && cache.lastAt > 0 ? ` · ${formatClock(cache.lastAt * 1000)}` : '')}</dd></div> : null)}</> : null)}</dl>
       <p className="small muted">{tr(cache?.enabled ? 'Parked conversations resume from their saved state. The oldest is removed when the cache fills.' : lastReused ? 'Follow-up requests can reuse the previous prompt’s cached tokens.' : 'Cache details appear when the engine reports prompt reuse.')}</p>
     </section> : null)}
     {tr(view === 'detailed' && data.mcp?.servers.length ? <section className="st-card monitor-mcp"><div className="section-toolbar"><h2 className="h4">{tr("MCP servers")}</h2><span className="small muted">{tr("{0} tools · {1} of {2} servers connected", [number(data.mcp.tools),number(data.mcp.servers.filter(server => ['ready','stopped'].includes(server.state)).length),number(data.mcp.servers.length)])}</span></div>{tr(data.mcp.servers.map(server => <div key={server.name}><div className="row row--between"><strong>{server.name}</strong><span className="small muted">{tr({ ready: 'Connected', starting: 'Starting', failed: 'Failed', stopped: 'Stopped', idle: 'Waiting' }[server.state] ?? server.state)}</span></div><p className="xs muted">{server.transport}{tr(server.transport ? ' · ' : '')}{tr(server.tools.length)}{tr(" tools")}{tr(server.info?.name ? ` · ${server.info.name}${server.info.version ? ` ${server.info.version}` : ''}` : '')}</p>{tr(server.error ? <p className="small inline-error">{tr(server.error)}</p> : null)}<div className="monitor-mcp-tools">{tr(server.tools.map(tool => <span key={tool.name} title={tr(tool.description)} className="st-badge">{tool.name}</span>))}</div></div>))}</section> : null)}

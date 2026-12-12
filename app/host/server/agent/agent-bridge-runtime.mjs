@@ -2,7 +2,7 @@
  * Harness runtime lifecycle, profile building, session mapping, host event dispatch,
  * and idle reaping for agent-bridge.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -55,8 +55,13 @@ export function createRuntimeManager(ctx) {
   }
   const persist = () => {
     const temp = `${sessionsFile}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(sessionMap, null, 2));
-    renameSync(temp, sessionsFile);
+    try {
+      writeFileSync(temp, JSON.stringify(sessionMap, null, 2));
+      renameSync(temp, sessionsFile);
+    } catch (error) {
+      try { rmSync(temp, { force: true }); } catch { /* ignore */ }
+      throw error;
+    }
   };
 
   let rt = null;
@@ -182,13 +187,15 @@ export function createRuntimeManager(ctx) {
   }
 
   function onHostEvent(runtime, value) {
+    if (!value || typeof value !== 'object') return;
     if (value.type === 'ready') { runtime.clientId = value.clientId; return; }
     if (value.type === 'waterfall' && value.event === 'approval/request') {
-      const r = value.request ?? {};
+      const r = value.request && typeof value.request === 'object' ? value.request : {};
       if (!r.callId) return;
       pending.set(`${value.agentId}:${r.callId}`, { eventId: value.eventId, sessionId: value.agentId, callId: r.callId, tool: r.toolName, reason: r.reason ?? null, at: Date.now(), clientId: runtime.clientId });
+      if (pending.size > 200) pending.delete(pending.keys().next().value);
     } else if (value.type === 'waterfall' && value.event === 'user-questions/request') {
-      const r = value.request ?? {};
+      const r = value.request && typeof value.request === 'object' ? value.request : {};
       const chatId = chatOfSession(value.agentId) ?? [...chats.values()].find(c => c.turn?.children.has(value.agentId))?.id;
       const turn = chatId ? chats.get(chatId)?.turn : null;
       const helper = turn?.children.get(r.strataHelperId ?? value.agentId);
@@ -200,6 +207,7 @@ export function createRuntimeManager(ctx) {
         const callId = helper ? `${helper.id}:${id}` : id;
         const agentName = helper?.cp.name;
         questions.set(`${chatId}:${callId}`, { chatId, eventId: value.eventId, sessionId: helper?.id ?? value.agentId, callId, items, agentName, at: Date.now(), clientId: runtime.clientId });
+        if (questions.size > 200) questions.delete(questions.keys().next().value);
         turn.announceQuestion({ type: 'agent-question', callId, questions: items, agentName });
       }
     } else if (value.type === 'cancel') {
@@ -222,8 +230,13 @@ export function createRuntimeManager(ctx) {
       harness: h, home, patchFile, cwd: workdir, env: { ...profile.env, STRATA_UPDATE_PAUSE_FILE: pauseMarker }, nodePath, logFile: join(root, 'harness.log'), pidFile: join(root, 'harness.pid'),
       onExit: exit => {
         log(`agent · the Harness process exited (code ${exit.code})`);
+        const exitingClientId = rt?.hp === hp ? rt.clientId : null;
         if (rt?.hp === hp) { lastError = 'The agent process stopped.'; rt = null; }
         for (const c of chats.values()) if (c.turn?.runtime.hp === hp) c.turn.abortFromRuntime('The agent process stopped before this turn finished.');
+        if (exitingClientId) {
+          for (const [k, v] of pending) if (v.clientId === exitingClientId) pending.delete(k);
+          for (const [k, v] of questions) if (v.clientId === exitingClientId) questions.delete(k);
+        }
       },
     });
     const info = await hp.start({ timeoutMs: startTimeoutMs });
@@ -304,6 +317,8 @@ export function createRuntimeManager(ctx) {
     clearIdleReap();
     for (const w of idleWaiters) w();
     idleWaiters.clear();
+    pending.clear();
+    questions.clear();
     const r = rt; rt = null;
     await stopRuntimeCleanly(r, { log });
   }
