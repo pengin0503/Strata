@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Strata RX 7800 XT (gfx1101 / ROCm 10.2) — One-Shot Unmeasured Benchmark Runner
+# Runs all unmeasured real-hardware optimization suites in order (fail-soft),
+# enforces hard invariants (STRATA_HC_Q8=0, STRATA_KV_FP8=0, 0-SSD PASS), and
+# writes ONE compact agy-ready Markdown report:
+#   bench_results/AGY_LATEST_UNMEASURED_BENCH_REPORT.md
+#
+# Usage:
+#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf
+#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf --quick
+#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf --build --include-sustained
+# ==============================================================================
+
+set -u
+set -o pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+# --- CLI Options ---
+MODEL_PATH="${STRATA_MODEL:-${MODEL:-}}"
+BIN_PATH="${STRATA_BIN:-}"
+OUT_DIR="$REPO_ROOT/bench_results"
+RUN_BUILD=0
+QUICK_MODE=0
+INCLUDE_SUSTAINED=0
+STAGE_TIMEOUT_SEC="${STRATA_BENCH_STAGE_TIMEOUT:-900}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model|-m)
+      MODEL_PATH="${2:-}"
+      shift 2
+      ;;
+    --bin|-b)
+      BIN_PATH="${2:-}"
+      shift 2
+      ;;
+    --out-dir|-o)
+      OUT_DIR="${2:-}"
+      shift 2
+      ;;
+    --build)
+      RUN_BUILD=1
+      shift
+      ;;
+    --quick)
+      QUICK_MODE=1
+      shift
+      ;;
+    --include-sustained)
+      INCLUDE_SUSTAINED=1
+      shift
+      ;;
+    --timeout)
+      STAGE_TIMEOUT_SEC="${2:-900}"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,15p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "[WARN] Unknown argument ignored: $1" >&2
+      shift
+      ;;
+  esac
+done
+
+# --- Hard Invariants (Always Enforced) ---
+export STRATA_HC_Q8=0
+export STRATA_KV_FP8=0
+export STRATA_GDN_QUANT_UNSAFE=0
+unset STRATA_DRIVE_TEMP 2>/dev/null || true
+
+# --- Auto-detect Strata Binary ---
+detect_strata_bin() {
+  local cand
+  for cand in \
+    "$BIN_PATH" \
+    "$REPO_ROOT/build-rocm/bin/strata" \
+    "$REPO_ROOT/build-linux-rocm/bin/strata" \
+    "$REPO_ROOT/build/bin/strata" \
+    "$REPO_ROOT/engine/build/bin/strata" \
+    "$REPO_ROOT/build-rocm/strata" \
+    "$REPO_ROOT/build/strata"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ "$RUN_BUILD" -eq 1 && -f "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh" ]]; then
+  echo "[INFO] Running tools/BUILD-STRATA-LINUX-ROCM102.sh..."
+  bash "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh" || echo "[WARN] Build script returned non-zero; continuing to binary detection."
+fi
+
+if [[ -z "$BIN_PATH" ]]; then
+  BIN_PATH="$(detect_strata_bin || true)"
+fi
+if [[ -n "$BIN_PATH" ]]; then
+  export STRATA_BIN="$BIN_PATH"
+fi
+if [[ -n "$MODEL_PATH" ]]; then
+  export STRATA_MODEL="$MODEL_PATH"
+  export MODEL="$MODEL_PATH"
+fi
+
+# --- Output Paths ---
+TS="$(date +%Y%m%d_%H%M%S)"
+TS_ISO="$(date -Iseconds)"
+RAW_DIR="$OUT_DIR/raw_${TS}"
+ARCHIVE_REPORT="$OUT_DIR/agy_unmeasured_bench_${TS}.md"
+LATEST_REPORT="$OUT_DIR/AGY_LATEST_UNMEASURED_BENCH_REPORT.md"
+mkdir -p "$RAW_DIR"
+
+# --- Helper Functions ---
+read_swap_used_mib() {
+  awk '
+    /^SwapTotal:/ { total=$2 }
+    /^SwapFree:/  { free=$2 }
+    END {
+      used = (total - free) / 1024.0;
+      if (used < 0) used = 0;
+      printf "%.1f", used;
+    }
+  ' /proc/meminfo 2>/dev/null || echo "N/A"
+}
+
+read_gpu_snapshot() {
+  local line="N/A"
+  if command -v amd-smi >/dev/null 2>&1; then
+    line="$(amd-smi static --asic 2>/dev/null | head -n 6 | tr '\n' ' ' | sed 's/  */ /g' || true)"
+  elif command -v rocm-smi >/dev/null 2>&1; then
+    line="$(rocm-smi --showproductname --showtemp --showmemuse 2>/dev/null | head -n 8 | tr '\n' ' ' | sed 's/  */ /g' || true)"
+  fi
+  echo "${line:-N/A}"
+}
+
+read_nvidia_snapshot() {
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader 2>/dev/null | tr '\n' '; ' || echo "none"
+  else
+    echo "none"
+  fi
+}
+
+extract_key_metrics() {
+  local log_file="$1"
+  local extracted
+  extracted="$(grep -E -i '(tok/s|tokens/s|prefill|decode|ttft|kld|delta_kld|Δkld|vram|t_mem|tmem|power|watt|pass|fail|skip|speedup|gain|0-ssd|swap)' "$log_file" 2>/dev/null | tail -n 6 | tr '\n' ' ' | sed 's/|/\\|/g; s/  */ /g' | cut -c1-220 || true)"
+  echo "${extracted:-see excerpt below}"
+}
+
+# --- Accumulators ---
+SUMMARY_ROWS=""
+DETAIL_SECTIONS=""
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+SWAP_START_MIB="$(read_swap_used_mib)"
+
+run_stage() {
+  local stage_id="$1"
+  local stage_label="$2"
+  local cmd_desc="$3"
+  local requires_model="$4"
+  shift 4
+
+  local safe_id
+  safe_id="$(echo "$stage_id" | tr -cs 'A-Za-z0-9_-' '_')"
+  local log_file="$RAW_DIR/${safe_id}.log"
+
+  echo "================================================================================"
+  echo "[STAGE $stage_id] $stage_label"
+  echo "================================================================================"
+
+  if [[ "$requires_model" -eq 1 && ( -z "$MODEL_PATH" || ! -e "$MODEL_PATH" ) ]]; then
+    echo "[SKIP] Model path not set or missing (--model /path/to/model.gguf)"
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    SUMMARY_ROWS="${SUMMARY_ROWS}| ${stage_id} | ${stage_label} | SKIP (no model) | 0s | 0.0 | Set \`--model\` |\n"
+    return 0
+  fi
+
+  local swap_before swap_after swap_delta t0 t1 dur rc status metrics excerpt
+  swap_before="$(read_swap_used_mib)"
+  t0="$(date +%s)"
+
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground "${STAGE_TIMEOUT_SEC}s" "$@" >"$log_file" 2>&1
+    rc=$?
+  else
+    "$@" >"$log_file" 2>&1
+    rc=$?
+  fi
+
+  t1="$(date +%s)"
+  dur="$((t1 - t0))s"
+  swap_after="$(read_swap_used_mib)"
+  swap_delta="$(awk -v a="$swap_after" -v b="$swap_before" 'BEGIN { printf "%.1f", (a - b) }' 2>/dev/null || echo "0.0")"
+
+  if [[ "$rc" -eq 0 ]]; then
+    status="PASS"
+    PASS_COUNT=$((PASS_COUNT + 1))
+  elif [[ "$rc" -eq 124 ]]; then
+    status="TIMEOUT(${STAGE_TIMEOUT_SEC}s)"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+  else
+    status="FAIL(rc=$rc)"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+  fi
+
+  metrics="$(extract_key_metrics "$log_file")"
+  echo "[RESULT $stage_id] $status in $dur (swap delta: ${swap_delta} MiB)"
+
+  SUMMARY_ROWS="${SUMMARY_ROWS}| ${stage_id} | ${stage_label} | ${status} | ${dur} | ${swap_delta} | ${metrics} |\n"
+
+  excerpt="$(tail -n 35 "$log_file" 2>/dev/null || true)"
+  DETAIL_SECTIONS="${DETAIL_SECTIONS}
+### ${stage_id}: ${stage_label} — \`${status}\` (${dur}, swap Δ=${swap_delta} MiB)
+- Command: \`${cmd_desc}\`
+- Raw log: \`${log_file#$REPO_ROOT/}\`
+
+\`\`\`text
+${excerpt}
+\`\`\`
+"
+}
+
+run_script_if_exists() {
+  local stage_id="$1"
+  local stage_label="$2"
+  local script_rel="$3"
+  local requires_model="$4"
+  shift 4
+
+  if [[ ! -f "$REPO_ROOT/$script_rel" ]]; then
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    SUMMARY_ROWS="${SUMMARY_ROWS}| ${stage_id} | ${stage_label} | SKIP (missing script) | 0s | 0.0 | \`${script_rel}\` not found |\n"
+    return 0
+  fi
+
+  run_stage "$stage_id" "$stage_label" "bash $script_rel $*" "$requires_model" bash "$REPO_ROOT/$script_rel" "$@"
+}
+
+# ==============================================================================
+# Execute Stages
+# ==============================================================================
+
+# Stage 0: Environment, GPU, Zero-Spill Pre-Checks
+run_script_if_exists "S0a" "ROCm Env Doctor" "tools/ROCM-ENV-DOCTOR-LINUX.sh" 0
+run_script_if_exists "S0b" "GFX1101 Display/Headless Detect" "tools/DETECT-GFX1101-HEADLESS-LINUX.sh" 0
+run_script_if_exists "S0c" "Zero-Spill SSD Audit" "tools/ZERO-SPILL-AUDIT-LINUX.sh" 0
+
+# Stage 1: Track 1 Cumulative KLD & Zero-Code A/B
+run_script_if_exists "S1" "Track 1 Cumulative ΔKLD + Zero-Code A/B" "tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh" 1
+
+# Stage 2: Pack 26-28 Universal Model-Agnostic Profiles A/B
+run_script_if_exists "S2" "Universal Model-Agnostic Profiles A/B (Pack 26-28)" "tools/BENCH-UNIVERSAL-MODEL-AGNOSTIC-AB-LINUX.sh" 1
+
+# Stage 3: SOTA Profile Presets A/B
+run_script_if_exists "S3" "SOTA Profile Presets A/B" "tools/BENCH-SOTA-PROFILES-AB-LINUX.sh" 1
+
+# Stage 4: Phase C Wave 8-11 & Wave X/Y A/B
+run_script_if_exists "S4a" "Phase C Wave 8-11 A/B" "tools/BENCH-PHASE-C-WAVE8-11-LINUX.sh" 1
+run_script_if_exists "S4b" "Wave X/Y A/B" "tools/BENCH-WAVE-XY-AB-LINUX.sh" 1
+
+# Stage 5: ROCm HIP Graph A/B
+run_script_if_exists "S5" "ROCm HIP Graph A/B" "tools/ROCM-HIPGRAPH-AB-LINUX.sh" 1
+
+# Stage 6-7: Extended Suites (skipped in --quick)
+if [[ "$QUICK_MODE" -eq 0 ]]; then
+  run_script_if_exists "S6a" "Long-Context RX 7800 XT Bench" "tools/BENCH-LONGCTX-RX7800XT-LINUX.sh" 1
+  run_script_if_exists "S6b" "Multi-Turn 20T Bench" "tools/BENCH-MULTITURN-20T-LINUX.sh" 1
+  run_script_if_exists "S7"  "Japanese Quality Gate Bench" "tools/BENCH-JAPANESE-QUALITY-LINUX.sh" 1
+else
+  SKIP_COUNT=$((SKIP_COUNT + 3))
+  SUMMARY_ROWS="${SUMMARY_ROWS}| S6a-S7 | LongCtx / MultiTurn-20T / JA Quality | SKIP (--quick) | 0s | 0.0 | Re-run without \`--quick\` |\n"
+fi
+
+# Stage 8: Optional 10-Min Sustained Thermal/Power Run
+if [[ "$INCLUDE_SUSTAINED" -eq 1 ]]; then
+  run_script_if_exists "S8" "Sustained 10-Min Thermal/Power Bench" "tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh" 1
+else
+  SKIP_COUNT=$((SKIP_COUNT + 1))
+  SUMMARY_ROWS="${SUMMARY_ROWS}| S8 | Sustained 10-Min Thermal/Power | SKIP (opt-in) | 0s | 0.0 | Pass \`--include-sustained\` |\n"
+fi
+
+# Stage 9: Desktop Linux ROCm Telemetry Unit Tests
+if command -v node >/dev/null 2>&1 && [[ -f "$REPO_ROOT/tests/rx7800xt-linux-rocm-telemetry.test.mjs" ]]; then
+  run_stage "S9" "Desktop Linux ROCm Telemetry Tests" "node --test tests/rx7800xt-linux-rocm-telemetry.test.mjs" 0 \
+    node --test "$REPO_ROOT/tests/rx7800xt-linux-rocm-telemetry.test.mjs"
+fi
+
+# ==============================================================================
+# Write Single Consolidated Markdown Report for agy
+# ==============================================================================
+SWAP_END_MIB="$(read_swap_used_mib)"
+ZERO_SSD_STATUS="PASS"
+if awk -v s="$SWAP_END_MIB" 'BEGIN { exit !(s > 0.0) }' 2>/dev/null; then
+  ZERO_SSD_STATUS="WARN (SwapUsed=${SWAP_END_MIB} MiB > 0)"
+fi
+
+GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+GIT_HEAD="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+CPU_MODEL="$(lscpu 2>/dev/null | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2; exit}' || echo unknown)"
+GPU_INFO="$(read_gpu_snapshot)"
+NV_INFO="$(read_nvidia_snapshot)"
+
+cat > "$ARCHIVE_REPORT" <<EOF
+# Strata RX 7800 XT — Consolidated Unmeasured Real-Hardware Benchmark Report
+
+> Generated for Antigravity (\`agy\`) pre-work grounding. Read the summary table first; inspect stage excerpts or raw logs only for FAIL/regression items.
+
+## Run Metadata & Hardware Snapshot
+- **Timestamp**: \`${TS_ISO}\`
+- **Git Branch / HEAD**: \`${GIT_BRANCH}\` @ \`${GIT_HEAD}\`
+- **Strata Binary**: \`${BIN_PATH:-NOT_FOUND}\`
+- **Model Path**: \`${MODEL_PATH:-NOT_SET}\`
+- **CPU**: \`${CPU_MODEL}\`
+- **AMD GPU / ROCm**: \`${GPU_INFO}\`
+- **Secondary NVIDIA GPU**: \`${NV_INFO}\`
+- **Hard Invariants**: \`STRATA_HC_Q8=0\`, \`STRATA_KV_FP8=0\`, \`STRATA_GDN_QUANT_UNSAFE=0\`
+- **0-SSD Swap Audit**: Start=\`${SWAP_START_MIB} MiB\`, End=\`${SWAP_END_MIB} MiB\` -> **${ZERO_SSD_STATUS}**
+- **Totals**: **PASS=${PASS_COUNT}** | **FAIL=${FAIL_COUNT}** | **SKIP=${SKIP_COUNT}** (quick=${QUICK_MODE}, sustained=${INCLUDE_SUSTAINED}, timeout=${STAGE_TIMEOUT_SEC}s)
+
+## Stage Summary Table
+
+| Stage | Suite | Status | Duration | Swap Δ (MiB) | Key Extracted Lines |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+$(printf "%b" "$SUMMARY_ROWS")
+
+## Stage Output Excerpts (Last 35 Lines Each)
+${DETAIL_SECTIONS}
+EOF
+
+cp "$ARCHIVE_REPORT" "$LATEST_REPORT"
+
+echo "================================================================================"
+echo "[DONE] PASS=$PASS_COUNT FAIL=$FAIL_COUNT SKIP=$SKIP_COUNT"
+echo "[REPORT] $LATEST_REPORT"
+echo "[ARCHIVE] $ARCHIVE_REPORT"
+echo "================================================================================"
