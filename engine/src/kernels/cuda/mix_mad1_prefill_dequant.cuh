@@ -367,6 +367,140 @@ mix_f16_wmma_gemm_128x128_kernel(
 // Software-pipelined 128x128x32 RDNA 3 WMMA FP16 GEMM (Wave 9B, STRATA_MIX_PF_WMMA_V2=1):
 // Prefetches next K-tile into registers BEFORE the 16 WMMA ops to overlap VRAM/L2 latency with compute
 // while preserving 20 KiB LDS (2 WG/CU occupancy) and bit-exact FP16 WMMA outputs.
+static inline bool env_mix_pf_wmma_v3() {
+    const char* v = std::getenv("STRATA_MIX_PF_WMMA_V3");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+// Wave 12: Double-buffered LDS 128x128 WMMA GEMM (STRATA_MIX_PF_WMMA_V3=1, default OFF).
+// Cuts __syncthreads() in half (1 barrier per BK=32 tile instead of 2) using 40 KiB ping-pong LDS.
+__global__ void __launch_bounds__(256, 1)
+mix_f16_wmma_gemm_128x128_v3_kernel(
+    const uint16_t* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K) {
+    constexpr int BM = 128, BN = 128, BK = 32, PAD = 8;
+    constexpr int STRIDE = BK + PAD;
+    __shared__ __align__(16) uint16_t sX[2][BM][STRIDE];
+    __shared__ __align__(16) uint16_t sW[2][BN][STRIDE];
+    static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA v3 ping-pong LDS exceeds gfx1101 64 KiB/CU");
+
+    const int num_pid_n = static_cast<int>(gridDim.x);
+    const int num_pid_m = static_cast<int>(gridDim.y);
+    const int pid = static_cast<int>(blockIdx.y) * num_pid_n + static_cast<int>(blockIdx.x);
+    constexpr int kGroupM = 8;
+    const int num_pid_in_group = kGroupM * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * kGroupM;
+    const int group_size_m = min(num_pid_m - first_pid_m, kGroupM);
+    const int pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m);
+    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+
+    const int m0 = pid_m * BM;
+    const int n0 = pid_n * BN;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int half = lane >> 4;
+    const int wm = wave_id >> 1;
+    const int wn = wave_id & 1;
+
+    mix_f8 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    const int ld_col = (tid & 3) * 8;
+    const int ld_row0 = tid >> 2;
+    const int ld_row1 = ld_row0 + 64;
+    const int gm0 = m0 + ld_row0;
+    const int gm1 = m0 + ld_row1;
+    const int gn0 = n0 + ld_row0;
+    const int gn1 = n0 + ld_row1;
+    const bool vm0 = (gm0 < M);
+    const bool vm1 = (gm1 < M);
+    const bool vn0 = (gn0 < N);
+    const bool vn1 = (gn1 < N);
+
+    int buf = 0;
+    *reinterpret_cast<uint4*>(&sX[0][ld_row0][ld_col]) =
+        vm0 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sX[0][ld_row1][ld_col]) =
+        vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sW[0][ld_row0][ld_col]) =
+        vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(&sW[0][ld_row1][ld_col]) =
+        vn1 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + ld_col) : make_uint4(0, 0, 0, 0);
+    mix_lds_barrier();
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int kn = k0 + BK;
+        const int nbuf = buf ^ 1;
+        uint4 nx0 = make_uint4(0, 0, 0, 0), nx1 = make_uint4(0, 0, 0, 0);
+        uint4 nw0 = make_uint4(0, 0, 0, 0), nw1 = make_uint4(0, 0, 0, 0);
+        if (kn < K) {
+            if (vm0) nx0 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm0) * K + kn + ld_col);
+            if (vm1) nx1 = *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + kn + ld_col);
+            if (vn0) nw0 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + kn + ld_col);
+            if (vn1) nw1 = *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + kn + ld_col);
+        }
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            const mix_h16 a0 = mix_wmma_ld16(&sX[buf][wm * 32 + sub][kk]);
+            const mix_h16 a1 = mix_wmma_ld16(&sX[buf][wm * 32 + 16 + sub][kk]);
+            const mix_h16 b0 = mix_wmma_ld16(&sW[buf][wn * 64 + sub][kk]);
+            const mix_h16 b1 = mix_wmma_ld16(&sW[buf][wn * 64 + 16 + sub][kk]);
+            const mix_h16 b2 = mix_wmma_ld16(&sW[buf][wn * 64 + 32 + sub][kk]);
+            const mix_h16 b3 = mix_wmma_ld16(&sW[buf][wn * 64 + 48 + sub][kk]);
+
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
+            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
+            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
+        }
+#endif
+        if (kn < K) {
+            *reinterpret_cast<uint4*>(&sX[nbuf][ld_row0][ld_col]) = nx0;
+            *reinterpret_cast<uint4*>(&sX[nbuf][ld_row1][ld_col]) = nx1;
+            *reinterpret_cast<uint4*>(&sW[nbuf][ld_row0][ld_col]) = nw0;
+            *reinterpret_cast<uint4*>(&sW[nbuf][ld_row1][ld_col]) = nw1;
+            mix_lds_barrier();
+            buf = nbuf;
+        }
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = n0 + wn * 64 + ni * 16 + sub;
+            if (col < N) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int row = m0 + wm * 32 + mi * 16 + r * 2 + half;
+                    if (row < M) {
+                        Y[static_cast<size_t>(row) * N + col] = acc[mi][ni][r];
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 2)
 mix_f16_wmma_gemm_128x128_v2_kernel(
     const uint16_t* __restrict__ X,
@@ -822,7 +956,14 @@ void mix_f16_wmma_gemm_f32(
     }
     if (M >= 128 && N >= 128) {
         const dim3 grid(static_cast<unsigned>((N + 127) / 128), static_cast<unsigned>((M + 127) / 128));
-        if (env_mix_pf_wmma_v2()) {
+        if (env_mix_pf_wmma_v3()) {
+            hipLaunchKernelGGL(
+                mix_f16_wmma_gemm_128x128_v3_kernel,
+                grid,
+                dim3(256),
+                0, s,
+                d_x_f16, d_w_f16, d_y_f32, M, N, K);
+        } else if (env_mix_pf_wmma_v2()) {
             hipLaunchKernelGGL(
                 mix_f16_wmma_gemm_128x128_v2_kernel,
                 grid,
