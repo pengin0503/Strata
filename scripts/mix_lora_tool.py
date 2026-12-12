@@ -214,7 +214,7 @@ LORA_ALPHA_CATALOG: Dict[str, Dict[str, Any]] = {
         "display_name": "Pi Coding Agent 070",
         "repo": "AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
         "hf_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Pi-LoRA",
-        "hf_file_path": "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
+        "hf_file_path": "adapter.gguf",
         "filename": "Qwen4-35B-A3B-Pi-LoRA-f16.gguf",
         "recommended_scale": 0.5,
         "scale_bounds": (0.35, 0.8),
