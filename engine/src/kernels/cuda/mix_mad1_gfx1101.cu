@@ -5738,4 +5738,345 @@ void mix_moe_lora_down_general_add_f16_f32(
         d_A_exps_f16, d_B_exps_f16, d_gu, d_top_ids, d_down_tmp, n_ff, D, R, scale);
 }
 
+
+namespace {
+
+struct MixLoraBatchParam {
+    StrataMixLoraSlotArg slots[kMixLoraBatchMaxSlots];
+    int n_slots;
+};
+
+// Shared block-level fused Multi-LoRA GEMV core (256 threads = 8 Wave32s, 256 output rows/block).
+// Loads input vector x into __shared__ LDS once per K-tile, skips slots where eff_scale == 0.0f,
+// computes z_i = A_i @ x in FP32, and accumulates y += eff_scale_i * B_i @ z_i in FP32 before
+// writing back to y_row once.
+__device__ __forceinline__ void mix_lora_batch_gemv_block_device(
+    const uint16_t* const A_ptrs[kMixLoraBatchMaxSlots],
+    const uint16_t* const B_ptrs[kMixLoraBatchMaxSlots],
+    const int ranks[kMixLoraBatchMaxSlots],
+    const float scales[kMixLoraBatchMaxSlots],
+    int n_slots,
+    const float* __restrict__ x_row,
+    float* __restrict__ y_row,
+    int N_out,
+    int K_in) {
+    constexpr int kTileK = 256;
+    constexpr int kMaxSmemZ = 512;
+    __shared__ alignas(16) float s_x[kTileK];
+    __shared__ float s_z[kMaxSmemZ];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n = static_cast<int>(blockIdx.x) * 256 + tid;
+
+    int z_off[kMixLoraBatchMaxSlots];
+    int total_rank = 0;
+    for (int si = 0; si < n_slots; ++si) {
+        if (scales[si] == 0.0f || !A_ptrs[si] || !B_ptrs[si] || ranks[si] <= 0) {
+            z_off[si] = -1;
+        } else {
+            z_off[si] = total_rank;
+            total_rank += ranks[si];
+        }
+    }
+    if (total_rank == 0) return;
+
+    const bool k_aligned4 = ((K_in & 3) == 0);
+    float y_acc = 0.0f;
+
+    if (total_rank <= kMaxSmemZ) {
+        for (int i = tid; i < total_rank; i += 256) {
+            s_z[i] = 0.0f;
+        }
+        __syncthreads();
+
+        // Stage 1: load each K-tile of x into LDS once and compute z_i = A_i @ x for all active slots.
+        for (int k_base = 0; k_base < K_in; k_base += kTileK) {
+            const int tile_len = (k_base + kTileK <= K_in) ? kTileK : (K_in - k_base);
+            if (tid < tile_len) {
+                s_x[tid] = x_row[k_base + tid];
+            }
+            __syncthreads();
+
+            for (int si = 0; si < n_slots; ++si) {
+                if (z_off[si] < 0) continue;
+                const int R = ranks[si];
+                const int z0 = z_off[si];
+                const uint16_t* A_base = A_ptrs[si];
+                const bool a_aligned8 = k_aligned4 && ((reinterpret_cast<uintptr_t>(A_base) & 7u) == 0u);
+
+                for (int r = wid; r < R; r += 8) {
+                    const uint16_t* a_row = A_base + static_cast<size_t>(r) * K_in + k_base;
+                    float dot = 0.0f;
+                    if (tile_len == kTileK && a_aligned8) {
+                        const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
+                        const float4* x4 = reinterpret_cast<const float4*>(s_x);
+                        for (int i = lane; i < 64; i += 32) {
+                            const uint2 w = a2[i];
+                            const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
+                            const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
+                            const float4 xv = x4[i];
+                            dot = fmaf(fa.x, xv.x, dot);
+                            dot = fmaf(fa.y, xv.y, dot);
+                            dot = fmaf(fb.x, xv.z, dot);
+                            dot = fmaf(fb.y, xv.w, dot);
+                        }
+                    } else {
+                        for (int j = lane; j < tile_len; j += 32) {
+                            const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
+                            dot = fmaf(aw, s_x[j], dot);
+                        }
+                    }
+                    dot = wave32_sum_dpp(dot);
+                    if (lane == 0) {
+                        s_z[z0 + r] += dot;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        // Stage 2: accumulate y += eff_scale_i * (B_i @ z_i) in FP32 across all active slots, then write once.
+        if (n < N_out) {
+            for (int si = 0; si < n_slots; ++si) {
+                if (z_off[si] < 0) continue;
+                const int R = ranks[si];
+                const int z0 = z_off[si];
+                const uint16_t* b_row = B_ptrs[si] + static_cast<size_t>(n) * R;
+                float slot_acc = 0.0f;
+                if ((R & 1) == 0 && (reinterpret_cast<uintptr_t>(b_row) & 3u) == 0u) {
+                    const int r2 = R >> 1;
+                    const uint32_t* b2 = reinterpret_cast<const uint32_t*>(b_row);
+                    for (int i = 0; i < r2; ++i) {
+                        const uint32_t bv = b2[i];
+                        const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
+                        slot_acc = fmaf(bf.x, s_z[z0 + i * 2], slot_acc);
+                        slot_acc = fmaf(bf.y, s_z[z0 + i * 2 + 1], slot_acc);
+                    }
+                } else {
+                    for (int r = 0; r < R; ++r) {
+                        const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r]));
+                        slot_acc = fmaf(bw, s_z[z0 + r], slot_acc);
+                    }
+                }
+                y_acc = fmaf(scales[si], slot_acc, y_acc);
+            }
+            y_row[n] += y_acc;
+        }
+        return;
+    }
+
+    // Fallback when combined rank across slots exceeds kMaxSmemZ: process rank slices into s_z.
+    for (int si = 0; si < n_slots; ++si) {
+        if (z_off[si] < 0) continue;
+        const int R = ranks[si];
+        const uint16_t* A_base = A_ptrs[si];
+        const uint16_t* B_base = B_ptrs[si];
+        const bool a_aligned8 = k_aligned4 && ((reinterpret_cast<uintptr_t>(A_base) & 7u) == 0u);
+
+        for (int r_base = 0; r_base < R; r_base += kMaxSmemZ) {
+            const int r_len = (r_base + kMaxSmemZ <= R) ? kMaxSmemZ : (R - r_base);
+            for (int i = tid; i < r_len; i += 256) {
+                s_z[i] = 0.0f;
+            }
+            __syncthreads();
+
+            for (int k_base = 0; k_base < K_in; k_base += kTileK) {
+                const int tile_len = (k_base + kTileK <= K_in) ? kTileK : (K_in - k_base);
+                if (tid < tile_len) {
+                    s_x[tid] = x_row[k_base + tid];
+                }
+                __syncthreads();
+
+                for (int r_loc = wid; r_loc < r_len; r_loc += 8) {
+                    const uint16_t* a_row = A_base + static_cast<size_t>(r_base + r_loc) * K_in + k_base;
+                    float dot = 0.0f;
+                    if (tile_len == kTileK && a_aligned8) {
+                        const uint2* a2 = reinterpret_cast<const uint2*>(a_row);
+                        const float4* x4 = reinterpret_cast<const float4*>(s_x);
+                        for (int i = lane; i < 64; i += 32) {
+                            const uint2 w = a2[i];
+                            const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&w.x));
+                            const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
+                            const float4 xv = x4[i];
+                            dot = fmaf(fa.x, xv.x, dot);
+                            dot = fmaf(fa.y, xv.y, dot);
+                            dot = fmaf(fb.x, xv.z, dot);
+                            dot = fmaf(fb.y, xv.w, dot);
+                        }
+                    } else {
+                        for (int j = lane; j < tile_len; j += 32) {
+                            const float aw = __half2float(*reinterpret_cast<const __half*>(&a_row[j]));
+                            dot = fmaf(aw, s_x[j], dot);
+                        }
+                    }
+                    dot = wave32_sum_dpp(dot);
+                    if (lane == 0) {
+                        s_z[r_loc] += dot;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (n < N_out) {
+                const uint16_t* b_row = B_base + static_cast<size_t>(n) * R + r_base;
+                float chunk_acc = 0.0f;
+                for (int r_loc = 0; r_loc < r_len; ++r_loc) {
+                    const float bw = __half2float(*reinterpret_cast<const __half*>(&b_row[r_loc]));
+                    chunk_acc = fmaf(bw, s_z[r_loc], chunk_acc);
+                }
+                y_acc = fmaf(scales[si], chunk_acc, y_acc);
+            }
+            __syncthreads();
+        }
+    }
+    if (n < N_out) {
+        y_row[n] += y_acc;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+mix_lora_batch_2d_f16_kernel(
+    MixLoraBatchParam param,
+    const float* __restrict__ d_x,
+    float* __restrict__ d_y,
+    int N_out,
+    int K_in) {
+    const int t = static_cast<int>(blockIdx.y);
+    const float* x_row = d_x + static_cast<size_t>(t) * K_in;
+    float* y_row = d_y + static_cast<size_t>(t) * N_out;
+
+    const uint16_t* A_ptrs[kMixLoraBatchMaxSlots];
+    const uint16_t* B_ptrs[kMixLoraBatchMaxSlots];
+    int ranks[kMixLoraBatchMaxSlots];
+    float scales[kMixLoraBatchMaxSlots];
+    for (int si = 0; si < param.n_slots; ++si) {
+        A_ptrs[si] = param.slots[si].A_f16;
+        B_ptrs[si] = param.slots[si].B_f16;
+        ranks[si] = param.slots[si].rank;
+        scales[si] = param.slots[si].eff_scale;
+    }
+
+    mix_lora_batch_gemv_block_device(
+        A_ptrs, B_ptrs, ranks, scales, param.n_slots, x_row, y_row, N_out, K_in);
+}
+
+__global__ void __launch_bounds__(256)
+mix_lora_batch_3d_moe_f16_kernel(
+    MixLoraBatchParam param,
+    const float* __restrict__ d_x,
+    const int32_t* __restrict__ d_top_ids,
+    float* __restrict__ d_y,
+    int top_k,
+    int N_out,
+    int K_in,
+    int broadcast_x) {
+    const int eslot = static_cast<int>(blockIdx.y);
+    const int e = d_top_ids[eslot];
+    if (e < 0) return;
+
+    const int x_idx = broadcast_x ? (eslot / top_k) : eslot;
+    const float* x_row = d_x + static_cast<size_t>(x_idx) * K_in;
+    float* y_row = d_y + static_cast<size_t>(eslot) * N_out;
+
+    const uint16_t* A_ptrs[kMixLoraBatchMaxSlots];
+    const uint16_t* B_ptrs[kMixLoraBatchMaxSlots];
+    int ranks[kMixLoraBatchMaxSlots];
+    float scales[kMixLoraBatchMaxSlots];
+    for (int si = 0; si < param.n_slots; ++si) {
+        const StrataMixLoraSlotArg& s = param.slots[si];
+        if (s.eff_scale == 0.0f || !s.A_f16 || !s.B_f16 || s.rank <= 0 || (s.n_exp > 0 && e >= s.n_exp)) {
+            A_ptrs[si] = nullptr;
+            B_ptrs[si] = nullptr;
+            ranks[si] = 0;
+            scales[si] = 0.0f;
+        } else {
+            A_ptrs[si] = s.A_f16 + static_cast<size_t>(e) * static_cast<size_t>(s.rank) * static_cast<size_t>(K_in);
+            B_ptrs[si] = s.B_f16 + static_cast<size_t>(e) * static_cast<size_t>(N_out) * static_cast<size_t>(s.rank);
+            ranks[si] = s.rank;
+            scales[si] = s.eff_scale;
+        }
+    }
+
+    mix_lora_batch_gemv_block_device(
+        A_ptrs, B_ptrs, ranks, scales, param.n_slots, x_row, y_row, N_out, K_in);
+}
+
+}  // namespace
+
+void launch_mix_lora_batch_2d_f16(
+    const StrataMixLoraSlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    float* d_y,
+    int T,
+    int N_out,
+    int K_in,
+    void* stream) {
+    if (!slots || n_slots <= 0 || !d_x || !d_y || T <= 0 || N_out <= 0 || K_in <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(T));
+
+    for (int base = 0; base < n_slots; base += kMixLoraBatchMaxSlots) {
+        MixLoraBatchParam param{};
+        const int count = (base + kMixLoraBatchMaxSlots <= n_slots) ? kMixLoraBatchMaxSlots : (n_slots - base);
+        param.n_slots = count;
+        bool any_active = false;
+        for (int i = 0; i < count; ++i) {
+            param.slots[i] = slots[base + i];
+            if (param.slots[i].A_f16 && param.slots[i].B_f16 &&
+                param.slots[i].rank > 0 && param.slots[i].eff_scale != 0.0f) {
+                any_active = true;
+            }
+        }
+        if (!any_active) continue;
+        hipLaunchKernelGGL(
+            mix_lora_batch_2d_f16_kernel,
+            grid,
+            dim3(256),
+            0, s,
+            param, d_x, d_y, N_out, K_in);
+    }
+}
+
+void launch_mix_lora_batch_3d_moe_f16(
+    const StrataMixLoraSlotArg* slots,
+    int n_slots,
+    const float* d_x,
+    const int32_t* d_top_ids,
+    float* d_y,
+    int T,
+    int top_k,
+    int N_out,
+    int K_in,
+    void* stream,
+    bool broadcast_x) {
+    const int n_eslots = T * top_k;
+    if (!slots || n_slots <= 0 || !d_x || !d_top_ids || !d_y || n_eslots <= 0 || top_k <= 0 || N_out <= 0 || K_in <= 0) return;
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(n_eslots));
+
+    for (int base = 0; base < n_slots; base += kMixLoraBatchMaxSlots) {
+        MixLoraBatchParam param{};
+        const int count = (base + kMixLoraBatchMaxSlots <= n_slots) ? kMixLoraBatchMaxSlots : (n_slots - base);
+        param.n_slots = count;
+        bool any_active = false;
+        for (int i = 0; i < count; ++i) {
+            param.slots[i] = slots[base + i];
+            if (param.slots[i].A_f16 && param.slots[i].B_f16 &&
+                param.slots[i].rank > 0 && param.slots[i].eff_scale != 0.0f) {
+                any_active = true;
+            }
+        }
+        if (!any_active) continue;
+        hipLaunchKernelGGL(
+            mix_lora_batch_3d_moe_f16_kernel,
+            grid,
+            dim3(256),
+            0, s,
+            param, d_x, d_top_ids, d_y, top_k, N_out, K_in, broadcast_x ? 1 : 0);
+    }
+}
+
 }  // namespace strata::kernels

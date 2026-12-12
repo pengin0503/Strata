@@ -626,10 +626,19 @@ struct MixRuntime {
         check_hip(hipStreamSynchronize(stream), "init sync");
     }
 
+    static bool has_active_lora(const std::vector<DenseLoraGpu>& list) {
+        for (const auto& p : list) {
+            if (p.scale == 0.0f) continue;
+            if (p.A && p.B && p.rank > 0) return true;
+        }
+        return false;
+    }
+
     void apply_dense_lora_list(const std::vector<DenseLoraGpu>& list, const float* d_in,
                                float* d_z_buf, float* d_out, int T, int N_out, int K_in, hipStream_t st) const {
         for (const auto& p : list) {
-            if (!p.A || !p.B || p.rank <= 0 || p.scale == 0.0f) continue;
+            if (p.scale == 0.0f) continue;
+            if (!p.A || !p.B || p.rank <= 0) continue;
             strata::kernels::mix_dense_lora_add_f16_f32(
                 p.A, p.B, d_in, d_z_buf, d_out, T, N_out, p.rank, K_in, p.scale, st);
         }
@@ -642,8 +651,8 @@ struct MixRuntime {
             for (size_t i = 0; i < layer.gdn_qkv.size(); ++i) {
                 const auto& q = layer.gdn_qkv[i];
                 const auto& z = layer.gdn_z[i];
-                if (!q.A || !q.B || !z.B || q.rank <= 0) continue;
                 if (q.scale == 0.0f && z.scale == 0.0f) continue;
+                if (!q.A || !q.B || !z.B || q.rank <= 0) continue;
                 if (q.scale != 0.0f && z.scale != 0.0f) {
                     strata::kernels::mix_dense_lora_pair_shared_a_add_f16_f32(
                         q.A, q.B, z.B, d_in, d_z_buf, d_out_qkv, d_out_z,
@@ -917,6 +926,72 @@ struct MixRuntime {
         return true;
     }
 
+    bool set_lora_layer_mask(int adapter_id, int start_layer, int end_layer, float new_user_scale) {
+        if (adapter_id < 0 || adapter_id >= loaded_lora_count || !std::isfinite(new_user_scale)) {
+            return false;
+        }
+        if (start_layer < 0 || end_layer < start_layer || end_layer >= kLayers) {
+            return false;
+        }
+        auto update_vec = [&](std::vector<DenseLoraGpu>& v) {
+            for (auto& e : v) {
+                if (e.adapter_id == adapter_id) {
+                    e.scale = e.base_ratio * new_user_scale;
+                }
+            }
+        };
+        if (!layer_loras.empty()) {
+            const int hi = std::min(end_layer, static_cast<int>(layer_loras.size()) - 1);
+            for (int il = start_layer; il <= hi; ++il) {
+                auto& L = layer_loras[static_cast<size_t>(il)];
+                update_vec(L.attn_q);
+                update_vec(L.attn_k);
+                update_vec(L.attn_v);
+                update_vec(L.gdn_qkv);
+                update_vec(L.gdn_z);
+                update_vec(L.attn_out);
+                update_vec(L.sh_gate);
+                update_vec(L.sh_up);
+                update_vec(L.sh_down);
+                update_vec(L.moe_down);
+            }
+        }
+        invalidate_graphs();
+        return true;
+    }
+
+    int active_lora_count() const {
+        if (loaded_lora_count <= 0) return 0;
+        std::vector<uint8_t> active(static_cast<size_t>(loaded_lora_count), 0);
+        auto scan_vec = [&](const std::vector<DenseLoraGpu>& v) {
+            for (const auto& e : v) {
+                if (e.scale == 0.0f) continue;
+                if (!e.A || !e.B || e.rank <= 0) continue;
+                if (e.adapter_id >= 0 && e.adapter_id < loaded_lora_count) {
+                    active[static_cast<size_t>(e.adapter_id)] = 1;
+                }
+            }
+        };
+        scan_vec(lm_head_loras);
+        for (const auto& L : layer_loras) {
+            scan_vec(L.attn_q);
+            scan_vec(L.attn_k);
+            scan_vec(L.attn_v);
+            scan_vec(L.gdn_qkv);
+            scan_vec(L.gdn_z);
+            scan_vec(L.attn_out);
+            scan_vec(L.sh_gate);
+            scan_vec(L.sh_up);
+            scan_vec(L.sh_down);
+            scan_vec(L.moe_down);
+        }
+        int n_active = 0;
+        for (uint8_t flag : active) {
+            if (flag) ++n_active;
+        }
+        return n_active;
+    }
+
     void hc_read(const strata::core::Mix1HcWeights& hw) {
         strata::q4lite::gpu::hc_norm(d_h, hw.norm, 1, kHc, kD, kEps, d_hn, stream);
         strata::kernels::mix_hc_down_inject_bf16_f32(
@@ -1062,7 +1137,7 @@ struct MixRuntime {
                 apply_dense_lora_list(layer_loras[il].sh_gate, d_x, d_layer_lora_z2, d_sh_g, N, kIShared, kD, stream2);
                 apply_dense_lora_list(layer_loras[il].sh_up, d_x, d_layer_lora_z2, d_sh_u, N, kIShared, kD, stream2);
             }
-            const bool need_sh_lora = (has_layer_lora && !layer_loras[il].sh_down.empty());
+            const bool need_sh_lora = (has_layer_lora && has_active_lora(layer_loras[il].sh_down));
             if (use_micro_fuse && !need_sh_lora) {
                 strata::kernels::mix_swiglu_fwht128_batch_f32(d_sh_g, d_sh_u, d_sh_ar, N, kIShared, stream2);
             } else {
@@ -1087,7 +1162,8 @@ struct MixRuntime {
                     d_gu, d_hrot, d_down_tmp, d_dedup_plan, N, kTopK, kD, kIMoe, kMadA, kMadB, stream);
                 if (has_layer_lora) {
                     for (const auto& mp : layer_loras[il].moe_down) {
-                        if (mp.rank >= 1 && mp.rank <= 64 && mp.scale != 0.0f) {
+                        if (mp.scale == 0.0f) continue;
+                        if (mp.rank >= 1 && mp.rank <= 64) {
                             strata::kernels::mix_moe_lora_down_general_add_f16_f32(
                                 mp.A, mp.B, d_gu, d_ridx, d_down_tmp,
                                 N, kTopK, kIMoe, kD, mp.rank, mp.scale, stream);
@@ -1113,7 +1189,8 @@ struct MixRuntime {
         const auto& head = model.lm_head();
         strata::kernels::mix_i8_bf16g_gemv_batch_f32(head.d_codes, head.d_scale_bf16, d_x, d_logits, N, head.N, head.K, stream);
         for (const auto& lp : lm_head_loras) {
-            if (lp.A && lp.B && lp.rank > 0 && lp.scale != 0.0f) {
+            if (lp.scale == 0.0f) continue;
+            if (lp.A && lp.B && lp.rank > 0) {
                 strata::kernels::mix_lm_head_lora_add_f16_f32(
                     lp.A, lp.B, d_x, d_lora_z, d_logits, N, head.N, lp.rank, head.K, lp.scale, stream);
             }
@@ -1328,7 +1405,8 @@ struct MixRuntime {
             const auto& head = model.lm_head();
             strata::kernels::mix_i8_bf16g_gemv_f32(head.d_codes, head.d_scale_bf16, d_x, d_logits, head.N, head.K, stream);
             for (const auto& lp : lm_head_loras) {
-                if (lp.A && lp.B && lp.rank > 0 && lp.scale != 0.0f) {
+                if (lp.scale == 0.0f) continue;
+                if (lp.A && lp.B && lp.rank > 0) {
                     strata::kernels::mix_lm_head_lora_add_f16_f32(
                         lp.A, lp.B, d_x, d_lora_z, d_logits, 1, head.N, lp.rank, head.K, lp.scale, stream);
                 }
@@ -1632,6 +1710,7 @@ struct MixRuntime {
                                       const float* d_in_f32, float* d_out_f32,
                                       int M_rows, int N_out, int K_in) {
             for (const auto& lp : list) {
+                if (lp.scale == 0.0f) continue;
                 pf_dense_lora_add(lp.A, lp.B, d_in_f32, d_out_f32, M_rows, N_out, lp.rank, K_in, lp.scale);
             }
         };
@@ -1801,7 +1880,7 @@ struct MixRuntime {
                 strata::q4lite::gpu::hc_inject(p_h, p_y, p_raw, n, kHc, kD, stream);
 
                 hc_read_pf(L.hc_mlp, n);
-                const bool pf_need_sh_lora = (has_layer_lora && !layer_loras[il].sh_down.empty());
+                const bool pf_need_sh_lora = (has_layer_lora && has_active_lora(layer_loras[il].sh_down));
                 if (use_pf_fuse && !pf_need_sh_lora) {
                     strata::kernels::mix_fwht128_batch_to_f16(p_x, p_xr, p_x_bf16, n, kD, stream);
                     mad1_gemm_pre(L.moe.sh_gate, p_x_bf16, p_shg, n);
@@ -1881,7 +1960,7 @@ struct MixRuntime {
                 } else {
                     check_hip(hipMemcpyAsync(p_scatter_w, h_scatter_w_p, static_cast<size_t>(M_slots) * sizeof(float), hipMemcpyHostToDevice, stream), "pf sw H2D");
                 }
-                if (has_layer_lora && !layer_loras[il].moe_down.empty()) {
+                if (has_layer_lora && has_active_lora(layer_loras[il].moe_down)) {
                     check_hip(hipMemcpyAsync(p_slot_eid, h_slot_eid_p, static_cast<size_t>(M_slots) * sizeof(int), hipMemcpyHostToDevice, stream), "pf slot_eid H2D");
                 }
                 if (n_tasks > 0) {
@@ -1921,7 +2000,8 @@ struct MixRuntime {
                 }
                 if (has_layer_lora) {
                     for (const auto& mp : layer_loras[il].moe_down) {
-                        if (mp.rank >= 1 && mp.rank <= 64 && mp.scale != 0.0f) {
+                        if (mp.scale == 0.0f) continue;
+                        if (mp.rank >= 1 && mp.rank <= 64) {
                             strata::kernels::mix_moe_lora_down_general_add_f16_f32(
                                 mp.A, mp.B, p_gu, p_slot_eid, p_dn_out,
                                 n, kTopK, kIMoe, kD, mp.rank, mp.scale, stream);
@@ -2217,7 +2297,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         for (const auto& lp : rt.lm_head_loras) {
-            if (lp.A && lp.B && lp.rank > 0 && lp.scale != 0.0f) {
+            if (lp.scale == 0.0f) continue;
+            if (lp.A && lp.B && lp.rank > 0) {
                 mtp.add_lora(lp.A, lp.B, lp.rank, lp.scale);
             }
         }
@@ -2288,8 +2369,8 @@ int main(int argc, char** argv) {
         std::string model_base = mix_path;
         auto slash = model_base.find_last_of("/\\");
         if (slash != std::string::npos) model_base = model_base.substr(slash + 1);
-        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0 loras=%d",
-              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off", rt.loaded_lora_count);
+        proto("INFO engine=strata-mix-serve-0 arch=qwen4exp_mix1 backend=hip model=%s layers=40 vocab=%zu chunk=%d session_reuse=1 kv=%s spec=%s images=0 loras=%d lora_active=%d",
+              model_base.c_str(), vocab.size(), prefill_chunk, kv_name.c_str(), enable_spec ? "mtp" : "off", rt.loaded_lora_count, rt.active_lora_count());
         proto("READY %d stop", rt.max_ctx);
 
         std::vector<int32_t> resident;
@@ -2310,7 +2391,7 @@ int main(int argc, char** argv) {
                     proto("LORA %zu scale=%.6f rank=%d tensors=%d path=%s",
                           i, lm.scale, lm.max_rank, lm.tensor_count, lm.path.c_str());
                 }
-                proto("OK LORA_LIST count=%zu", rt.loaded_loras.size());
+                proto("OK LORA_LIST count=%zu lora_active=%d", rt.loaded_loras.size(), rt.active_lora_count());
                 continue;
             }
             if (line == "LORA_SCALE" || line.rfind("LORA_SCALE ", 0) == 0) {
@@ -2351,8 +2432,64 @@ int main(int argc, char** argv) {
                     if (!mtp.lm_head_loras.empty()) {
                         mtp.lora_eff_scale = mtp.lm_head_loras[0].scale;
                     }
+                    mtp.invalidate_graphs();
                 }
                 proto("OK LORA_SCALE idx=%d scale=%.6f", idx, new_scale);
+                continue;
+            }
+            if (line == "LORA_LAYER_MASK" || line.rfind("LORA_LAYER_MASK ", 0) == 0) {
+                std::istringstream lss(line);
+                std::string lcmd, idx_str, start_str, end_str, scale_str, extra;
+                if (!(lss >> lcmd >> idx_str)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                errno = 0;
+                char* idx_end = nullptr;
+                const long idx_val = std::strtol(idx_str.c_str(), &idx_end, 10);
+                if (idx_end == idx_str.c_str() || *idx_end != '\0' || errno == ERANGE ||
+                    idx_val < 0 || idx_val >= static_cast<long>(rt.loaded_lora_count)) {
+                    proto("ERR invalid_lora_index");
+                    continue;
+                }
+                const int idx = static_cast<int>(idx_val);
+                if (!(lss >> start_str >> end_str)) {
+                    proto("ERR invalid_layer_range");
+                    continue;
+                }
+                errno = 0;
+                char* start_end = nullptr;
+                const long start_val = std::strtol(start_str.c_str(), &start_end, 10);
+                if (start_end == start_str.c_str() || *start_end != '\0' || errno == ERANGE) {
+                    proto("ERR invalid_layer_range");
+                    continue;
+                }
+                errno = 0;
+                char* end_end = nullptr;
+                const long end_val = std::strtol(end_str.c_str(), &end_end, 10);
+                if (end_end == end_str.c_str() || *end_end != '\0' || errno == ERANGE ||
+                    start_val < 0 || end_val < start_val || end_val >= static_cast<long>(MixRuntime::kLayers)) {
+                    proto("ERR invalid_layer_range");
+                    continue;
+                }
+                const int start_layer = static_cast<int>(start_val);
+                const int end_layer = static_cast<int>(end_val);
+                if (!(lss >> scale_str) || (lss >> extra)) {
+                    proto("ERR invalid_lora_scale");
+                    continue;
+                }
+                errno = 0;
+                char* scale_end = nullptr;
+                const float new_scale = std::strtof(scale_str.c_str(), &scale_end);
+                if (scale_end == scale_str.c_str() || *scale_end != '\0' || !std::isfinite(new_scale)) {
+                    proto("ERR invalid_lora_scale");
+                    continue;
+                }
+                if (!rt.set_lora_layer_mask(idx, start_layer, end_layer, new_scale)) {
+                    proto("ERR invalid_layer_range");
+                    continue;
+                }
+                proto("OK LORA_LAYER_MASK idx=%d start=%d end=%d scale=%.6f", idx, start_layer, end_layer, new_scale);
                 continue;
             }
             if (line.rfind("GEN ", 0) != 0) {
