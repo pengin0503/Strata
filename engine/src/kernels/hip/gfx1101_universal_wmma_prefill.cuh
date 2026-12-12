@@ -98,7 +98,7 @@ inline std::size_t universal_wmma_splitk_budget_bytes() noexcept {
 #if defined(__HIPCC__)
 
 inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
-    static std::atomic<int> cache[64];  // 0 unknown, 1 no, 2 yes
+    static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
     int c = cache[dev].load(std::memory_order_acquire);
     if (c == 0) {
@@ -125,38 +125,22 @@ inline bool device_is_gfx11_or_gfx12(int dev) noexcept {
 #define STRATA_UWMMA_GFX11 0
 #endif
 
-#if defined(__gfx1200__) || defined(__gfx1201__)
-#define STRATA_UWMMA_GFX12 1
-#else
-#define STRATA_UWMMA_GFX12 0
+#define STRATA_UWMMA_HAS_WMMA STRATA_UWMMA_GFX11
+
+#if STRATA_UWMMA_HAS_WMMA && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_universal_wmma_prefill.cuh requires Wave32");
 #endif
 
-#define STRATA_UWMMA_HAS_WMMA (STRATA_UWMMA_GFX11 || STRATA_UWMMA_GFX12)
-
-#if defined(__gfx1101__)
 #define STRATA_UWMMA_LAUNCH_BOUNDS __launch_bounds__(128, 2)
-#else
-#define STRATA_UWMMA_LAUNCH_BOUNDS __launch_bounds__(128)
-#endif
 
 namespace dev {
 
 using f32x8_t = float __attribute__((ext_vector_type(8)));
-
-#if STRATA_UWMMA_GFX11
 using f16_frag_t = _Float16 __attribute__((ext_vector_type(16)));
-#else
-using f16_frag_t = _Float16 __attribute__((ext_vector_type(8)));
-#endif
 
-/// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier on gfx11; dscnt(0) on gfx12).
+/// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier on gfx1101).
 __device__ __forceinline__ void lds_barrier() {
-#if STRATA_UWMMA_GFX12
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif STRATA_UWMMA_GFX11
+#if STRATA_UWMMA_GFX11
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // wait lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
@@ -174,18 +158,13 @@ __device__ __forceinline__ int swz_q(int row, int q) {
 }
 
 __device__ __forceinline__ int wmma_d_row(int elem_i, int hi) {
-#if STRATA_UWMMA_GFX12
-    return 8 * hi + elem_i;
-#else
     return 2 * elem_i + hi;
-#endif
 }
 
-/// Loads a 16-element (gfx11) or 8-element (gfx12) FP16 WMMA fragment from swizzled LDS.
+/// Loads a 16-element gfx1101 Wave32 FP16 WMMA fragment from swizzled LDS.
 /// k16_idx in {0, 1} selects k = 0..15 or k = 16..31 within BK = 32.
 __device__ __forceinline__ f16_frag_t load_swizzled_frag(const uint4 (&lds)[kTileM][4],
                                                          int row, int k16_idx, int hi) {
-#if STRATA_UWMMA_GFX11
     (void) hi;
     const int q0 = swz_q(row, k16_idx * 2 + 0);
     const int q1 = swz_q(row, k16_idx * 2 + 1);
@@ -193,23 +172,11 @@ __device__ __forceinline__ f16_frag_t load_swizzled_frag(const uint4 (&lds)[kTil
     const uint4 v1 = lds[row][q1];
     const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
     return __builtin_bit_cast(f16_frag_t, w);
-#elif STRATA_UWMMA_GFX12
-    const int q = swz_q(row, k16_idx * 2 + hi);
-    const uint4 v = lds[row][q];
-    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-    return __builtin_bit_cast(f16_frag_t, w);
-#else
-    (void) lds; (void) row; (void) k16_idx; (void) hi;
-    f16_frag_t z{};
-    return z;
-#endif
 }
 
 __device__ __forceinline__ f32x8_t wmma_f16_f32(f16_frag_t a, f16_frag_t b, f32x8_t c) {
 #if STRATA_UWMMA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#elif STRATA_UWMMA_GFX12
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 #else
     (void) a; (void) b;
     __builtin_trap();
@@ -331,11 +298,12 @@ struct WeightLoaderS4K {
         const int g = rem >> 6;
         const uint8_t* blk = W + (static_cast<std::size_t>(row) * nsb + sb) * kSbBytes;
         const float eff = ld_f16_as_f32_unaligned(blk) * div255(blk[2 + g]);
-        const uint8_t* p = blk + 6 + (rem >> 1);
+        uint32_t raw = 0;
+        __builtin_memcpy(&raw, blk + 6 + (rem >> 1), sizeof(uint32_t));
         float v[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const uint8_t b = p[i];
+            const uint32_t b = (raw >> (8 * i)) & 0xFFu;
             v[2 * i + 0] = eff * (static_cast<float>(b & 0xFu) - 7.5f);
             v[2 * i + 1] = eff * (static_cast<float>(b >> 4) - 7.5f);
         }
@@ -358,11 +326,14 @@ struct WeightLoaderS8K {
         const int g = rem >> 6;
         const uint8_t* blk = W + (static_cast<std::size_t>(row) * nsb + sb) * kSbBytes;
         const float eff = ld_f16_as_f32_unaligned(blk) * div255(blk[2 + g]);
-        const int8_t* q = reinterpret_cast<const int8_t*>(blk + 6 + rem);
+        uint32_t q0 = 0, q1 = 0;
+        __builtin_memcpy(&q0, blk + 6 + rem + 0, sizeof(uint32_t));
+        __builtin_memcpy(&q1, blk + 6 + rem + 4, sizeof(uint32_t));
         float v[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            v[i] = eff * static_cast<float>(q[i]);
+        for (int i = 0; i < 4; ++i) {
+            v[i + 0] = eff * static_cast<float>(static_cast<int8_t>((q0 >> (8 * i)) & 0xFFu));
+            v[i + 4] = eff * static_cast<float>(static_cast<int8_t>((q1 >> (8 * i)) & 0xFFu));
         }
         return pack8_f32_to_f16x8(v);
     }
@@ -382,11 +353,14 @@ struct WeightLoaderGgufQ80 {
         const int rem = k_col & 31;
         const uint8_t* blk = W + (static_cast<std::size_t>(row) * nb32 + blk_idx) * kBlkBytes;
         const float d = ld_f16_as_f32_unaligned(blk);
-        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2 + rem);
+        uint32_t q0 = 0, q1 = 0;
+        __builtin_memcpy(&q0, blk + 2 + rem + 0, sizeof(uint32_t));
+        __builtin_memcpy(&q1, blk + 2 + rem + 4, sizeof(uint32_t));
         float v[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            v[i] = d * static_cast<float>(qs[i]);
+        for (int i = 0; i < 4; ++i) {
+            v[i + 0] = d * static_cast<float>(static_cast<int8_t>((q0 >> (8 * i)) & 0xFFu));
+            v[i + 4] = d * static_cast<float>(static_cast<int8_t>((q1 >> (8 * i)) & 0xFFu));
         }
         return pack8_f32_to_f16x8(v);
     }
@@ -406,8 +380,7 @@ struct WeightLoaderGgufQ4K {
         const int rem = k_col & 255;
         const int j = rem >> 5;  // 0..7 sub-block of 32 weights
         const uint8_t* blk = W + (static_cast<std::size_t>(row) * nsb + sb) * kBlkBytes;
-        const float d = ld_f16_as_f32_unaligned(blk + 0);
-        const float dmin = ld_f16_as_f32_unaligned(blk + 2);
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(blk));
         const uint8_t* scales = blk + 4;
         int sc, mn;
         if (j < 4) {
@@ -417,15 +390,17 @@ struct WeightLoaderGgufQ4K {
             sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
             mn = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
         }
-        const float d_sc = d * static_cast<float>(sc);
-        const float m_sc = dmin * static_cast<float>(mn);
-        const uint8_t* qs = blk + 16 + (j >> 1) * 32 + (rem & 31);
+        const float d_sc = dm.x * static_cast<float>(sc);
+        const float m_sc = dm.y * static_cast<float>(mn);
+        const uint2 q8 = *reinterpret_cast<const uint2*>(blk + 16 + (j >> 1) * 32 + (rem & 31));
         const int shift = (j & 1) * 4;
         float v[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int q = (qs[i] >> shift) & 0xF;
-            v[i] = fmaf(d_sc, static_cast<float>(q), -m_sc);
+        for (int i = 0; i < 4; ++i) {
+            const int q0 = ((q8.x >> (8 * i + shift)) & 0xF);
+            const int q1 = ((q8.y >> (8 * i + shift)) & 0xF);
+            v[i + 0] = fmaf(d_sc, static_cast<float>(q0), -m_sc);
+            v[i + 4] = fmaf(d_sc, static_cast<float>(q1), -m_sc);
         }
         return pack8_f32_to_f16x8(v);
     }
@@ -607,7 +582,7 @@ __global__ void STRATA_UWMMA_LAUNCH_BOUNDS universal_wmma_prefill_kernel(
 }
 
 /// Fixed-order deterministic Split-K reduction epilogue (no atomicAdd).
-__global__ void __launch_bounds__(256) splitk_reduce_kernel(
+__global__ void __launch_bounds__(256, 4) splitk_reduce_kernel(
     const float* __restrict__ part,
     int nz,
     std::size_t zstride,

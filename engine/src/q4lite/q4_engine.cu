@@ -1,4 +1,5 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
+// RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, ROCm 10.2 / HIP) exclusive.
 #include "q4_engine.hpp"
 #include "strata/core/format_agnostic_opt.hpp"
 #include "q4_elastic.hpp"
@@ -144,6 +145,7 @@ struct Q4Engine::Impl {
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
     std::vector<float> ple_host;
     std::vector<uint32_t> ple_rows;
+    std::vector<int32_t> mrope_host;   // reusable host staging for set_mm_positions (zero per-call alloc)
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
     std::vector<float> pre_host;
@@ -161,77 +163,29 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     m_ = &model;
     opt = o;
     if (opt.logits_rows <= 0) opt.logits_rows = opt.max_tokens;
-#if defined(STRATA_USE_HIP)
-    constexpr int kTcDefault = 0;   // the HIP tensor-core paths are Ling's (gemv_sk g_tc_min_n), not these kernels
-#else
-    constexpr int kTcDefault = 1;   // CUDA sm_70+: tensor-core prefill is the default (STRATA_Q4_TC_MIN_N=0 / STRATA_Q4_MOE_TC=0 turn it off)
-#endif
-    if (opt.tc_min_n < 0) opt.tc_min_n = kTcDefault ? env_int("STRATA_Q4_TC_MIN_N", 32) : 0;
+    // ROCm/HIP gfx1101 (RX 7800 XT): Wave32 WMMA grouped experts and int8 prefill enabled by default.
+    if (opt.tc_min_n < 0) opt.tc_min_n = 0;
     if (opt.tc_mode < 0) opt.tc_mode = env_int("STRATA_Q4_TC_MODE", 0);
-#if defined(STRATA_USE_HIP)
-    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", 1);   // HIP: the WMMA grouped experts are on by default (gfx11 / gfx12, golden unchanged); STRATA_Q4_MOE_TC=0 turns them off
-#else
-    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", kTcDefault);
-#endif
-    gpu::g_dense_tc_min_n = opt.tc_min_n;   // process-wide switch of the dense projections (q4_model.hpp gemv_dense): batches with N >= tc_min_n go to the tensor-core GEMM
+    if (opt.moe_tc < 0) opt.moe_tc = env_int("STRATA_Q4_MOE_TC", 1);   // WMMA grouped experts on by default; STRATA_Q4_MOE_TC=0 turns them off
+    gpu::g_dense_tc_min_n = opt.tc_min_n;
     gpu::g_dense_tc_mode = opt.tc_mode;
-#if defined(STRATA_USE_HIP)
-    bool hip_gfx11_or_12 = false, hip_gfx12 = false;
-    {
-        cudaDeviceProp dp{};
-        if (cudaGetDeviceProperties(&dp, opt.device) == cudaSuccess) {
-            hip_gfx12 = std::strncmp(dp.gcnArchName, "gfx12", 5) == 0;
-            hip_gfx11_or_12 = hip_gfx12 || std::strncmp(dp.gcnArchName, "gfx11", 5) == 0;
-        }
-    }
-#endif
-    {   // STRATA_Q4_PF_I8 (0.2.27): prompt batches on the int8 tensor cores (CUDA sm_80+; the experts and the dense projections have their own overrides).  0 = off, 1 = two int8 activation slices, 2 = one.
+    {   // STRATA_Q4_PF_I8: prompt batches on gfx1101 int8 WMMA (0 = off, 1 = two int8 activation slices, 2 = one). Kill switch: STRATA_Q4_PF_I8=0
         const auto slices = [](int v) { return v == 1 ? 2 : v == 2 ? 1 : 0; };
-        int pf_default = 0;   // default ON for CUDA sm_80+ (0.2.27) and HIP gfx11 / gfx12 WMMA cards (faster on every card measured, golden in band); sm_70 / sm_75 / Pascal and RDNA2 and older stay as they were.  Kill switch: STRATA_Q4_PF_I8=0
-#if !defined(STRATA_USE_HIP)
-        {
-            int maj = 0;
-            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, opt.device) == cudaSuccess && maj >= 8) pf_default = 1;
-        }
-#else
-        if (hip_gfx11_or_12) pf_default = 1;
-#endif
-        const int all = env_int("STRATA_Q4_PF_I8", pf_default);
+        const int all = env_int("STRATA_Q4_PF_I8", 1);
         gpu::g_pf_i8_moe = slices(env_int("STRATA_Q4_PF_I8_MOE", all));
         gpu::g_pf_i8_dense = slices(env_int("STRATA_Q4_PF_I8_DENSE", all));
-#if defined(STRATA_USE_HIP)
-        // HIP: with the int8 dense GEMM on, the trunk projections of prompt batches (N >= 16) take the register-direct int8 WMMA kernel (q4_moe_i8_direct.inc) instead of Ling's fp16 GEMM;
-        // STRATA_Q4_PF_I8_TRUNK=0 keeps them on Ling's (the shared expert still uses the int8 GEMM)
+        // With int8 dense GEMM on, trunk projections of prompt batches (N >= 16) take register-direct int8 WMMA (q4_moe_i8_direct.inc);
+        // STRATA_Q4_PF_I8_TRUNK=0 keeps them on Ling's fp16 WMMA (shared expert still uses int8 GEMM)
         if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && env_int("STRATA_Q4_PF_I8_TRUNK", 1) != 0) gpu::g_dense_tc_min_n = 16;
-#endif
     }
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
-#if !defined(STRATA_USE_HIP)
-    {   // STRATA_Q4_D_PDL=1: programmatic dependent launch (sm_90+) for the kernels that use launch_pdl (Ling's single-token GEMVs, the hc up/mix kernel)
-        const char* pd = std::getenv("STRATA_Q4_D_PDL");
-        int ccmaj = 0;
-        cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, opt.device);
-        if (pd && pd[0] == '1' && ccmaj >= 9) strata::ling32::gpu::g_pdl_on = true;
+    {   // gfx1101 Wave32 WMMA: trunk projections of prompt batches go through Ling's WMMA GEMM (tc mode 2); STRATA_Q4_TC_MIN_N=0 turns it off.
+        const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
+        ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
+        ling32::gpu::g_tc_mode = 2;
+        ling32::gpu::g_w2_pack = 0;
     }
-#endif
-#if defined(STRATA_USE_HIP)
-    {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
-        // other AMD targets (RDNA2) keep the dp4a / float GEMV.  STRATA_Q4_TC_MIN_N=0 turns it off, n > 0 sets the batch size from which it is used.
-        if (hip_gfx11_or_12) {
-            const char* e = std::getenv("STRATA_Q4_TC_MIN_N");
-            ling32::gpu::g_tc_min_n = e ? std::atoi(e) : 16;
-            ling32::gpu::g_tc_mode = 2;
-            if (hip_gfx12) {
-                if (ling32::gpu::g_w2_nt == 0) ling32::gpu::g_w2_nt = 4;
-                if (ling32::gpu::g_w2_etn == 0) ling32::gpu::g_w2_etn = 2;
-                if (ling32::gpu::g_w2_pack < 0) ling32::gpu::g_w2_pack = 1;
-            } else {
-                ling32::gpu::g_w2_pack = 0;
-            }
-        }
-    }
-#endif
     Impl& I = *p_;
     I.V = c.V;
     I.ple = ple;
@@ -260,12 +214,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
     I.has_ple = has_ple;
     const char* graph_env = std::getenv("STRATA_Q4_GRAPH");
-#if defined(STRATA_USE_HIP)
-    // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1
+    // HIP graphs cost more than they save on RDNA3 (gfx1101): off unless STRATA_Q4_GRAPH=1
     I.graphs = graph_env != nullptr && graph_env[0] == '1';
-#else
-    I.graphs = graph_env == nullptr || graph_env[0] != '0';
-#endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
         ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
@@ -281,9 +231,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 16)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
-    cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
+    if (!cu_ok(cudaMemsetAsync(I.moe.ctr, 0, 32 * sizeof(int), I.s), "moe ctr memset", err)) return false;
     if (!dalloc(&I.rctr, 32, "router ctr", err)) return false;
-    cudaMemset(I.rctr, 0, 32 * sizeof(unsigned int));
+    if (!cu_ok(cudaMemsetAsync(I.rctr, 0, 32 * sizeof(unsigned int), I.s), "router ctr memset", err)) return false;
     if (!gpu::grouped_alloc(I.moe.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed"; return false; }
     if (const char* gm = std::getenv("STRATA_Q4_D_GRP")) opt.moe_tc_min_n = std::atoi(gm);   // routed experts of windows with at least this many tokens: the grouped kernels (each selected expert read once for all its tokens); default 16
     if (opt.moe_tc_min_tokens < 0) opt.moe_tc_min_tokens = env_int("STRATA_Q4_MOE_TC_MIN_N", 64);
@@ -308,6 +258,13 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.nslots = std::max(1, I.mix->slots());
     I.cur = 0;
     I.slots.assign(I.nslots, {});
+    I.bslot.reserve(static_cast<size_t>(I.nslots));
+    I.bpos.reserve(static_cast<size_t>(I.nslots));
+    I.sg_slot.reserve(static_cast<size_t>(I.nslots));
+    I.sg_row0.reserve(static_cast<size_t>(I.nslots));
+    I.sg_n.reserve(static_cast<size_t>(I.nslots));
+    I.sg_pos.reserve(static_cast<size_t>(I.nslots));
+    I.sg_lrow.reserve(static_cast<size_t>(I.nslots));
     for (int k = 1; k < I.nslots; ++k)
         if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return false;
     I.slots[0].hist = I.ple_hist;
@@ -441,12 +398,12 @@ bool Q4Engine::set_mm_positions(const int32_t* tab, int cells, std::string& err)
     Impl& I = *p_;
     const int total = opt.max_ctx;
     if (cells < 0 || cells > total) { err = "set_mm_positions: too many cells"; return false; }
-    std::vector<int32_t> h(static_cast<size_t>(total) * 3);
+    I.mrope_host.resize(static_cast<size_t>(total) * 3);
     for (int c = 0; c < total; ++c) {
-        for (int a = 0; a < 3; ++a) h[static_cast<size_t>(c) * 3 + a] = (tab && c < cells) ? tab[static_cast<size_t>(c) * 3 + a] : c;   // cells past the table: text (identity)
+        for (int a = 0; a < 3; ++a) I.mrope_host[static_cast<size_t>(c) * 3 + a] = (tab && c < cells) ? tab[static_cast<size_t>(c) * 3 + a] : c;   // cells past the table: text (identity)
     }
-    if (!cu_ok(cudaStreamSynchronize(I.s), "mrope sync", err)) return false;
-    return cu_ok(cudaMemcpy(I.d_mrope, h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "mrope upload", err);
+    if (!cu_ok(cudaMemcpyAsync(I.d_mrope, I.mrope_host.data(), I.mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, I.s), "mrope upload", err)) return false;
+    return cu_ok(cudaStreamSynchronize(I.s), "mrope sync", err);
 }
 
 void Q4Engine::set_embd_rows(const float* const* rows) { if (p_) p_->embd_rows = rows; }
@@ -475,7 +432,8 @@ std::string Q4Engine::profile_report(bool reset) {
 bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err) {
     const size_t HD = m_->cfg.hcD();
     out.resize(static_cast<size_t>(rows) * HD);
-    return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
+    if (!cu_ok(cudaMemcpyAsync(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost, p_->s), "streams D2H", err)) return false;
+    return cu_ok(cudaStreamSynchronize(p_->s), "streams sync", err);
 }
 
 

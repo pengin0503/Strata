@@ -30,15 +30,39 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
     return f;
 }
 
-// RDNA 3 (gfx1101) Wave32 DPP sum reduction: replaces 4 of 5 __shfl_xor (ds_bpermute)
-// stages with zero-LDS row_shl:1/2/4/8 DPP ops + 1 cross-half __shfl_xor(..., 16, 32).
-// Result is exact sum in lane 0.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "mix_mad1_gfx1101.cu requires Wave32 on gfx1101");
+#endif
+
+// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier; leaves global VMEM prefetches in flight).
+__device__ __forceinline__ void mix_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+template <int Off>
+__device__ __forceinline__ float wave32_dpp_xor_f32(float v) {
+    const int iv = __float_as_int(v);
+    if constexpr (Off == 16) {
+        return __int_as_float(
+            __builtin_amdgcn_permlanex16(0, iv, 0x76543210u, 0xfedcba98u, false, false));
+    } else {
+        static_assert(Off == 1 || Off == 2 || Off == 4 || Off == 8,
+                      "wave32_dpp_xor_f32 offset must be in {1,2,4,8,16}");
+        return __int_as_float(__builtin_amdgcn_mov_dpp(iv, 0x160 | Off, 0xf, 0xf, false));
+    }
+}
+
+// Pure RDNA 3 (gfx1101) Wave32 DPP butterfly sum reduction: zero LDS / zero ds_bpermute.
+// Exact sum available in all 32 lanes (including lane 0).
 __device__ __forceinline__ float wave32_sum_dpp(float v) {
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x101, 0xf, 0xf, true));  // row_shl:1
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x102, 0xf, 0xf, true));  // row_shl:2
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x104, 0xf, 0xf, true));  // row_shl:4
-    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x108, 0xf, 0xf, true));  // row_shl:8
-    v += __shfl_xor(v, 16, 32);
+    v += wave32_dpp_xor_f32<1>(v);
+    v += wave32_dpp_xor_f32<2>(v);
+    v += wave32_dpp_xor_f32<4>(v);
+    v += wave32_dpp_xor_f32<8>(v);
+    v += wave32_dpp_xor_f32<16>(v);
     return v;
 }
 
@@ -129,6 +153,19 @@ __device__ __forceinline__ uint32_t load_4codes(const uint8_t* __restrict__ blk_
     return unpack_4codes<B>(load_raw_word<B>(blk_row_ptr, lane), lane);
 }
 
+template <int Mask>
+__device__ __forceinline__ void fwht128_dpp_step(float& a0, float& a1, float& a2, float& a3, int lane) {
+    const float sgn = (lane & Mask) ? -1.0f : 1.0f;
+    const float o0 = wave32_dpp_xor_f32<Mask>(a0);
+    const float o1 = wave32_dpp_xor_f32<Mask>(a1);
+    const float o2 = wave32_dpp_xor_f32<Mask>(a2);
+    const float o3 = wave32_dpp_xor_f32<Mask>(a3);
+    a0 = fmaf(sgn, a0, o0);
+    a1 = fmaf(sgn, a1, o1);
+    a2 = fmaf(sgn, a2, o2);
+    a3 = fmaf(sgn, a3, o3);
+}
+
 __device__ __forceinline__ void fwht128_wave32_inplace(float& a0, float& a1, float& a2, float& a3, int lane) {
     {
         float t0 = a0 + a1, t1 = a0 - a1;
@@ -140,21 +177,14 @@ __device__ __forceinline__ void fwht128_wave32_inplace(float& a0, float& a1, flo
         float t1 = a1 + a3, t3 = a1 - a3;
         a0 = t0; a1 = t1; a2 = t2; a3 = t3;
     }
-#pragma unroll
-    for (int mask = 1; mask <= 16; mask <<= 1) {
-        const float sgn = (lane & mask) ? -1.0f : 1.0f;
-        const float o0 = __shfl_xor(a0, mask, 32);
-        const float o1 = __shfl_xor(a1, mask, 32);
-        const float o2 = __shfl_xor(a2, mask, 32);
-        const float o3 = __shfl_xor(a3, mask, 32);
-        a0 = o0 + sgn * a0;
-        a1 = o1 + sgn * a1;
-        a2 = o2 + sgn * a2;
-        a3 = o3 + sgn * a3;
-    }
+    fwht128_dpp_step<1>(a0, a1, a2, a3, lane);
+    fwht128_dpp_step<2>(a0, a1, a2, a3, lane);
+    fwht128_dpp_step<4>(a0, a1, a2, a3, lane);
+    fwht128_dpp_step<8>(a0, a1, a2, a3, lane);
+    fwht128_dpp_step<16>(a0, a1, a2, a3, lane);
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 fwht128_vec_kernel(const float* __restrict__ x, float* __restrict__ x_rot) {
     const int blk = blockIdx.x;
     const int lane = threadIdx.x;
@@ -169,7 +199,7 @@ fwht128_vec_kernel(const float* __restrict__ x, float* __restrict__ x_rot) {
 // Grid: (n_ff / 128, top_k), Block: 32 threads (1 Wave32).
 // Input:  d_gu[slot, 0..n_ff-1] = gate, d_gu[slot, n_ff..2*n_ff-1] = up
 // Output: d_h_rot[slot, 0..n_ff-1] = fwht128(silu(gate) * up)
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 moe_swiglu_fwht128_kernel(const float* __restrict__ d_gu, float* __restrict__ d_h_rot, int n_ff) {
     const int blk = blockIdx.x;
     const int slot = blockIdx.y;
@@ -192,7 +222,7 @@ moe_swiglu_fwht128_kernel(const float* __restrict__ d_gu, float* __restrict__ d_
     reinterpret_cast<float4*>(d_h_rot + static_cast<size_t>(slot) * n_ff + blk * kBlockK)[lane] = out4;
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 moe_swiglu_fwht128_f16_kernel(const float* __restrict__ d_gu, uint16_t* __restrict__ d_h_rot_f16, int n_ff) {
     const int blk = blockIdx.x;
     const int slot = blockIdx.y;
@@ -220,7 +250,7 @@ moe_swiglu_fwht128_f16_kernel(const float* __restrict__ d_gu, uint16_t* __restri
 }
 
 // Reusable device helper: computes CHUNK_ROWS-row chunk [chunk_base..chunk_base+CHUNK_ROWS-1] of mix.mad1 GEMV.
-template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int CHUNK_ROWS = kChunkRows>
+template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int CHUNK_ROWS = kChunkRows, int SMEM_STRIDE = CHUNK_ROWS>
 __device__ __forceinline__ void mix_mad1_chunk_device(
     const uint8_t* __restrict__ codes,
     const void* __restrict__ scale_ptr,
@@ -229,7 +259,7 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
     int K,
     uint32_t mad_a,
     uint32_t mad_b,
-    float (&smem)[NUM_WAVES][CHUNK_ROWS],
+    float (&smem)[NUM_WAVES][SMEM_STRIDE],
     float& out_val,
     int tid) {
     const int run_base = (chunk_base / kRunRows) * kRunRows;
@@ -300,7 +330,7 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
         const float acc = wave32_sum_dpp(row_acc[r]);
         if (lane == 0) smem[wave_id][r] = acc;
     }
-    __syncthreads();
+    mix_lds_barrier();
 
     if (tid < CHUNK_ROWS) {
         float sum = 0.0f;
@@ -313,7 +343,7 @@ __device__ __forceinline__ void mix_mad1_chunk_device(
     }
 }
 
-template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES>
+template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int SMEM_STRIDE = kChunkRows>
 __device__ __forceinline__ void mix_mad1_chunk16_device(
     const uint8_t* __restrict__ codes,
     const void* __restrict__ scale_ptr,
@@ -322,15 +352,15 @@ __device__ __forceinline__ void mix_mad1_chunk16_device(
     int K,
     uint32_t mad_a,
     uint32_t mad_b,
-    float (&smem)[NUM_WAVES][kChunkRows],
+    float (&smem)[NUM_WAVES][SMEM_STRIDE],
     float& out_val,
     int tid) {
-    mix_mad1_chunk_device<B, GROUP_BF16_SCALE, NUM_WAVES, kChunkRows>(
+    mix_mad1_chunk_device<B, GROUP_BF16_SCALE, NUM_WAVES, kChunkRows, SMEM_STRIDE>(
         codes, scale_ptr, x_rot, chunk_base, K, mad_a, mad_b, smem, out_val, tid);
 }
 
 template <int B, bool GROUP_BF16_SCALE, int NUM_WAVES, int CHUNK_ROWS = kChunkRows>
-__global__ void __launch_bounds__(NUM_WAVES * 32)
+__global__ void __launch_bounds__(NUM_WAVES * 32, (NUM_WAVES <= 4) ? 4 : 2)
 mix_mad1_gemv_v2_kernel(
     const uint8_t* __restrict__ codes,
     const void* __restrict__ scale_ptr,
@@ -339,18 +369,19 @@ mix_mad1_gemv_v2_kernel(
     int K,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[NUM_WAVES][CHUNK_ROWS];
+    constexpr int kSmemStride = CHUNK_ROWS + 1;  // odd stride -> zero LDS bank conflicts
+    __shared__ float smem[NUM_WAVES][kSmemStride];
     const int chunk_base = blockIdx.x * CHUNK_ROWS;
     const int tid = threadIdx.x;
     float val = 0.0f;
-    mix_mad1_chunk_device<B, GROUP_BF16_SCALE, NUM_WAVES, CHUNK_ROWS>(
+    mix_mad1_chunk_device<B, GROUP_BF16_SCALE, NUM_WAVES, CHUNK_ROWS, kSmemStride>(
         codes, scale_ptr, x_rot, chunk_base, K, mad_a, mad_b, smem, val, tid);
     if (tid < CHUNK_ROWS) y[chunk_base + tid] = val;
 }
 
 // Batched top-K heterogeneous-bitwidth gate_up kernel:
 // Grid: (2*n_ff / 16, top_k), Block: 256 threads (8 Wave32s for max K-block latency hiding).
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 2)
 moe_batched_gate_up_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const int32_t* __restrict__ top_ids,
@@ -360,7 +391,7 @@ moe_batched_gate_up_kernel(
     int n_embd,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[8][kChunkRows];
+    __shared__ float smem[8][kChunkRows + 1];  // +1 pad eliminates 2-way LDS bank conflicts
     const int chunk_base = blockIdx.x * kChunkRows;
     const int slot = blockIdx.y;
     const int tid = threadIdx.x;
@@ -388,7 +419,7 @@ moe_batched_gate_up_kernel(
 // Batched top-K heterogeneous-bitwidth down + weighted combine kernel:
 // Grid: (n_embd / 16), Block: 128 threads (4 Wave32s for n_ff=512).
 // Loops over all top_k active experts inside the workgroup -> ZERO atomicAdd, ZERO hipMemset!
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 moe_batched_down_combine_kernel(
     const Mix1ExpertDesc* __restrict__ table,
     const int32_t* __restrict__ top_ids,
@@ -399,7 +430,7 @@ moe_batched_down_combine_kernel(
     int n_ff,
     uint32_t mad_a,
     uint32_t mad_b) {
-    __shared__ float smem[4][kChunkRows];
+    __shared__ float smem[4][kChunkRows + 1];  // +1 pad eliminates 2-way LDS bank conflicts
     const int chunk_base = blockIdx.x * kChunkRows;
     const int tid = threadIdx.x;
 
@@ -424,7 +455,7 @@ moe_batched_down_combine_kernel(
         if (tid < kChunkRows) {
             total = fmaf(top_weights[slot], val, total);
         }
-        if (slot + 1 < top_k) __syncthreads();
+        if (slot + 1 < top_k) mix_lds_barrier();
     }
 
     if (tid < kChunkRows) {
@@ -435,7 +466,7 @@ moe_batched_down_combine_kernel(
 // Wave32 HIP GEMV for MIX1 v1 i8 + BF16 Group128 scale (lm_head.weight: 248320 x 2048).
 // Vectorized 4-byte int32 load per lane (128 bytes/wave = 1 full 128-col group per iteration).
 template <bool USE_DPP = false>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_i8_bf16g_gemv_kernel(
     const int8_t* __restrict__ codes,
     const uint16_t* __restrict__ scale_bf16,
@@ -455,7 +486,7 @@ mix_i8_bf16g_gemv_kernel(
 
     float sum = 0.0f;
     for (int blk = 0; blk < nkb; ++blk) {
-        const uint32_t packed = row_c4[blk * 32 + lane];
+        const uint32_t packed = __builtin_nontemporal_load(&row_c4[blk * 32 + lane]);
         const int8_t c0 = static_cast<int8_t>(packed & 0xFFu);
         const int8_t c1 = static_cast<int8_t>((packed >> 8) & 0xFFu);
         const int8_t c2 = static_cast<int8_t>((packed >> 16) & 0xFFu);
@@ -486,7 +517,7 @@ mix_i8_bf16g_gemv_kernel(
 
 // Vectorized Wave32 BF16 GEMV: 4 rows per 128-thread block (1 Wave32 per row), 8 bf16/lane/iter (uint4).
 template <bool USE_DPP = false>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_bf16_gemv_kernel(
     const uint16_t* __restrict__ w_bf16,
     const float* __restrict__ x,
@@ -504,7 +535,7 @@ mix_bf16_gemv_kernel(
         const float4* x4 = reinterpret_cast<const float4*>(x);
         const int k8 = K >> 3;
         for (int i = lane; i < k8; i += 32) {
-            const uint4 w = row_w8[i];
+            const uint4 w = __builtin_nontemporal_load(&row_w8[i]);
             const float4 xa = x4[i * 2];
             const float4 xb = x4[i * 2 + 1];
             sum = fmaf(bf16_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu)), xa.x, sum);
@@ -545,7 +576,7 @@ mix_bf16_gemv_kernel(
 // Fused HC down (256 x 8192 BF16) + silu(t / hc) + optional inject (4 x 8192 BF16).
 // Grid: (hc_rank / 4 + (w_inject ? 1 : 0)), Block: 128 (4 Wave32s, 1 Wave32 per row).
 template <bool USE_DPP = false>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_hc_down_inject_bf16_kernel(
     const uint16_t* __restrict__ w_down,
     const uint16_t* __restrict__ w_inject,
@@ -606,7 +637,7 @@ mix_hc_down_inject_bf16_kernel(
 // Grid: (D), Block: 128 (4 Wave32s, warp c = 0..3 handles branch c for column d).
 // Each lane reads 1 single uint4 (8 bf16 = 16 B) -> 32 lanes * 8 = 256 = hc_rank!
 template <bool USE_DPP = false>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_hc_up_mix_bf16_kernel(
     const uint16_t* __restrict__ w_up,
     const float* __restrict__ t_in,
@@ -647,7 +678,7 @@ mix_hc_up_mix_bf16_kernel(
             s_acc[warp] = (1.0f / (1.0f + __expf(-sum))) * hn[row];
         }
     }
-    __syncthreads();
+    mix_lds_barrier();
     if (tid == 0) {
         float acc = 0.0f;
         for (int c = 0; c < hc; ++c) acc += s_acc[c];
@@ -655,7 +686,7 @@ mix_hc_up_mix_bf16_kernel(
     }
 }
 
-__global__ void mix_swiglu_mul_kernel(
+__global__ void __launch_bounds__(256, 4) mix_swiglu_mul_kernel(
     const float* __restrict__ gate,
     const float* __restrict__ up,
     float* __restrict__ out,
@@ -663,10 +694,10 @@ __global__ void mix_swiglu_mul_kernel(
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gate[i];
-    out[i] = (g / (1.0f + expf(-g))) * up[i];
+    out[i] = (g / (1.0f + __expf(-g))) * up[i];
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_moe_add_shared_hc_inject_kernel(
     float* __restrict__ h,
     const float* __restrict__ routed,

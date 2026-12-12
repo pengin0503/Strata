@@ -22,13 +22,18 @@ namespace {
 // read-ahead window.  Only the kernel's read-ahead changes: the bytes read, and so the products, are the same.  Set once
 // here, not per prompt: switching the hint on for each prompt read and off after stalled the batched prompt path (#29)
 // in 3 of 5 runs on that PC (with --adapt-swaps 0).  Unset: nothing here runs.
-void advise_mapped_experts(void* view, size_t bytes, const std::string& path) {
+void advise_mapped_experts(void* view, size_t bytes, const std::string& path, int fd = -1) {
 #if defined(__linux__)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
         return v != nullptr && v[0] == '1';
     }();
     if (!on) return;
+#if defined(POSIX_FADV_SEQUENTIAL)
+    if (fd >= 0) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#else
+    (void) fd;
+#endif
     const int rc = madvise(view, bytes, MADV_SEQUENTIAL);
     std::fprintf(stderr, "FileExpertSource: STRATA_EXPERTS_SEQ_READAHEAD=1: %s is read with sequential read-ahead%s\n",
                  path.c_str(), rc == 0 ? "" : " (madvise failed: the default read-ahead stays)");
@@ -36,6 +41,7 @@ void advise_mapped_experts(void* view, size_t bytes, const std::string& path) {
     (void) view;
     (void) bytes;
     (void) path;
+    (void) fd;
 #endif
 }
 }   // namespace
@@ -60,7 +66,10 @@ uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
     const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095, e = ((uintptr_t) p + (uintptr_t) n - 1) & ~(uintptr_t) 4095;
     const uintptr_t pages = (e - a) / 4096;
     const uintptr_t at[4] = {a, a + (pages / 3) * 4096, a + (pages * 2 / 3) * 4096, e};
+    uintptr_t prev = ~uintptr_t{0};
     for (uintptr_t x : at) {
+        if (x == prev) continue;
+        prev = x;
         unsigned char v = 0;
         if (mincore((void*) x, 4096, &v) != 0 || (v & 1) == 0) return 0;
     }
@@ -233,6 +242,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
     if (!on) return;
     if (base_ == nullptr || paths_.empty() || !direct_.empty()) return;   // unbuffered readers batch their own reads
     std::vector<int> fds;
+    fds.reserve(paths_.size());
     for (const std::string& path : paths_) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -274,6 +284,8 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
         pf_mark_.reset(new std::atomic<uint8_t>[(size_t) (n_layers_ * n_expert_)]);
         for (int64_t i = 0; i < n_layers_ * n_expert_; ++i) pf_mark_[(size_t) i].store(0, std::memory_order_relaxed);
     }
+    io_jobs_.reserve(128);
+    io_workers_.reserve((size_t) io_threads_);
     for (int i = 0; i < io_threads_; ++i) io_workers_.emplace_back([this] { io_worker(); });
 #else
     (void) on; (void) threads;
@@ -365,24 +377,50 @@ void FileExpertSource::io_worker() {
         // 149-prefetch: one worker's read rate (bytes per microsecond), for the scheduler's window budget
         auto note_rate = [&](uint64_t b) {
             if (b == 0) return;
-            const double us = std::max(1.0, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tjob).count());
             io_pf_bytes_.fetch_add(b, std::memory_order_relaxed);
+            if (!io_sched_) return;   // io_bw_ is only consumed when the deadline scheduler is active
+            const double us = std::max(1.0, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tjob).count());
             std::lock_guard<std::mutex> lk(io_mu_);
             const double r = (double) b / us;
             io_bw_ = io_bw_ <= 0.0 ? r : 0.9 * io_bw_ + 0.1 * r;
         };
         if (io_fill_) {   // read what is not cached into a scratch buffer: the pages stay in the page cache for the kernels
 #if defined(__linux__)
-            static thread_local std::vector<uint8_t> scratch;
+            struct IoScratch {
+                uint8_t* ptr = nullptr;
+                size_t cap = 0;
+                ~IoScratch() { std::free(ptr); }
+                bool ensure(size_t need) {
+                    if (need <= cap) return true;
+                    std::free(ptr);
+                    ptr = nullptr;
+                    cap = 0;
+                    constexpr size_t kHuge = 2u << 20;
+                    const size_t align = need >= kHuge ? kHuge : 4096u;
+                    const size_t sz = (need + align - 1) & ~(align - 1);
+                    void* p = nullptr;
+                    if (posix_memalign(&p, align, sz) != 0) {
+                        p = nullptr;
+                        if (posix_memalign(&p, 4096u, (need + 4095u) & ~size_t(4095)) != 0) return false;
+                    }
+                    ptr = static_cast<uint8_t*>(p);
+                    cap = sz;
+#if defined(MADV_HUGEPAGE)
+                    if (sz >= kHuge) (void) madvise(ptr, sz, MADV_HUGEPAGE);
+#endif
+                    return true;
+                }
+            };
+            static thread_local IoScratch scratch;
             Span sp[3];
             const int ns = spans(layer, expert, sp);
             bool any = false;
             uint64_t got = 0;
             for (int i = 0; i < ns; ++i) {
                 if (sp[i].fd < 0 || resident_sampled_n(sp[i].p, sp[i].n)) continue;
-                if (scratch.size() < sp[i].n) scratch.resize((size_t) sp[i].n);
+                if (!scratch.ensure((size_t) std::max<uint64_t>(sp[i].n, stage_blob_))) continue;
                 const auto t0 = std::chrono::steady_clock::now();
-                if (pread_full(sp[i].fd, scratch.data(), sp[i].n, sp[i].off)) {
+                if (pread_full(sp[i].fd, scratch.ptr, sp[i].n, sp[i].off)) {
                     io_pread_bytes_.fetch_add(sp[i].n, std::memory_order_relaxed);
                     io_pread_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                                            std::memory_order_relaxed);
@@ -605,7 +643,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     base_ = (const uint8_t*) view;
     paths_.assign(1, path);
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) { err = "FileExpertSource: cannot open " + path; return false; }
     struct stat st{};
     if (fstat(fd, &st) != 0) { ::close(fd); err = "FileExpertSource: cannot stat " + path; return false; }
@@ -622,7 +660,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     }
     void* view = mmap(nullptr, (size_t) want, PROT_READ, MAP_SHARED, fd, 0);
     if (view == MAP_FAILED) { ::close(fd); err = "FileExpertSource: mmap failed on " + path; return false; }
-    advise_mapped_experts(view, (size_t) want, path);
+    advise_mapped_experts(view, (size_t) want, path, fd);
     fd_ = fd;
     base_ = (const uint8_t*) view;
     paths_.assign(1, path);   // #286: open_direct opens it again with O_DIRECT
@@ -736,7 +774,8 @@ void FileExpertSource::close() {
     mapping_ = nullptr;
     file_ = nullptr;
 #else
-    if (base_ != nullptr) munmap((void*) base_, (size_t) mapped_bytes_);
+    if (base_ != nullptr && !unmapped_) munmap((void*) base_, (size_t) mapped_bytes_);
+    unmapped_ = false;
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
 #endif

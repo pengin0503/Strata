@@ -15,19 +15,6 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
-#if defined(STRATA_GPU_METAL)
-    // the Metal window keeps each slot's running state itself (metal/src/engine/window.cpp): none of the CUDA batch buffers
-    slots_ = slots;
-    slot_sp_.assign(slots.size(), sampling_);
-    slot_bias_dev_.assign(slots.size(), nullptr);
-    slot_tail_.assign(slots.size(), {});
-    if (metal_ == nullptr || !strata::metal_engine::window_init_slots(metal_, slots, err)) {
-        if (err.empty()) err = "verify: the Metal window is not up";
-        return false;
-    }
-    std::fprintf(stderr, "strata verify: batch windows of up to %d sequences, run slot by slot in the Metal window\n", (int) slots.size());
-    return true;
-#endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
@@ -65,7 +52,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
-    cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
+    const auto key = bkey(rows, S, hbase);
+    cudaGraphExec_t& ex = exec_bm_[key];
     if (ex != nullptr) return true;
     if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
         alesha_a_prelude_ == nullptr) {
@@ -96,20 +84,25 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(ex, graph, bkey(rows, S, hbase), "verify: batch instantiate: ", err);
+    const bool made = instantiate_evicting(ex, graph, key, "verify: batch instantiate: ", err);
     cudaGraphDestroy(graph);
     if (!made) return false;
     if (cudaGraphUpload(ex, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();   // only a warm-up: the first launch uploads it (see capture)
-    std::string list;
-    for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
-    std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list.c_str());
+    char list[128] = "";
+    size_t pos_l = 0;
+    for (int t = 0; t < S && pos_l + 1 < sizeof(list); ++t) {
+        const int n = std::snprintf(list + pos_l, sizeof(list) - pos_l, "%s%d", t ? "," : "", rows[t]);
+        if (n > 0) pos_l += std::min<size_t>((size_t) n, sizeof(list) - 1 - pos_l);
+    }
+    std::fprintf(stderr, "strata verify: captured the batch window over slots %s\n", list);
     return true;
 }
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
-    cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
+    const auto key = bkey(rows, S, hbase);
+    cudaGraphExec_t& cex = commit_bm_[key];
     if (cex != nullptr) return true;
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -223,7 +216,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
+    const bool made = instantiate_evicting(cex, graph, key, "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
     return made;
 }
@@ -296,9 +289,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         cudaGraphDestroy(graph);
         return made;
     };
-    // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
-    if (sex == nullptr) {
-        if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
+    if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
         alesha_a_prelude_ == nullptr) {
         const size_t buf_bytes = static_cast<size_t>(max_t_) *
                                  static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
@@ -308,7 +299,9 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             return false;
         }
     }
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
+    if (sex == nullptr) {
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin save capture failed";
             return false;
         }
@@ -338,17 +331,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     }
     // the commit: as capture_commit_batch, replaying the saved rows; the accepted prefixes come from commitd_
     if (cex == nullptr) {
-        if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
-        alesha_a_prelude_ == nullptr) {
-        const size_t buf_bytes = static_cast<size_t>(max_t_) *
-                                 static_cast<size_t>(strata::loop::alesha_v3::kStateDim) * sizeof(float);
-        if (cudaMalloc(&alesha_a_prelude_, buf_bytes) != cudaSuccess ||
-            cudaMalloc(&alesha_s_prev_, buf_bytes) != cudaSuccess) {
-            err = "verify: alesha-v3 scratch cudaMalloc failed";
-            return false;
-        }
-    }
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "verify: begin deferred commit capture failed";
             return false;
         }
@@ -547,101 +530,10 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     return true;
 }
 
-// STRATA_GRAPH_PRIO: the capture-time notes.  A fork note keeps cs's current tail (the node the branch's first kernel
-// will depend on); a tail note keeps a priority stream's current tail and the priority its nodes should run at
-// (1 = the device's highest, -1 = its lowest).  No-ops with the switch off, outside a capture, and on HIP / Metal.
-void Verifier::note_prio_fork(cudaStream_t from) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!graph_prio_on()) return;
-    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    const cudaGraphNode_t* deps = nullptr;
-    size_t nd = 0;
-    if (prio_capture_deps(from, &st, &deps, &nd) != cudaSuccess || st != cudaStreamCaptureStatusActive) {
-        (void) cudaGetLastError();
-        return;
-    }
-    for (size_t i = 0; i < nd; ++i) prio_forks_.push_back(deps[i]);
-#else
-    (void) from;
-#endif
-}
-
-void Verifier::note_prio_tail(cudaStream_t on, int prio) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!graph_prio_on()) return;
-    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    const cudaGraphNode_t* deps = nullptr;
-    size_t nd = 0;
-    if (prio_capture_deps(on, &st, &deps, &nd) != cudaSuccess || st != cudaStreamCaptureStatusActive) {
-        (void) cudaGetLastError();
-        return;
-    }
-    for (size_t i = 0; i < nd; ++i) prio_tails_.push_back({deps[i], prio});
-#else
-    (void) on; (void) prio;
-#endif
-}
-
-// STRATA_GRAPH_PRIO: what priorities the captured kernel nodes carry (a histogram, logged once per window graph).  If the
-// capture copied none from the streams (design 1's R1: some drivers read back 0 everywhere), each priority stream's
-// nodes are found by walking its noted tails back to the noted forks and the attribute is set per node.
-void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    int lo = 0, hi = 0;
-    if (cudaDeviceGetStreamPriorityRange(&lo, &hi) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    auto histogram = [&](std::map<int, int>& h) {
-        size_t nn = 0;
-        cudaGraphGetNodes(graph, nullptr, &nn);
-        std::vector<cudaGraphNode_t> nodes(nn);
-        cudaGraphGetNodes(graph, nodes.data(), &nn);
-        h.clear();
-        for (cudaGraphNode_t nd : nodes) {
-            cudaGraphNodeType ty;
-            if (cudaGraphNodeGetType(nd, &ty) != cudaSuccess || ty != cudaGraphNodeTypeKernel) continue;
-            cudaKernelNodeAttrValue v{};
-            if (cudaGraphKernelNodeGetAttribute(nd, cudaKernelNodeAttributePriority, &v) == cudaSuccess) ++h[v.priority];
-            else { (void) cudaGetLastError(); ++h[999]; }
-        }
-    };
-    std::map<int, int> h;
-    histogram(h);
-    bool captured = false;
-    for (auto& [p, c] : h) captured = captured || (p != 0 && p != 999 && c > 0);
-    int repaired = 0, walked_forks = (int) prio_forks_.size(), walked_tails = (int) prio_tails_.size();
-    if (!captured && !prio_tails_.empty()) {   // the fallback: per node from the capture-time notes
-        std::set<cudaGraphNode_t> stop(prio_forks_.begin(), prio_forks_.end()), seen;
-        for (auto& [tail, pr] : prio_tails_) {
-            std::vector<cudaGraphNode_t> stack{tail};
-            while (!stack.empty()) {
-                cudaGraphNode_t nd = stack.back();
-                stack.pop_back();
-                if (stop.count(nd) || !seen.insert(nd).second) continue;
-                cudaGraphNodeType ty;
-                if (cudaGraphNodeGetType(nd, &ty) == cudaSuccess && ty == cudaGraphNodeTypeKernel) {
-                    cudaKernelNodeAttrValue v{};
-                    v.priority = pr > 0 ? hi : lo;
-                    if (cudaGraphKernelNodeSetAttribute(nd, cudaKernelNodeAttributePriority, &v) == cudaSuccess) ++repaired;
-                    else (void) cudaGetLastError();
-                }
-                size_t nd_n = 0;
-                prio_node_deps(nd, nullptr, &nd_n);
-                std::vector<cudaGraphNode_t> deps(nd_n);
-                if (nd_n > 0 && prio_node_deps(nd, deps.data(), &nd_n) == cudaSuccess)
-                    for (size_t i = 0; i < nd_n; ++i) stack.push_back(deps[i]);
-                else (void) cudaGetLastError();
-            }
-        }
-        histogram(h);
-    }
-    std::string s;
-    for (auto& [p, c] : h) s += " " + std::to_string(c) + " x prio " + (p == 999 ? std::string("?") : std::to_string(p)) + ";";
-    std::fprintf(stderr, "strata verify: the %d-token window's kernel node priorities (range %d..%d):%s %s (%d forks, %d tails noted%s)\n",
-                 T, lo, hi, s.c_str(), captured ? "captured from the streams" : "NOT captured from the streams",
-                 walked_forks, walked_tails, repaired > 0 ? (", " + std::to_string(repaired) + " nodes set from the notes").c_str() : "");
-#else
-    (void) graph; (void) T;
-#endif
-}
+// STRATA_GRAPH_PRIO: CUDA-only node priority hooks (no-ops on RX 7800 XT gfx1101 / ROCm HIP).
+void Verifier::note_prio_fork(cudaStream_t from) { (void) from; }
+void Verifier::note_prio_tail(cudaStream_t on, int prio) { (void) on; (void) prio; }
+void Verifier::apply_node_priorities(cudaGraph_t graph, int T) { (void) graph; (void) T; }
 
 bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key,
                                    const char* what, std::string& err, int keep_t, unsigned long long flags) {
@@ -693,11 +585,6 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
 
 bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     no_vram = false;
-#if defined(STRATA_GPU_METAL)
-    (void) T;
-    (void) err;
-    return true;
-#else
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (next_ != nullptr || lb_ > 0) return true;
     const OnDevice on_device(device_);
@@ -707,6 +594,5 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
     if (capture(T, err)) return true;
     no_vram = capture_oom_;
     return false;
-#endif
 }
 

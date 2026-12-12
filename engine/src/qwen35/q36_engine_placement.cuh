@@ -1,4 +1,5 @@
 // Included by q36_engine.cu inside anonymous namespace.
+// RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, ROCm 10.2 / HIP) exclusive.
 // ------------------------------------------------------------------------------------------------ expert placement
 /// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
 /// reserve), else the hybrid mode - every expert in host memory, the same number of VRAM slots per layer, a decode
@@ -361,16 +362,18 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         return false;
     };
     E.hy.resize(all.size());
+    std::vector<uint8_t> mtp_blob;
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
             if (!alloc_vram((void**) &L.blobs, L.stride * (size_t) ne + kMmqTail,
                             "expert slots, all in VRAM (L.blobs)")) return false;
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kMmqTail));
-            std::vector<uint8_t> blob(L.L.bytes, 0);
+            CK(cudaMemsetAsync(L.blobs, 0, L.stride * (size_t) ne + kMmqTail, E.st));
+            mtp_blob.assign(L.L.bytes, 0);
             for (int64_t e = 0; e < ne; ++e) {
-                expert_blob(L, e, blob.data());
-                CK(cudaMemcpy(L.blobs + (size_t) e * L.stride, blob.data(), L.L.bytes, cudaMemcpyHostToDevice));
+                expert_blob(L, e, mtp_blob.data());
+                CK(cudaMemcpyAsync(L.blobs + (size_t) e * L.stride, mtp_blob.data(), L.L.bytes, cudaMemcpyHostToDevice, E.st));
+                CK(cudaStreamSynchronize(E.st));
             }
             L.n_slots = (int) ne;
             continue;
@@ -454,11 +457,12 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (stage_ok) {
             CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
             for (int b = 0; b < 2; ++b) {
-                CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
+                CK(cudaMemsetAsync(E.stage[b], 0, max_layer + kMmqTail, E.cst));
                 CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
                 CK(cudaEventRecord(E.ev_used[b], E.st));
             }
+            CK(cudaStreamSynchronize(E.cst));
         }
     }
     E.pool = std::make_unique<C::ExpertPool>(threads);
@@ -507,32 +511,84 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
 // ------------------------------------------------------------------------------------------------ sampling
 using strata::qwen35::Sampling;
 
+// Zero-allocation top-K sampler (stack buffers for K <= 64) with NaN/Inf guards.
 int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+    const int V = (int) lg.size();
+    if (V <= 0) return 0;
     strata::qwen35::apply_penalties(lg, s, hist);
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
-    const double mx = lg[(size_t) idx[0]];
-    double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
-    double cum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
-        cum += p[i] / sum;
-        if (cum >= s.top_p) { keep = i + 1; break; }
+    if (s.temperature <= 0.f || !std::isfinite(s.temperature)) {
+        int best = 0;
+        float best_v = lg[0];
+        bool have_finite = std::isfinite(best_v);
+        for (int i = 1; i < V; ++i) {
+            const float x = lg[i];
+            if (!std::isfinite(x)) continue;
+            if (!have_finite || x > best_v) { best_v = x; best = i; have_finite = true; }
+        }
+        return best;
     }
-    keep = std::max<size_t>(1, keep);
-    double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += p[i];
+    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, V));
+    constexpr int kStackMax = 64;
+    int stack_idx[kStackMax];
+    float stack_val[kStackMax];
+    double stack_p[kStackMax];
+    std::vector<int> heap_idx;
+    std::vector<float> heap_val;
+    std::vector<double> heap_p;
+    int* idx = stack_idx;
+    float* val = stack_val;
+    double* p = stack_p;
+    if (kk > kStackMax) {
+        heap_idx.resize((size_t) kk);
+        heap_val.resize((size_t) kk);
+        heap_p.resize((size_t) kk);
+        idx = heap_idx.data();
+        val = heap_val.data();
+        p = heap_p.data();
+    }
+    int n = 0;
+    float thresh = -INFINITY;
+    for (int i = 0; i < V; ++i) {
+        const float x = lg[i];
+        if (!std::isfinite(x)) continue;
+        if (n < kk) {
+            int pos = n++;
+            while (pos > 0 && val[pos - 1] < x) { val[pos] = val[pos - 1]; idx[pos] = idx[pos - 1]; --pos; }
+            val[pos] = x;
+            idx[pos] = i;
+            if (n == kk) thresh = val[kk - 1];
+        } else if (x > thresh) {
+            int pos = kk - 1;
+            while (pos > 0 && val[pos - 1] < x) { val[pos] = val[pos - 1]; idx[pos] = idx[pos - 1]; --pos; }
+            val[pos] = x;
+            idx[pos] = i;
+            thresh = val[kk - 1];
+        }
+    }
+    if (n <= 0) return 0;
+    const double mx = val[0];
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double d = std::exp((static_cast<double>(val[i]) - mx) / s.temperature);
+        p[i] = std::isfinite(d) ? d : 0.0;
+        sum += p[i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+    int keep = n;
+    double cum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (p[i] < static_cast<double>(s.min_p) * p[0]) { keep = i; break; }
+        cum += p[i] / sum;
+        if (cum >= static_cast<double>(s.top_p)) { keep = i + 1; break; }
+    }
+    keep = std::max(1, keep);
+    double tot = 0.0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
     std::uniform_real_distribution<double> u(0.0, tot);
     double r = u(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        if ((r -= p[i]) <= 0) return idx[i];
+    for (int i = 0; i < keep; ++i) {
+        if ((r -= p[i]) <= 0.0) return idx[i];
     }
     return idx[keep - 1];
 }

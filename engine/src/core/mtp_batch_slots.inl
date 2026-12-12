@@ -3,10 +3,6 @@
 // ---- STRATA_BATCH_MTP_FUSED=1: multi-slot batched MTP drafting (opt-in, default off)
 
 bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const {
-#if defined(STRATA_GPU_METAL)
-    (void) items; (void) n_items;
-    return false;
-#else
     if (items == nullptr || n_items < 2 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
     if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
     if (rr_res_ != nullptr) return false;
@@ -30,7 +26,6 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items) const
         if (sl->st_.max_cells - (it.pos0 + a) < 1) return false;
     }
     return true;
-#endif
 }
 
 bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
@@ -97,7 +92,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         err = "mtp batch: staging buffers do not fit";
         return false;
     }
-    cudaMemset(bm_arena_, 0, count.used);
+    cudaMemsetAsync(bm_arena_, 0, count.used, cs_);
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
@@ -148,13 +143,17 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_attn = false;
         {
+            const float* w_attn_norm = f32("attn_hyper_connection.hc_norm.weight");
+            const uint16_t* w_attn_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
+            const uint16_t* w_attn_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+            const uint16_t* w_attn_inj = bf16("attn_hyper_connection.block_inject_weight.weight");
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
-                fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
-                fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                fa[t].w_norm = w_attn_norm;
+                fa[t].w_down = w_attn_down;
+                fa[t].w_up = w_attn_up;
+                fa[t].w_inject = w_attn_inj;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
@@ -268,14 +267,18 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         const bool qfuse_hc = mtp_qfuse_hc_on();
         bool q8_mlp = false;
         {
+            const float* w_mlp_norm = f32("mlp_hyper_connection.hc_norm.weight");
+            const uint16_t* w_mlp_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
+            const uint16_t* w_mlp_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+            const uint16_t* w_mlp_inj = bf16("mlp_hyper_connection.block_inject_weight.weight");
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
-                fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
-                fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
+                fa[t].w_norm = w_mlp_norm;
+                fa[t].w_down = w_mlp_down;
+                fa[t].w_up = w_mlp_up;
+                fa[t].w_inject = w_mlp_inj;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
@@ -283,7 +286,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
 
-        // ---- MoE: batched shared expert on side_ + batched router + grouped 512 resident experts across all T*K entries
+        // ---- MoE: batched router + grouped 512 resident experts + shared expert on cs (HIP single-stream)
         NativeSharedWeights nsw;
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
         nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
@@ -295,42 +298,13 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             return v != nullptr && std::atoi(v) != 0;
         }();
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
-        static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
-            return false;
-#else
-            const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
-            return v == nullptr || std::atoi(v) != 0;
-#endif
-        }();
-        const bool use_branch = branch_on && side_ != nullptr && sh_fork_ != nullptr && sh_join_ != nullptr;
-        cudaStream_t sh_cs = cs;
-        if (use_branch) {
-            if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
-                err = "mtp batch: shared expert fork failed";
-                return false;
-            }
-            sh_cs = side_;
-        }
-        auto shared_rows = [&]() {
-            if (need_bf16_x) f32_to_bf16_bulk(mixed_, bm_x_bf16_, (int64_t) T * N, sh_cs);
-            shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
-                                bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, sh_cs,
-                                q8_mlp ? (const void*) xq_ : nullptr, 0);
-        };
-        if (use_branch) {
-            shared_rows();
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
-                err = "mtp batch: shared expert join record failed";
-                return false;
-            }
-        }
+        const uint16_t* w_gate = bf16("mlp.gate.weight");
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
+            bf16_gemv_fp32_mmvf_multi(mixed_, N, w_gate, logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         } else {
             for (int t = 0; t < T; ++t) {
-                bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+                bf16_gemv_fp32_mmvf(mixed_ + t * N, w_gate, logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
                 if (native_router_enabled() && g.n_expert == 512 && K == 10)
                     native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
                 else
@@ -342,14 +316,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
-        if (use_branch) {
-            if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
-                err = "mtp batch: shared expert join wait failed";
-                return false;
-            }
-        } else {
-            shared_rows();
-        }
+        if (need_bf16_x) f32_to_bf16_bulk(mixed_, bm_x_bf16_, (int64_t) T * N, cs);
+        shared_expert_multi(T, mixed_, bm_x_bf16_, nsw, bf16("mlp.shared_expert_gate.weight"),
+                            bm_sh_gate_, bm_sh_up_, bm_sh_g_, shared_, N, g.n_ff, cs,
+                            q8_mlp ? (const void*) xq_ : nullptr, 0);
         static const bool no_multi_gr = [] {
             const char* v = std::getenv("STRATA_NO_MULTI_GR");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -374,15 +344,18 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
 
         // ---- final mixer + batched draft head (1x lm_head weight read for all T slots)
+        const float* w_mix_norm = f32("hyper_connection_mixer.hc_norm.weight");
+        const uint16_t* w_mix_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
+        const uint16_t* w_mix_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
         bool q8_head = false;
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
-                fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].w_norm = w_mix_norm;
+                fa[t].w_down = w_mix_down;
+                fa[t].w_up = w_mix_up;
                 fa[t].w_inject = nullptr;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = bm_dummy_inj_ + t * HC; fa[t].mixed = sample_ + t * N;
@@ -393,18 +366,16 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
-                fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-                fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+                fa[t].w_norm = w_mix_norm;
+                fa[t].w_down = w_mix_down;
+                fa[t].w_up = w_mix_up;
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
             for (int t = 0; t < T; ++t)
-                gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
-                        bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
-                        bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, own_gr_,
+                gr_read(R_ + (size_t) t * HC * N, w_mix_norm, w_mix_down, w_mix_up, nullptr, EPS, gs, own_gr_,
                         sample_ + t * N, bm_dummy_inj_ + t * HC, cs);
         }
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
@@ -413,12 +384,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         static const bool qwen4_draft_head2_bm = [] {
-#if defined(STRATA_HIP_GFX906)
-            return false;
-#else
             const char* v = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
-#endif
         }();
         if (qwen4_draft_head2_bm) {
             draft_head2_argmax_prob(head_logits_, T, (int) nv, sub ? dvocab_ : nullptr, arg_scratch_, out_ids_, probs_, cs);
@@ -511,11 +478,6 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
 }
 
 bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    (void) items; (void) n_items;
-    err = "mtp batch: unsupported on Metal";
-    return false;
-#else
     if (!decode_ready(err)) return false;
     if (!can_draft_slots(items, n_items)) {
         err = "mtp batch: preconditions not met";
@@ -525,10 +487,15 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     if (!ensure_batch_mtp_buffers(err)) return false;
 
     // Canonicalize order by slot pointer so round-robin slot rotation reuses the exact same captured graphs (<= 16 for 4 slots).
-    thread_local std::vector<int> order;
-    order.resize((size_t) n_items);
-    for (int i = 0; i < n_items; ++i) order[(size_t) i] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return items[a].slot < items[b].slot; });
+    int stack_order[32];
+    thread_local std::vector<int> heap_order;
+    int* order = stack_order;
+    if (n_items > 32) {
+        heap_order.resize((size_t) n_items);
+        order = heap_order.data();
+    }
+    for (int i = 0; i < n_items; ++i) order[i] = i;
+    std::sort(order, order + n_items, [&](int a, int b) { return items[a].slot < items[b].slot; });
 
     const int64_t NH = g_->n_head;
     const int64_t HCN = g_->hc * g_->n_embd;
@@ -548,7 +515,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         int cu_items[8] = {};
         int n_cu = 0;
         for (int i = 0; i < chunk; ++i) {
-            const int idx = order[(size_t) (base + i)];
+            const int idx = order[base + i];
             const BatchSlotDraft& it = items[idx];
             states_acc[i] = &it.slot->kv_state_rw();
             if (it.keep == 2) {
@@ -575,7 +542,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             put_step(c, it.pos0);
         }
         for (int i = 0; i < chunk; ++i) {
-            const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+            const BatchSlotDraft& it = items[order[base + i]];
             const int a = it.keep - 1;
             h_bm_tok_[M + i] = it.tokens[a];
             put_step(M + i, it.pos0 + a);
@@ -591,7 +558,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             }
         }
         for (int i = 0; i < chunk; ++i) {
-            const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+            const BatchSlotDraft& it = items[order[base + i]];
             const int a = it.keep - 1;
             if (cudaMemcpyAsync(bm_Rin_acc_ + (size_t) i * HCN, it.R_rows + (size_t) a * HCN, (size_t) HCN * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
@@ -621,7 +588,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             pss->ple.table->prefetch_rows(rows16);
         };
         for (int i = 0; i < chunk; ++i) {
-            const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+            const BatchSlotDraft& it = items[order[base + i]];
             SessionState* pss = it.slot->ple_session();
             if (pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr) {
                 ple_ss_arr[i] = pss;
@@ -639,7 +606,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         strata_load_fence();
         const double chunk_ms = ms_since(t0);
         for (int i = 0; i < chunk; ++i) {
-            const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+            const BatchSlotDraft& it = items[order[base + i]];
             const int32_t d0 = ((volatile int32_t*) h_bm_out_)[i];
             const float p0 = ((volatile float*) h_bm_prob_)[i];
             it.out_drafts[0] = d0;
@@ -651,5 +618,4 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         }
     }
     return true;
-#endif
 }

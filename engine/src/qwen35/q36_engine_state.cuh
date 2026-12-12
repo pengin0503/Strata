@@ -1,4 +1,5 @@
 // Included by q36_engine.cu inside struct Engine.
+// RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, ROCm 10.2 / HIP) exclusive.
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
@@ -210,6 +211,8 @@
     int32_t* d_mtab = nullptr;          // [ctx][3] t, h, w of the current request's prompt cells (vision)
     const int32_t* mtab_now = nullptr;  // set for a forward over prompt cells that need it, else null
     int32_t* d_delta = nullptr;         // device scalar: the current session's rotary offset (decode graphs read it)
+    int32_t last_delta = 0;             // cached device value to skip redundant H2D + stream sync
+    bool delta_synced = false;
     float* d_img = nullptr;             // the request's picture rows [n][N]
     size_t img_cap = 0;                 // floats
     int32_t* d_map = nullptr;           // [tmax] a chunk's row -> picture row (or -1)
@@ -320,7 +323,7 @@
         void* p = nullptr;
         const size_t b = elems / head_dim * kv_row_bytes(head_dim, kv_mode);   // elems = n_head_kv * ctx * head_dim
         CK(cudaMalloc(&p, b));
-        CK(cudaMemset(p, 0, b));
+        CK(cudaMemsetAsync(p, 0, b, st));
         return (float*) p;
     }
     /// --kv's scales: one float per (KV head, cell) for int8, one fp16 per 32 values for q4 (null otherwise).
@@ -382,9 +385,12 @@
     void set_delta(int32_t d) {
         sess[(size_t) cur].rdelta = d;
         if (!d_delta) return;
+        if (delta_synced && last_delta == d) return;
         hpin[60] = d;
         CK(cudaMemcpyAsync(d_delta, hpin + 60, 4, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
+        last_delta = d;
+        delta_synced = true;
     }
 
     void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
@@ -628,9 +634,10 @@
                                                                        {&d_ksc_tab, &hks}, {&d_vsc_tab, &hvs}};
             for (const auto& tb : tabs) {
                 CK(cudaMalloc((void**) tb.first, tb.second->size() * sizeof(float*)));
-                CK(cudaMemcpy((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
-                              cudaMemcpyHostToDevice));
+                CK(cudaMemcpyAsync((void*) *tb.first, tb.second->data(), tb.second->size() * sizeof(float*),
+                                   cudaMemcpyHostToDevice, st));
             }
+            CK(cudaStreamSynchronize(st));
             d_rcell = dalloc_t<int32_t>(kVerify);
             d_rslot = dalloc_t<int32_t>(kVerify);
             d_rdelta = dalloc_t<int32_t>(kVerify);

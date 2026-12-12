@@ -5,7 +5,6 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -15,13 +14,26 @@
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
-#endif
 #include "s26_tsum.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "iq_kernels requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
+#ifndef STRATA_HIP_LDS_BARRIER
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#endif
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -119,7 +131,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 }
 
 namespace {
-__global__ void __launch_bounds__(32) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
+__global__ void __launch_bounds__(32, 4) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
                                   const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
     const int t = blockIdx.y;
     const int64_t b = blockIdx.x;
@@ -194,6 +206,15 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, cons
 
 const float* hadamard_device_signs(const float* host, int width) {
     if (host == nullptr || width <= 0) return nullptr;
+    // Lock-free atomic fast-path for repeated lookups on single-GPU RX 7800 XT (gfx1101)
+    static std::atomic<const float*> last_host{nullptr};
+    static std::atomic<int> last_width{0};
+    static std::atomic<float*> last_dev_ptr{nullptr};
+    if (last_host.load(std::memory_order_acquire) == host &&
+        last_width.load(std::memory_order_relaxed) == width) {
+        float* fast_d = last_dev_ptr.load(std::memory_order_acquire);
+        if (fast_d != nullptr) return fast_d;
+    }
     static std::mutex mu;
     static std::map<std::tuple<int, const float*, int>, float*> table;   // (device, host vector, width)
     int dev = 0;
@@ -206,6 +227,11 @@ const float* hadamard_device_signs(const float* host, int width) {
             std::fprintf(stderr, "hadamard_device_signs: %s\n", cudaGetErrorString(cudaGetLastError()));
             std::exit(1);
         }
+    }
+    if (dev == 0) {
+        last_dev_ptr.store(d, std::memory_order_release);
+        last_width.store(width, std::memory_order_relaxed);
+        last_host.store(host, std::memory_order_release);
     }
     return d;
 }
@@ -327,18 +353,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
-    // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
-    // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
-    if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
-        nvfp4_decode_sm120_available()) {
-        const size_t f0 = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
-        const size_t fa0 = (f0 + 255) & ~(size_t) 255;
-        void* hq_ptr = (uint8_t*) scratch + 3 * fa0;
-        if (nvfp4_decode_sm120_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                       cap_groups, cap_entries, x_q8_1, hq_ptr, out, stream)) {
-            return;
-        }
-    }
     // (OWN-I8: this fallback no longer hands its calls to native_expert_i8: that kernel reads its own activation image, native_expert_i8_quantize's, and this call's rows are q8_1
     //  blocks.  The prompt path's MMQ groups, where the kernel was measured, quantize the image themselves.)
     cudaStream_t s = (cudaStream_t) stream;
@@ -375,23 +389,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // STRATA_EXPERT_V2K=0 turns it off, =1 turns it on elsewhere (not measured on other cards)
     static const bool v2k = [] {
         const char* v = std::getenv("STRATA_EXPERT_V2K");
-        if (v != nullptr && v[0] != '\0') return v[0] == '1';
-#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-        int dev = 0;
-        const IqDevProps* dp = (cudaGetDevice(&dev) == cudaSuccess) ? iq_dev_props(dev) : nullptr;
-        const bool g12 = dp != nullptr && strata::kernels::gfx_arch_is_gfx12(dp->gcn_arch);
-#if defined(_WIN32)
-        // round 0215 (Strix Halo, Windows gfx1151, UD-Q4_K_XL, DFlash2 serve, 16 request pairs): window time -4.0 % (16 of 16 pairs faster,
-        // mean x1.040, range x1.020-1.056, the same window and token count in every pair); STRATA_EXPERT_V2K=0 turns it off
-        const bool strix = dp != nullptr && strata::kernels::gfx_arch_is_gfx1151(dp->gcn_arch);
-#else
-        const bool strix = false;
-#endif
-        (void) cudaGetLastError();
-        return g12 || strix;
-#else
-        return false;
-#endif
+        return v != nullptr && v[0] == '1';
     }();
     // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
@@ -432,17 +430,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int gu_rows = gu_sub16_rows ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
-    const int em0 = exp_mode();
-#else
-    // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
-    // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
     // STRATA_EXP_MODE_DEC (opt-in, default 0): apply an EXP_MODE (e.g. 7) only on decode/verify windows (cap_entries <= 64)
     // so large prefill chunks keep the fast default path.
     static const int exp_mode_dec = env_int_or("STRATA_EXP_MODE_DEC", 0);
     const int em_raw = (exp_mode_dec > 0 && cap_entries <= 64) ? exp_mode_dec : exp_mode();
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : em_raw;
-#endif
 #endif
 #if STRATA_EXP_LAYOUTS
     static const bool exp8_dyn_nt = env_eq1("STRATA_EXP8_DYN_LDS_NT");
@@ -507,10 +499,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         strata::dispatch::kernel(strata::dispatch::kExpert, gu_form, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
     }
 #if STRATA_EXP_LAYOUTS
-    if (g_exp_phase != 2 && !fused_gu && !gs_done) {
+    const bool run_gu_sep = (g_exp_phase != 2 && !fused_gu && !gs_done);
 #else
-    if (g_exp_phase != 2 && !gs_done) {
+    const bool run_gu_sep = (g_exp_phase != 2 && !gs_done);
 #endif
+    if (run_gu_sep) {
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
@@ -560,14 +553,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/gu");
     if (g_exp_phase == 3) return;   // the bench: gate/up only
     const long long nh = (long long) cap_entries * L.n_ff;
-#if defined(STRATA_HIP_GFX906)
-    // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
-    // kernel (bitwise the same) with STRATA_HIP_SWIGLU_FUSED=1
-    static const bool sw_fused = env_on("STRATA_HIP_SWIGLU_FUSED");
-    const bool sw_v1 = v1 || !sw_fused;
-#else
     const bool sw_v1 = v1;
-#endif
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     if (sw_v1 || L.had_block > 0) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
@@ -601,17 +587,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #if STRATA_EXP_LAYOUTS
     const int em0d = sm75_down_em(em0, cap_groups);
-    // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%).
-    // Discrete RDNA3 (e.g. gfx1101) takes native_down_lds_kernel<20>; only Strix Halo (gfx1151) skips it when exp8 is active.
-    const bool gfx1151_iq4nl_skip = gfx_arch_is_gfx1151(i8_device_gcn()) &&
-                                    [&] { int dev_d = 0; return cudaGetDevice(&dev_d) == cudaSuccess && gfx1151_exp8(dev_d); }();
+    // RX 7800 XT (gfx1101) takes native_down_lds_kernel<20> directly without per-call gfx1151 device checks.
     const bool lds_down_ok = L.n_ff <= 4096 &&
                              (L.d_type == 8 || L.d_type == 12 || L.d_type == 13 ||
 #ifdef STRATA_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
-                              L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 || L.d_type == 22 || L.d_type == 23 ||
-                              L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_iq4nl_skip));
+                              L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 20 || L.d_type == 21 || L.d_type == 22 || L.d_type == 23 ||
+                              L.d_type == 42 || L.d_type == 40);
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) lds_nt * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);

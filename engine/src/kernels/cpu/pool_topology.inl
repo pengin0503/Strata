@@ -5,6 +5,25 @@ std::vector<int> g_pool_cores;   // --pool-cores: set once at start-up, before t
 void set_pool_cores(const std::vector<int>& cpus) { g_pool_cores = cpus; }
 const std::vector<int>& pool_cores_setting() { return g_pool_cores; }
 
+#if defined(__linux__)
+namespace {
+inline long read_sysfs_long(const char* path) noexcept {
+    long v = -1;
+    if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::fscanf(f, "%ld", &v) != 1) v = -1;
+        std::fclose(f);
+    }
+    return v;
+}
+
+inline long read_cpu_topo_long(int cpu, const char* what) noexcept {
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    return read_sysfs_long(path);
+}
+}  // namespace
+#endif
+
 std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<LogicalCpuInfo> out;
 #if defined(_WIN32)
@@ -33,18 +52,10 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
+    out.reserve(allowed.size());
     for (int cpu : allowed) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
+        const long pkg = read_cpu_topo_long(cpu, "physical_package_id");
+        const long core = read_cpu_topo_long(cpu, "core_id");
         out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
     }
 #else
@@ -127,26 +138,22 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     std::vector<int> allowed;
     topo.logical = detail::get_thread_affinity(mask, &allowed) == 0 ? (int) allowed.size()
                                                                      : (int) std::thread::hardware_concurrency();
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
     bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
     auto pkg_of = [&](int cpu) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
+        const long pkg = read_cpu_topo_long(cpu, "physical_package_id");
+        const long core = read_cpu_topo_long(cpu, "core_id");
         if (pkg < 0 || core < 0) known = false;
         return (int) pkg;
     };
     if (topo.host_core >= 0) topo.host_package = pkg_of(topo.host_core);
-    for (size_t i = 0; i < topo.worker_cores.size(); ++i) topo.worker_package[i] = pkg_of(topo.worker_cores[i]);
+    bool all_local = true;
+    for (size_t i = 0; i < topo.worker_cores.size(); ++i) {
+        const int p = pkg_of(topo.worker_cores[i]);
+        topo.worker_package[i] = p;
+        if (p != topo.host_package) all_local = false;
+    }
     topo.layout_known = known;
-    if (!known) return;
+    if (!known || all_local) return;   // single-socket / single-CCD (e.g. Ryzen 7 9700X): already local
     if (skip_first && !topo.is_hybrid && topo.host_core >= 0 && topo.host_package >= 0) {
         // the host socket first (stable inside each socket): the default workers are the local ones
         std::vector<size_t> order(topo.worker_cores.size());
@@ -154,6 +161,8 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         std::stable_partition(order.begin(), order.end(),
                               [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
         std::vector<int> cores, pkgs;
+        cores.reserve(order.size());
+        pkgs.reserve(order.size());
         for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
         topo.worker_cores = std::move(cores);
         topo.worker_package = std::move(pkgs);
@@ -206,6 +215,7 @@ PoolPlanInput pool_plan_input(const CpuTopology& topo) {
     if (!topo.layout_known) return in;   // cores_per_package stays empty
     // the cores per package, the host package first; the host core counts in its package
     std::vector<std::pair<int, int>> counts;   // (package, cores)
+    counts.reserve(4);
     auto add = [&](int pkg) {
         for (auto& c : counts)
             if (c.first == pkg) { ++c.second; return; }
@@ -361,24 +371,13 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
     // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
     // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
-    auto topo_read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    auto cap_read = [](int cpu) -> long {
+    bool probe_capacity = true;
+    auto cap_read = [&](int cpu) -> long {
+        if (!probe_capacity) return -1;
         char path[96];
         std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
+        const long v = read_sysfs_long(path);
+        if (v < 0) probe_capacity = false;   // x86_64 AMD Zen 5 has no cpu_capacity sysfs file
         return v;
     };
 
@@ -421,13 +420,15 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     };
     std::vector<CoreLinux> all_cpus;
     std::vector<std::pair<long, long>> seen_phys;
+    all_cpus.reserve(allowed.size());
+    seen_phys.reserve(allowed.size());
     long max_cap = 0;
 
     for (int cpu : allowed) {
         CoreLinux cl;
         cl.cpu = cpu;
-        cl.pkg = topo_read(cpu, "physical_package_id");
-        cl.core = topo_read(cpu, "core_id");
+        cl.pkg = read_cpu_topo_long(cpu, "physical_package_id");
+        cl.core = read_cpu_topo_long(cpu, "core_id");
         cl.cap = cap_read(cpu);
         if (cl.cap > 0) {
             max_cap = (std::max)(max_cap, cl.cap);
@@ -450,9 +451,11 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // #3262: Meteor Lake and Arrow Lake-H list their LP-E cores (SoC tile, no L3, ~2.5 GHz) in a third set,
     // /sys/devices/cpu_lowpower/cpus, that is in neither of the other two; they are E-cores too (and sort last).
     std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
-    const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
+    const bool has_hybrid_pmu = access("/sys/devices/cpu_core/cpus", F_OK) == 0;
+    const bool pmu = has_hybrid_pmu &&
+                     cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
                      cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
-    cpulist_read("/sys/devices/cpu_lowpower/cpus", pmu_lowpower);
+    if (has_hybrid_pmu) cpulist_read("/sys/devices/cpu_lowpower/cpus", pmu_lowpower);
     auto is_e = [&](const CoreLinux& cl) {
         return hybrid_cpu_is_efficiency(cl.cpu, cl.cap, max_cap, pmu, pmu_core, pmu_atom, pmu_lowpower);
     };
@@ -488,6 +491,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
                              [&](const CoreLinux& x, const CoreLinux& y) {
                                  return is_e(x) != is_e(y) ? !is_e(x) : x.cap > y.cap;
                              });
+        topo.worker_cores.reserve(seen_phys.empty() ? all_cpus.size() : seen_phys.size());
         for (const auto& cl : all_cpus) {
             if (!cl.is_sibling) topo.worker_cores.push_back(cl.cpu);
         }
@@ -551,18 +555,32 @@ bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
 #if defined(__linux__)
 // Where the NUMA topology is read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads <dir>/devices/system/{node,cpu} instead,
 // so a test can give the pool a made-up two-node machine (pool_tasks_test); nobody sets it for real.
-std::string sysfs_root() {
+const char* sysfs_root_cstr() noexcept {
     const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
-    return e != nullptr && *e != '\0' ? std::string(e) : std::string("/sys");
+    return e != nullptr && *e != '\0' ? e : "/sys";
+}
+
+std::string sysfs_root() {
+    return std::string(sysfs_root_cstr());
 }
 
 // The NUMA node of a logical CPU (sysfs), or -1.
+// Single-NUMA fast path (Ryzen 7 9700X): when STRATA_TEST_SYSFS_ROOT is unset and only node0 exists,
+// avoid up to 64 access() syscalls per logical CPU.
 int cpu_numa_node(int cpu) {
     if (cpu < 0) return -1;
-    const std::string root = sysfs_root();
+    const char* test_root = std::getenv("STRATA_TEST_SYSFS_ROOT");
+    if (test_root == nullptr || *test_root == '\0') {
+        static const int single_node = [] {
+            const int n = numa_cpu_node_count_at("/sys/devices/system/node");
+            return n == 1 ? 0 : -1;
+        }();
+        if (single_node == 0) return 0;
+    }
+    const char* root = sysfs_root_cstr();
     char path[512];
     for (int node = 0; node < 64; ++node) {
-        std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root.c_str(), cpu, node);
+        std::snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/node%d", root, cpu, node);
         if (access(path, F_OK) == 0) return node;
     }
     return -1;

@@ -26,11 +26,6 @@ bool Verifier::capture(int T, std::string& err) {
         else
             (void) cudaGetLastError();
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    // #5636: an error an earlier unchecked call left in the thread's slot is said and cleared here; otherwise the first launch check of the capture
-    // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
-    (void) strata::core::take_pending_cuda_error("the verify window's capture");
-#endif
     if (ss_ != nullptr && ss_->alesha_loop != nullptr && ss_->alesha_loop->is_active() &&
         alesha_a_prelude_ == nullptr) {
         const size_t buf_bytes = static_cast<size_t>(max_t_) *
@@ -45,10 +40,6 @@ bool Verifier::capture(int T, std::string& err) {
         err = "verify: begin capture failed";
         return false;
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    prio_forks_.clear();
-    prio_tails_.clear();
-#endif
     std::string rerr;
     const bool ok = record_window(T, cs_, rerr);
     cudaGraph_t graph = nullptr;
@@ -62,8 +53,13 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); STRATA_VERIFY_NODES=2 also lists the first nodes in graph order
-    if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {
+    static const int verify_nodes_mode = [] {
+        const char* v = std::getenv("STRATA_VERIFY_NODES");
+        if (v == nullptr) return 0;
+        const int n = std::atoi(v);
+        return n >= 2 ? 2 : 1;
+    }();
+    if (verify_nodes_mode > 0) {
         size_t nn = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
         std::vector<hipGraphNode_t> nodes(nn);
@@ -74,100 +70,31 @@ bool Verifier::capture(int T, std::string& err) {
         for (hipGraphNode_t nd : nodes) {
             hipGraphNodeType ty;
             hipGraphNodeGetType(nd, &ty);
-            std::string name = "type" + std::to_string((int) ty);
+            std::string name;
             if (ty == hipGraphNodeTypeKernel) {
                 hipKernelNodeParams kp{};
                 if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
-#if defined(_WIN32)
-                    using Fn_hipKernelNameRefByPtr = const char* (*)(const void*, hipStream_t);
-                    static auto p_hipKernelNameRefByPtr = reinterpret_cast<Fn_hipKernelNameRefByPtr>(
-                        GetProcAddress(GetModuleHandleA("amdhip64_7.dll"), "hipKernelNameRefByPtr"));
-                    const char* fn = p_hipKernelNameRefByPtr ? p_hipKernelNameRefByPtr(kp.func, nullptr) : nullptr;
-#else
                     const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
-#endif
                     if (fn != nullptr) name = fn;
                 }
+                if (name.empty()) name = "type" + std::to_string((int) ty);
             } else if (ty == hipGraphNodeTypeMemcpy) name = "memcpy";
             else if (ty == hipGraphNodeTypeMemset) name = "memset";
+            else name = "type" + std::to_string((int) ty);
             ++kinds[name];
-            if (std::atoi(std::getenv("STRATA_VERIFY_NODES")) >= 2 && shown++ < 400) seq += "\n  " + name.substr(0, 110);
+            if (verify_nodes_mode >= 2 && shown++ < 400) seq += "\n  " + name.substr(0, 110);
         }
         std::vector<std::pair<int, std::string>> v;
+        v.reserve(kinds.size());
         for (auto& [k2, c] : kinds) v.push_back({c, k2});
         std::sort(v.rbegin(), v.rend());
         std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
         for (size_t i = 0; i < v.size() && i < 80; ++i) std::fprintf(stderr, "\n %4d x %.110s", v[i].first, v[i].second.c_str());
         std::fprintf(stderr, "\n%s\n", seq.c_str());
     }
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
-    if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {   // what the window graph holds
-        size_t nn = 0;
-        cudaGraphGetNodes(graph, nullptr, &nn);
-        std::vector<cudaGraphNode_t> nodes(nn);
-        cudaGraphGetNodes(graph, nodes.data(), &nn);
-        std::map<std::string, int> kinds;
-        for (cudaGraphNode_t nd : nodes) {
-            cudaGraphNodeType ty;
-            cudaGraphNodeGetType(nd, &ty);
-            std::string name = "type" + std::to_string((int) ty);
-            if (ty == cudaGraphNodeTypeKernel) {
-                cudaKernelNodeParams kp{};
-                if (cudaGraphKernelNodeGetParams(nd, &kp) == cudaSuccess) {
-#if CUDART_VERSION >= 12030   // cudaFuncGetName arrived in CUDA 12.3
-                    const char* fn = nullptr;
-                    if (cudaFuncGetName(&fn, kp.func) == cudaSuccess && fn) name = fn;
-#endif
-                }
-            } else if (ty == cudaGraphNodeTypeMemcpy) name = "memcpy";
-            else if (ty == cudaGraphNodeTypeMemset) name = "memset";
-            ++kinds[name];
-        }
-        std::vector<std::pair<int, std::string>> v;
-        for (auto& [k2, c] : kinds) v.push_back({c, k2});
-        std::sort(v.rbegin(), v.rend());
-        std::fprintf(stderr, "strata verify: the %d-token window graph has %zu nodes:", T, nn);
-        for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, " %d x %.60s;", v[i].first, v[i].second.c_str());
-        std::fprintf(stderr, "\n");
-#if CUDART_VERSION >= 12030   // the programmatic (PDL) edges: CUDA allows them only from a kernel node to a kernel node
-        size_t ne = 0;
-#if CUDART_VERSION >= 13000
-        cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &ne);
-#else
-        cudaGraphGetEdges_v2(graph, nullptr, nullptr, nullptr, &ne);
-#endif
-        std::vector<cudaGraphNode_t> from(ne), to(ne);
-        std::vector<cudaGraphEdgeData> ed(ne);
-#if CUDART_VERSION >= 13000
-        const cudaError_t ge = cudaGraphGetEdges(graph, from.data(), to.data(), ed.data(), &ne);
-#else
-        const cudaError_t ge = cudaGraphGetEdges_v2(graph, from.data(), to.data(), ed.data(), &ne);
-#endif
-        size_t prog = 0, bad = 0;
-        for (size_t i = 0; ge == cudaSuccess && i < ne; ++i) {
-            if (ed[i].type != cudaGraphDependencyTypeProgrammatic) continue;
-            ++prog;
-            cudaGraphNodeType ta, tb2;
-            if (cudaGraphNodeGetType(from[i], &ta) != cudaSuccess || cudaGraphNodeGetType(to[i], &tb2) != cudaSuccess ||
-                ta != cudaGraphNodeTypeKernel || tb2 != cudaGraphNodeTypeKernel)
-                ++bad;
-        }
-        if (ge != cudaSuccess) cudaGetLastError();
-        std::fprintf(stderr, "strata verify: %zu edges, %zu programmatic (PDL), %zu of them not kernel to kernel%s\n", ne,
-                     prog, bad, ge != cudaSuccess ? " (the edge query failed)" : "");
-#endif
-    }
-#endif
-    unsigned long long iflags = 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (graph_prio_on()) {   // STRATA_GRAPH_PRIO: the nodes run at their own (captured or repaired) priorities
-        apply_node_priorities(graph, T);
-        iflags = cudaGraphInstantiateFlagUseNodePriority;
-    }
-#endif
-#if defined(STRATA_USE_HIP)
-    if (env_on("STRATA_LAUNCH_PROBE")) {   // STRIX-TDR: how many nodes (about one AQL packet each) the window graph holds
+    const unsigned long long iflags = 0;
+    static const bool launch_probe_on = env_on("STRATA_LAUNCH_PROBE");
+    if (launch_probe_on) {   // how many nodes (about one AQL packet each) the window graph holds
         size_t nn = 0, nk = 0;
         hipGraphGetNodes(graph, nullptr, &nn);
         std::vector<hipGraphNode_t> nodes(nn);
@@ -178,7 +105,6 @@ bool Verifier::capture(int T, std::string& err) {
         }
         std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
     }
-#endif
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
@@ -229,11 +155,7 @@ bool Verifier::capture_commit(std::string& err) {
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
         // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
         // The commit runs between a window and the draft round, which on HIP waits for it.
-#if defined(STRATA_GPU_METAL)   // no batched commit kernels on Metal: the per-layer loop (the Mac engine's gated path)
-        static const bool commit_batch = false;
-#else
         static const bool commit_batch = [] { const char* e = std::getenv("STRATA_COMMIT_BATCH"); return !e || e[0] != '0'; }();
-#endif
         bool gdn_batched = false;
         if (commit_batch) {
             int64_t n_gdn = 0;
@@ -354,9 +276,9 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
         const int32_t pos_t = (int32_t) (pos0 + t);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
+        std::fill_n(h_pos_ + (size_t) t * (size_t) g.n_head, (size_t) g.n_head, pos_t);
+        std::fill_n(pk + (size_t) t * (size_t) g.n_head_kv, (size_t) g.n_head_kv, pos_t);
+        std::fill_n(pi + (size_t) t * (size_t) g.idx_q_heads, (size_t) g.idx_q_heads, pos_t);
     }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -376,8 +298,11 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
 }
 
 void Verifier::collect_profile() {
-    cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
-    accumulate_profile(prof_h_.data());
+    if (cudaMemcpyAsync(prof_h_.data(), prof_, prof_h_.size() * sizeof(unsigned long long),
+                        cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+        cudaStreamSynchronize(cs_) == cudaSuccess) {
+        accumulate_profile(prof_h_.data());
+    }
 }
 
 void Verifier::accumulate_profile(const unsigned long long* stamps) {
@@ -519,41 +444,5 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     return true;
 }
 
-#if defined(STRATA_GPU_METAL)
-// #879's device row check on the Metal port: CUDA scans every head window's logits rows in the graph
-// (logits_nonfinite_rows); the port has no such kernel, and its samplers answer the CUDA final reduction's own
-// rule for a row with no finite candidate (token 0, sampler.cu's "the serial version answered 0"), so the pick
-// cannot carry the fact.  The rows stand in unified memory after the window (window_logits): read the same fact
-// from the host before the serve loop emits anything.  The test is the CUDA kernel's, bit for bit: a value whose
-// exponent is all ones (NaN, +inf, -inf) marks the row.
-static uint32_t metal_scan_rows(void* metal, int T, int64_t n_vocab) {
-    uint32_t mask = 0;
-    const int lim = T < (int) strata::kernels::kVerifyMaxT ? T : (int) strata::kernels::kVerifyMaxT;
-    for (int t = 0; t < lim; ++t) {
-        const float* row = strata::metal_engine::window_logits(metal, t);
-        if (row == nullptr) continue;   // (a window without a head for that row checks nothing)
-        // the same bit test, as a branch-free reduction over blocks of 4096 values (the compiler turns it into NEON;
-        // the per-value early exit kept it scalar): one decode window's rows cost about 1.5% of the M5 Max's decode otherwise
-        typedef uint32_t __attribute__((may_alias)) u32_alias;
-        const u32_alias* u = reinterpret_cast<const u32_alias*>(row);
-        for (int64_t i0 = 0; i0 < n_vocab; i0 += 4096) {
-            const int64_t i1 = i0 + 4096 < n_vocab ? i0 + 4096 : n_vocab;
-            uint32_t hit = 0;
-            for (int64_t i = i0; i < i1; ++i) hit |= (uint32_t) ((u[i] & 0x7f800000u) == 0x7f800000u);
-            if (hit) { mask |= 1u << t; break; }
-        }
-    }
-    return mask;
-}
-// fold a scan's rows into the note_nonfinite fact (the first flagged row wins, as the CUDA mask reads it)
-static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
-                                 uint32_t& mask_out, int& row_out, int64_t& pos_out) {
-    if (scan == 0) return;
-    mask_out |= scan;
-    row_out = -1;
-    for (int t = 0; t < T && row_out < 0; ++t)
-        if ((mask_out >> t) & 1u) row_out = t;
-    if (row_out >= 0) pos_out = pos_b != nullptr ? pos_b[row_out] : pos0 + row_out;
-}
-#endif
+
 

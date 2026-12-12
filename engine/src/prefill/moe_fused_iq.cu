@@ -31,11 +31,10 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
-#if defined(__HIPCC__)
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
 #include "moe_f16_common.cuh"
 #include "moe_f16_kq.hpp"
 #include "moe_p1a.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -70,11 +69,10 @@ namespace {
 
 #include "moe_fused_iq_common.cuh"
 #include "moe_fused_iq_decode.cuh"
-#if !defined(STRATA_FUSED_DECODE_ONLY)   // (tests/cuda/prefill_decode_golden.cu: the decode above only)
-#include "moe_fused_iq_cuda.cuh"
-#include "moe_fused_iq_cuda_ws.cuh"
-
-#if defined(__HIPCC__)
+#if !defined(STRATA_FUSED_DECODE_ONLY)
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "moe_fused_iq requires Wave32 (gfx1101)");
+#endif
 // ---- Aurora (S23): the native packs' fused experts on gfx11 (RDNA3 / RDNA3.5) matrix cores, v_wmma_i32_16x16x16_iu8
 // (wave32).  The CUDA kernel's arithmetic: a 32-value sub-block decoded to int8 (load_unit / convert above) and its
 // scales; per 32 values the int32 dot starts from MAGIC (the C operand), so as_float(d) - 1.5 * 2^23 is the dot; the
@@ -91,22 +89,10 @@ namespace {
 // 8 hi .. 8 hi + 7 of them, so a 16-value k-step is still one WMMA (the K16 scales stay per WMMA).  NW_DROW is the
 // D row of a lane's element i; on gfx12 a lane's 8 rows are consecutive, so a feature's gate (even local row) and up
 // (odd) sit in one lane (elements 2j, 2j + 1) and the SwiGLU needs no cross-lane exchange.
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define STRATA_NAT_W11 1
-#else
-#define STRATA_NAT_W11 0
-#endif
-#if defined(__gfx1200__) || defined(__gfx1201__)
-#define STRATA_NAT_W12 1
-#else
 #define STRATA_NAT_W12 0
-#endif
-#define STRATA_NAT_WMMA (STRATA_NAT_W11 || STRATA_NAT_W12)
-#if STRATA_NAT_W12
-#define NW_DROW(i, hi) (8 * (hi) + (i))
-#else
+#define STRATA_NAT_WMMA 1
 #define NW_DROW(i, hi) (2 * (i) + (hi))
-#endif
 // The VGPR cap of the occupancy variant (amdgpu_waves_per_eu).  8 was measured against a clang before 22; clang 22
 // (ROCm 7.10) computes wrong results with it (#1180: gfx1100, every run), so from clang 22 the cap is off - except for
 // gfx1151 on clang 23, where the capped kernels give the same bits and take less time (measured with ROCm 7.14.1's
@@ -140,45 +126,19 @@ typedef int nw_i8 __attribute__((ext_vector_type(8)));
 constexpr int NW_ROWS = 128;
 constexpr int NW_THREADS = 256;
 
-// one A / B fragment: gfx11 16 int8 per lane (uint4), gfx12 8 (uint2)
-#if STRATA_NAT_W12
-typedef uint2 nw_frag;
-typedef nw_i2 nw_ab;
-__device__ __forceinline__ nw_ab nw_v(uint2 v) { return nw_ab{(int) v.x, (int) v.y}; }
-#else
+// one A / B fragment on RX 7800 XT (gfx1101, Wave32): 16 int8 per lane (uint4)
 typedef uint4 nw_frag;
 typedef nw_i4 nw_ab;
 __device__ __forceinline__ nw_ab nw_v(uint4 v) { return nw_ab{(int) v.x, (int) v.y, (int) v.z, (int) v.w}; }
-#endif
-// Workgroup barrier with the LDS wait written out (idea and wording of libstrix's barrier(), asf0/libstrix, MIT): in WGP mode
-// the compiler may drop the s_waitcnt before __syncthreads()'s s_barrier (llvm/llvm-project#220357), so a read after the
-// barrier can overtake another wave's LDS store.  Release/acquire fences keep LDS accesses from moving across it.
+// WGP-safe lgkmcnt(0)-only LDS barrier for gfx1101 (prevents llvm/llvm-project#220357 barrier hazard without vmcnt stall).
 __device__ __forceinline__ void nw_barrier() {
-#if STRATA_NAT_W11
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: expcnt [2:0], lgkmcnt [9:4], vmcnt [15:10]: lgkmcnt(0) only
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif STRATA_NAT_W12
-    // #6515: gfx12 runs in WGP mode too; write the explicit LDS wait (s_wait_dscnt 0x0) with local workgroup fences
-    // so stage weight stores are ordered before the barrier without global_inv scope:SCOPE_SE.
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 }
 __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
-#if STRATA_NAT_W11
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
-#elif STRATA_NAT_W12
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
-#else
-    __builtin_trap();
-    return c;
-#endif
 }
 
 // W (X1): ALIAS = the H tile lives on the weight buffers (one extra barrier); LB > 0 = amdgpu_waves_per_eu(LB) (VGPR cap)
@@ -251,7 +211,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             d[1] = make_uint4(q[4], q[5], q[6], q[7]);
             *(float2*) &ws[buf][ur][2 * uj] = make_float2(s0, s1);
         };
-        __syncthreads();                                          // the previous item is done with the buffers
+        nw_barrier();                                             // the previous item is done with the buffers
         if (tid < kTileRows) {
             const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
             srow[tid] = GU ? src[r] : r;
@@ -260,7 +220,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         load_unit<WT>(unit(0), sub(0), raw);
         put(raw, 0);
         if (NS > 1) load_unit<WT>(unit(1), sub(1), raw);
-        __syncthreads();                                          // srow
+        nw_barrier();                                             // srow
         const bool on = 32 * wn < nrows;
         const uint8_t* brow[2];
 #pragma unroll
@@ -277,13 +237,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         auto fetch_b = [&](int s, nw_frag (&q)[2][4], float2 (&x)[2], float2 (&sm)[2]) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
-#if STRATA_NAT_W12
-                const uint2* p = reinterpret_cast<const uint2*>(brow[nt] + s * AB + 8 * hi);   // k 16 j + 8 hi .. + 7
-                q[nt][0] = p[0]; q[nt][1] = p[2]; q[nt][2] = p[4]; q[nt][3] = p[6];
-#else
                 const uint4* p = reinterpret_cast<const uint4*>(brow[nt] + s * AB);
                 q[nt][0] = p[0]; q[nt][1] = p[1]; q[nt][2] = p[2]; q[nt][3] = p[3];
-#endif
                 x[nt] = *reinterpret_cast<const float2*>(brow[nt] + s * AB + 64);
                 if constexpr (has_min(WT)) sm[nt] = *reinterpret_cast<const float2*>(brow[nt] + s * AB + 72);
                 else sm[nt] = make_float2(0.0f, 0.0f);
@@ -306,14 +261,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
                         const int rb = 32 * wm + 16 * mt;
-#if STRATA_NAT_W12
-                        // k 32 h + 8 hi .. + 7 (A0) and 32 h + 16 + 8 hi .. + 7 (A1) of row rb + l16
-                        const uint2* ap = reinterpret_cast<const uint2*>(&wt[bf][rb + l16][32 * h + 8 * hi]);
-                        const nw_ab A0 = nw_v(ap[0]), A1 = nw_v(ap[2]);
-#else
                         const uint4* ap = reinterpret_cast<const uint4*>(&wt[bf][rb + l16][32 * h]);
                         const nw_ab A0 = nw_v(ap[0]), A1 = nw_v(ap[1]);
-#endif
                         float w0[8], w1[8];
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
@@ -364,30 +313,22 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             }
         }
         if constexpr (GU) {
-            if constexpr (ALIAS) __syncthreads();                 // every wave is done reading the weight buffers
+            if constexpr (ALIAS) nw_barrier();                    // every wave is done reading the weight buffers
             if (on) {
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                     for (int nt = 0; nt < 2; ++nt) {
-#if STRATA_NAT_W12
-                        // lane l: local rows rb + 8 hi + i = features 16 wm + 8 mt + 4 hi + j, gate (i = 2j) and up (2j + 1)
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const float gt = acc[mt][nt][2 * j], up = acc[mt][nt][2 * j + 1];
-                            hs[32 * wn + 16 * nt + l16][16 * wm + 8 * mt + 4 * hi + j] = gt / (1.0f + __expf(-gt)) * up;
-                        }
-#else
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const float up = iq_shfl_xor_f32<16>(acc[mt][nt][i]);
+                            const int gx = __float_as_int(acc[mt][nt][i]);
+                            const float up = __int_as_float(__builtin_amdgcn_permlanex16(gx, gx, 0x76543210u, 0xfedcba98u, false, false));
                             const float gt = acc[mt][nt][i];
                             if (hi == 0) hs[32 * wn + 16 * nt + l16][16 * wm + 8 * mt + i] = gt / (1.0f + __expf(-gt)) * up;
                         }
-#endif
                     }
             }
-            __syncthreads();
+            nw_barrier();
             if constexpr (is_tq(WT)) {
                 // (STRATA_PF_FUSED_TQ=1, gfx12, a Hadamard-folded down: set_down_rotation) H as FP32, n_ff values at the start of the row's own
                 // down-output row in `dm` (n_embd floats a row; the down product rewrites it only after rot_quant_h_kernel has read it), as
@@ -436,16 +377,9 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     for (int nt = 0; nt < 2; ++nt) {
                         const int r = 32 * wn + 16 * nt + l16;
                         if (r < nrows) {
-#if STRATA_NAT_W12
-                            // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
-                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + 8 * hi);
-                            d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
-                            d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
-#else
                             float* d = dm + (size_t) (row0 + r) * kMoeEmbd + rbase + 32 * wm + 16 * mt + hi;
 #pragma unroll
                             for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
-#endif
                         }
                     }
             }
@@ -510,7 +444,7 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     const int live_tiles = (nrows + 15) / 16;
     const uint8_t* blob = b.blob[e - b.e0];
     if (tid < BN) srow[tid] = tid < nrows ? (GU ? src[row0 + tid] : row0 + tid) : -1;   // tokens; H by routed row
-    __syncthreads();
+    nw_barrier();
 
     const int ur = tid >> 1, uj = tid & 1;   // this thread's decode unit: weight-tile row ur, sub-block uj of a stage
     const uint8_t* wrow = GU ? blob + (ur >= 64 ? geo.up_off : 0) + (size_t) (fb * 64 + (ur & 63)) * geo.gu_row
@@ -572,10 +506,10 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     fetch_stage(0);
     for (int s = 0; s < NS; ++s) {
         commit_stage();
-        __syncthreads();
+        nw_barrier();
         if (s + 1 < NS) fetch_stage(s + 1);
         compute_stage();
-        __syncthreads();
+        nw_barrier();
     }
     if constexpr (GU) gu_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
     else down_epilogue<BN, D16>(acc, lds, tid, live_tiles, nrows, row0, fb, dm);
@@ -584,8 +518,6 @@ native_f16_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     __builtin_trap();
 #endif
 }
-#endif  // __HIPCC__
-
 #include "moe_fused_iq_devinfo.cuh"
 #include "moe_fused_iq_dispatch.cuh"
 #endif

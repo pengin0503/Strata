@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -221,20 +222,25 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         }
         const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
         const double d = std::atof(val.c_str());
+        auto chk_f = [&](float& dst) -> bool {
+            if (!std::isfinite(d)) { err = "non-finite value for " + key; return false; }
+            dst = static_cast<float>(d);
+            return true;
+        };
         if (key == "image") { r.has_image = true; r.images.push_back(pct_decode(val)); }
-        else if (key == "temperature") r.temperature = static_cast<float>(d);
-        else if (key == "top_p") r.top_p = static_cast<float>(d);
+        else if (key == "temperature") { if (!chk_f(r.temperature)) return false; }
+        else if (key == "top_p") { if (!chk_f(r.top_p)) return false; }
         else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
-        else if (key == "min_p") r.min_p = static_cast<float>(d);
+        else if (key == "min_p") { if (!chk_f(r.min_p)) return false; }
         else if (key == "seed") r.seed = static_cast<uint64_t>(std::strtoull(val.c_str(), nullptr, 10));
-        else if (key == "penalty_repeat") r.pen_repeat = static_cast<float>(d);
-        else if (key == "penalty_freq") r.pen_freq = static_cast<float>(d);
-        else if (key == "penalty_present") r.pen_present = static_cast<float>(d);
+        else if (key == "penalty_repeat") { if (!chk_f(r.pen_repeat)) return false; }
+        else if (key == "penalty_freq") { if (!chk_f(r.pen_freq)) return false; }
+        else if (key == "penalty_present") { if (!chk_f(r.pen_present)) return false; }
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
-        else if (key == "think_temp") r.think_temp = static_cast<float>(d);
-        else if (key == "answer_temp") r.answer_temp = static_cast<float>(d);
+        else if (key == "think_temp") { if (!chk_f(r.think_temp)) return false; }
+        else if (key == "answer_temp") { if (!chk_f(r.answer_temp)) return false; }
         else if (key == "think_start_id") r.think_start_id = static_cast<int>(d);
         else if (key == "think_end_id") r.think_end_id = static_cast<int>(d);
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
@@ -245,6 +251,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         }
     }
     const std::string& ids = w.back();
+    r.ids.reserve(ids.size() / 4 + 1);
     size_t p = 0;
     while (p < ids.size()) {
         char* ee = nullptr;
@@ -260,10 +267,16 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
     return true;
 }
 
+// Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf without stride blind spots.
 inline bool finite_row(const float* lg, int V) {
-    for (int i = 0; i < V; i += 97)
-        if (!std::isfinite(lg[i])) return false;
-    return true;
+    if (!lg || V <= 0) return false;
+    uint32_t bad = 0;
+    for (int i = 0; i < V; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, lg + i, sizeof(u));
+        bad |= ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return bad == 0;
 }
 
 // llama-style penalties over the window of the sequence so far (repeat: divide a positive / multiply a negative logit; then minus freq * count and minus present once)
@@ -323,8 +336,14 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, f
             thresh = val[K - 1];
         }
     }
+    if (n <= 0 || !std::isfinite(val[0])) return 0;
     double pr[64], z = 0;
-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp); z += pr[i]; }
+    for (int i = 0; i < n; ++i) {
+        const double d = std::isfinite(val[i]) ? std::exp((static_cast<double>(val[i]) - val[0]) / eff_temp) : 0.0;
+        pr[i] = std::isfinite(d) ? d : 0.0;
+        z += pr[i];
+    }
+    if (!(z > 0.0) || !std::isfinite(z)) return idx[0];
     int cut = n;
     if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
         int c2 = 1;
@@ -335,6 +354,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, f
     if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
     double zc = 0;
     for (int i = 0; i < cut; ++i) zc += pr[i];
+    if (!(zc > 0.0) || !std::isfinite(zc)) return idx[0];
     double r = std::uniform_real_distribution<double>(0, zc)(rng);
     for (int i = 0; i < cut; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
     return idx[cut - 1];
@@ -402,6 +422,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
+    std::vector<const float*> crow;
+    tok.reserve(static_cast<size_t>(max_ctx));
+    lg.reserve(static_cast<size_t>(V));
+    cnt.reserve(256);
+    crow.reserve(static_cast<size_t>(cfg.chunk));
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     if (spec && cfg.lookup.enabled()) {
@@ -466,7 +491,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- prefill, in chunks
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
-        std::vector<const float*> crow;
         int done = start;
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
@@ -518,6 +542,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         while (made < limit) {
             int next = -1;
             if (dev_greedy && dev_next >= 0) {
+                if (dev_next >= V) { finish = "nonfinite"; break; }
                 next = dev_next;
                 dev_next = -1;
             } else {
@@ -575,7 +600,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::strcmp(finish, "nonfinite") == 0) { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         if (have_stats && sstats.rounds > 0)   // spec rounds of this request: tokens kept, window widths, tokens that came from host drafts ("forced"), per source rounds / drafted / accepted
             proto("SPEC rounds=%ld tokens=%ld width=%ld forced=%ld ext_rounds=%ld ext_drafted=%ld mtp_rounds=%ld mtp_drafted=%ld mtp_accepted=%ld lk_rounds=%ld lk_drafted=%ld lk_accepted=%ld num_rounds=%ld num_drafted=%ld num_accepted=%ld verify_ms=%.1f",
                   sstats.rounds, sstats.tokens, sstats.width_sum, sstats.ext_accepted, sstats.ext_rounds, sstats.ext_drafted, sstats.src_rounds[0], sstats.src_drafted[0], sstats.src_accepted[0],

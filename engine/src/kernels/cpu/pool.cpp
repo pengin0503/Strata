@@ -430,7 +430,7 @@ void ExpertPool::publish() {
         if (fast_wake_) {
             const int wake_n = stop_.load(std::memory_order_relaxed)
                                    ? INT_MAX
-                                   : (std::max)(1, (std::min)(njobs_, n_));
+                                   : (per_worker_ ? n_ : (std::max)(1, (std::min)(njobs_, n_)));
             linux_futex_wake(&epoch_, wake_n);
             return;
         }
@@ -442,6 +442,17 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
+    [[maybe_unused]] const uint64_t um = umwait_cycles();
+    const bool adaptive_spin = zen5_adaptive_spin_on();
+    const bool dg = diag_pool_on();
+#if defined(_WIN32)
+    constexpr bool kIsWin = true;
+#else
+    constexpr bool kIsWin = false;
+#endif
+    const strata::kernels::Zen5SpinConfig spin_cfg =
+        strata::kernels::plan_zen5_adaptive_spin(n_ + (host_works_ ? 1 : 0), kIsWin);
+    const auto yield_after = std::chrono::microseconds(spin_cfg.yield_after_us);
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
     // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
     // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
@@ -463,15 +474,6 @@ void ExpertPool::worker(int id) {
         bool have_parked_at = false;
         std::chrono::steady_clock::time_point parked_at{};
         uint32_t spins = 0;
-        [[maybe_unused]] const uint64_t um = umwait_cycles();
-        const bool adaptive_spin = zen5_adaptive_spin_on();
-#if defined(_WIN32)
-        constexpr bool kIsWin = true;
-#else
-        constexpr bool kIsWin = false;
-#endif
-        const strata::kernels::Zen5SpinConfig spin_cfg =
-            strata::kernels::plan_zen5_adaptive_spin(n_ + (host_works_ ? 1 : 0), kIsWin);
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
         const uint64_t um_esc = umwait_escalate();
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
@@ -501,13 +503,11 @@ void ExpertPool::worker(int id) {
             const auto elapsed = now_t - parked_at;
             if (elapsed < spin_before_sleep_) {
 #if defined(_WIN32)
-                if (adaptive_spin &&
-                    elapsed >= std::chrono::microseconds(spin_cfg.yield_after_us)) {
+                if (adaptive_spin && elapsed >= yield_after) {
                     SwitchToThread();
                 }
 #elif defined(__linux__)
-                if (adaptive_spin &&
-                    elapsed >= std::chrono::microseconds(spin_cfg.yield_after_us)) {
+                if (adaptive_spin && elapsed >= yield_after) {
                     ::sched_yield();
                 }
 #endif
@@ -517,13 +517,17 @@ void ExpertPool::worker(int id) {
             if (fast_wake_) {
                 wstate_[(size_t) id].state.store(kSleeping, std::memory_order_relaxed);
                 sleepers_.fetch_add(1, std::memory_order_seq_cst);
-                while (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_acquire)) {
+                // First epoch check uses seq_cst to pair with publish()'s epoch_++ -> sleepers_ Dekker order;
+                // subsequent spurious-wakeup retries only need acquire.
+                if (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_acquire)) {
+                    do {
 #if defined(_WIN32)
-                    uint32_t expected = seen;
-                    win_addr_sync().wait(&epoch_, &expected, sizeof(expected), INFINITE);
+                        uint32_t expected = seen;
+                        win_addr_sync().wait(&epoch_, &expected, sizeof(expected), INFINITE);
 #else
-                    linux_futex_wait(&epoch_, seen);
+                        linux_futex_wait(&epoch_, seen);
 #endif
+                    } while (epoch_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_acquire));
                 }
                 sleepers_.fetch_sub(1, std::memory_order_relaxed);
                 wstate_[(size_t) id].state.store(kParked, std::memory_order_relaxed);
@@ -542,7 +546,7 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        if (diag_pool_on() && mode_ >= 5)
+        if (dg && mode_ >= 5)
             dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         if (fast_park_) wstate_[(size_t) id].parked.store(0, std::memory_order_release);
         else parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
@@ -566,6 +570,7 @@ int ExpertPool::claim(uint32_t epoch) {
         if (i >= n) return -1;                                       // exhausted
         if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
+        strata_cpu_pause();
     }
 }
 
@@ -578,6 +583,7 @@ int ExpertPool::claim_slice(uint32_t epoch, int slice) {
         if (i >= n) return -1;                                       // the slice is exhausted
         if (ns.head.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return ns.base + (int) i;                                // the description is stable from here
+        strata_cpu_pause();
     }
 }
 
@@ -664,7 +670,25 @@ void ExpertPool::wait_parked(const char* what) {
     uint32_t spins = 0;
     std::chrono::steady_clock::time_point t0{};
     const bool adaptive_spin = zen5_adaptive_spin_on();
-    while (parked_count() != (uint32_t) n_) {
+    int first_busy = 0;
+    for (;;) {
+        if (fast_park_) {
+            if (first_busy < n_ && wstate_[(size_t) first_busy].parked.load(std::memory_order_acquire) == 0) {
+                // Spin on this straggler's cache line without touching already-parked workers' lines.
+            } else {
+                int next_busy = -1;
+                for (int i = 0; i < n_; ++i) {
+                    if (wstate_[(size_t) i].parked.load(std::memory_order_acquire) == 0) {
+                        next_busy = i;
+                        break;
+                    }
+                }
+                if (next_busy < 0) break;
+                first_busy = next_busy;
+            }
+        } else if (parked_count() == (uint32_t) n_) {
+            break;
+        }
         strata_cpu_pause();
         if (adaptive_spin && spins >= 256u) {
             strata_cpu_pause();
@@ -690,6 +714,7 @@ void ExpertPool::wait_done(int n) {
     if (diag_pool_on()) hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     uint32_t spins = 0, seen = 0;
     std::chrono::steady_clock::time_point t0{};
+    const bool adaptive_spin = zen5_adaptive_spin_on();
     for (;;) {
         uint32_t d = 0;
         if (numa_phase())   // the slices' counts, each bounded by its tasks: the sum is n only when every slice is done
@@ -698,7 +723,7 @@ void ExpertPool::wait_done(int n) {
             d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
         strata_cpu_pause();
-        if (zen5_adaptive_spin_on() && spins >= 256u) {
+        if (adaptive_spin && spins >= 256u) {
             strata_cpu_pause();
             strata_cpu_pause();
             strata_cpu_pause();

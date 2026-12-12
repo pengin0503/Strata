@@ -1,5 +1,17 @@
 // Included by q36_engine.cu inside anonymous namespace.
+// RX 7800 XT (gfx1101, 16 GiB VRAM, 60 CUs, Wave32, ROCm 10.2 / HIP) serve loop.
 // ------------------------------------------------------------------------------------------------ serve
+// Full-vocab NaN/Inf guard: bitmask exponent check (0x7F800000) catches every NaN and +/-Inf.
+static inline bool finite_logits(const float* lg, size_t n) {
+    if (!lg || n == 0) return false;
+    uint32_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u = 0;
+        std::memcpy(&u, lg + i, sizeof(u));
+        bad |= ((u & 0x7F800000u) == 0x7F800000u) ? 1u : 0u;
+    }
+    return bad == 0;
+}
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
 struct Slot {
     bool active = false, stop = false;
@@ -39,6 +51,7 @@ struct Serve {
             return v ? std::max(0, std::min(64, std::atoi(v))) : -1;
         }();
         if (env_rw >= 0) read_windows = env_rw;
+        if (E.m) lg.reserve((size_t) E.m->g.n_vocab);
     }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
@@ -65,75 +78,104 @@ struct Serve {
     void window_mtp() {
         poll_control();
         const int N = (int) E.m->g.n_embd;
-        std::vector<int> act;
+        const int V = (int) E.m->g.n_vocab;
+        // Zero per-step heap allocations: E.n_sess <= Engine::kVerify (8)
+        int act[Engine::kVerify];
+        int S = 0;
         for (int b = 0; b < E.n_sess; ++b)
-            if (slots[(size_t) b].active) act.push_back(b);
-        const int S = (int) act.size();
+            if (slots[(size_t) b].active) act[S++] = b;
         if (S == 0) return;
         // who verifies a proposal this window: the greedy slots in turn, as many as fit beside one row per slot
         // (STRATA_Q36_MTP_SAMPLED=1: sampled slots can also verify proposals)
         const int room = Engine::kVerify - S;
-        std::vector<char> cand((size_t) S, 0);
+        char cand[Engine::kVerify] = {};
         int nc = 0;
         const bool mtp_sampled = q36_env_mtp_sampled();
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
-            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits() || mtp_sampled) { cand[(size_t) i] = 1; ++nc; }
+            if (!slots[(size_t) act[i]].smp.needs_logits() || mtp_sampled) { cand[i] = 1; ++nc; }
         }
         ++mtp_turn;
         // a candidate without a proposal gets its first one from the state its last row left
-        std::vector<Engine::MtpRow> first;
-        std::vector<int> first_of;
+        Engine::MtpRow first[Engine::kVerify];
+        int first_of[Engine::kVerify];
+        int n_first = 0;
         for (int i = 0; i < S; ++i) {
-            Slot& sl = slots[(size_t) act[(size_t) i]];
-            if (cand[(size_t) i] && !sl.draft_ready) {
-                Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
-                first.push_back({act[(size_t) i], sl.x, ss.pos, ss.hlast});
-                first_of.push_back(i);
+            Slot& sl = slots[(size_t) act[i]];
+            if (cand[i] && !sl.draft_ready) {
+                Engine::Sess& ss = E.sess[(size_t) act[i]];
+                first[n_first] = {act[i], sl.x, ss.pos, ss.hlast};
+                first_of[n_first] = i;
+                ++n_first;
             }
         }
-        if (!first.empty()) {
-            E.mtp_rows(first.data(), (int) first.size());
-            for (size_t k = 0; k < first.size(); ++k) {
-                Slot& sl = slots[(size_t) act[(size_t) first_of[k]]];
+        if (n_first > 0) {
+            E.mtp_rows(first, n_first);
+            for (int k = 0; k < n_first; ++k) {
+                Slot& sl = slots[(size_t) act[first_of[k]]];
                 sl.draft = E.mtp_pick[k];
                 sl.draft_ready = true;
             }
         }
-        std::vector<Engine::Group> gr((size_t) S);
-        std::vector<int> row0((size_t) S);
+        Engine::Group gr[Engine::kVerify];
+        int row0[Engine::kVerify];
         int T = 0;
         for (int i = 0; i < S; ++i) {
-            const Slot& sl = slots[(size_t) act[(size_t) i]];
-            gr[(size_t) i] = {act[(size_t) i], cand[(size_t) i] ? 2 : 1, {sl.x, sl.draft}};
-            row0[(size_t) i] = T;
-            T += gr[(size_t) i].n;
+            const Slot& sl = slots[(size_t) act[i]];
+            gr[i] = {act[i], cand[i] ? 2 : 1, {sl.x, sl.draft}};
+            row0[i] = T;
+            T += gr[i].n;
         }
-        E.run_rows(gr.data(), S, true);
+        E.run_rows(gr, S, true);
         // the picks: emit, decide how many rows each slot keeps
-        std::vector<int> keep((size_t) S, 1);
-        std::vector<int32_t> last((size_t) S, 0);
-        std::vector<char> alive((size_t) S, 0);
+        int keep[Engine::kVerify];
+        int32_t last[Engine::kVerify] = {};
+        char alive[Engine::kVerify] = {};
         for (int i = 0; i < S; ++i) {
-            const int b = act[(size_t) i];
+            const int b = act[i];
             Slot& sl = slots[(size_t) b];
             Engine::Sess& ss = E.sess[(size_t) b];
-            const int n = gr[(size_t) i].n, r0 = row0[(size_t) i];
+            const int n = gr[i].n, r0 = row0[i];
             int y0 = E.rows_pick[r0];
+            bool nonfinite = false;
             if (sl.smp.needs_logits()) {
                 E.host_logits_row(r0, lg);
-                y0 = sample(lg, sl.smp, sl.hist, sl.rng);
+                if (!finite_logits(lg.data(), lg.size())) nonfinite = true;
+                else y0 = sample(lg, sl.smp, sl.hist, sl.rng);
+            } else if (y0 < 0 || y0 >= V) {
+                nonfinite = true;
+            }
+            if (nonfinite) {
+                keep[i] = 1;
+                std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+                sl.active = false;
+                ss.active = false;
+                ss.live.clear();
+                ss.imgs.clear();
+                --n_active;
+                alive[i] = 0;
+                continue;
             }
             bool two = n == 2 && y0 == sl.draft && !is_eos(y0) && !sl.stop && sl.produced + 2 <= sl.max_new &&
                        ss.pos + 3 <= E.ctx;   // (ss.pos: the position of the slot's next token: the window did not move it)
             if (n == 2) { ++sl.offered; if (two) ++sl.accepted; }
             const int rows_kept = two ? 2 : 1;
-            keep[(size_t) i] = rows_kept;
+            keep[i] = rows_kept;
             const int32_t fed[2] = {sl.x, sl.draft};
             bool done = false;
             int y = y0;
             for (int j = 0; j < rows_kept; ++j) {
                 if (j == 1) y = E.rows_pick[r0 + 1];
+                if (y < 0 || y >= V) {
+                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+                    sl.active = false;
+                    ss.active = false;
+                    ss.live.clear();
+                    ss.imgs.clear();
+                    --n_active;
+                    done = true;
+                    break;
+                }
                 ss.live.push_back(fed[j]);
                 std::printf("BT %d %d\n", b, y);
                 ++sl.produced;
@@ -152,44 +194,45 @@ struct Serve {
                     break;
                 }
             }
-            last[(size_t) i] = y;
-            alive[(size_t) i] = !done;
+            last[i] = y;
+            alive[i] = !done;
             if (!done) sl.x = y;
         }
-        E.commit_rows(gr.data(), keep.data(), S);
+        E.commit_rows(gr, keep, S);
         // the hidden state after each slot's last kept row (the seed of a later first proposal), and the next proposals
-        std::vector<Engine::MtpRow> nx;
-        std::vector<int> nx_of, nx_last;
+        Engine::MtpRow nx[Engine::kVerify * 2];
+        int nx_of[Engine::kVerify], nx_last[Engine::kVerify];
+        int n_nx = 0, n_nx_slots = 0;
         for (int i = 0; i < S; ++i) {
-            const int b = act[(size_t) i];
+            const int b = act[i];
             Engine::Sess& ss = E.sess[(size_t) b];
-            const int r0 = row0[(size_t) i];
-            CK(cudaMemcpyAsync(ss.hlast, E.hmain + (size_t) (r0 + keep[(size_t) i] - 1) * N, (size_t) N * 4,
+            const int r0 = row0[i];
+            CK(cudaMemcpyAsync(ss.hlast, E.hmain + (size_t) (r0 + keep[i] - 1) * N, (size_t) N * 4,
                                cudaMemcpyDeviceToDevice, E.st));
             Slot& sl = slots[(size_t) b];
             sl.draft_ready = false;
-            if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
+            if (!alive[i] || !cand[i]) continue;
             const int64_t p_new = ss.pos;   // commit_rows moved it: the cell of the token the next window feeds
-            if (keep[(size_t) i] == 2) {
-                nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N});
-                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * N});
-                nx_last.push_back((int) nx.size() - 1);
+            if (keep[i] == 2) {
+                nx[n_nx++] = {b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N};
+                nx[n_nx++] = {b, last[i], p_new, E.hmain + (size_t) (r0 + 1) * N};
+                nx_last[n_nx_slots] = n_nx - 1;
             } else {
-                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) r0 * N});
-                nx_last.push_back((int) nx.size() - 1);
+                nx[n_nx++] = {b, last[i], p_new, E.hmain + (size_t) r0 * N};
+                nx_last[n_nx_slots] = n_nx - 1;
             }
-            nx_of.push_back(i);
+            nx_of[n_nx_slots++] = i;
         }
         std::fflush(stdout);
-        if (!nx.empty()) {
+        if (n_nx > 0) {
             // (more rows than the window holds: the proposals come in two calls)
-            for (size_t at = 0, k = 0; at < nx.size();) {
-                size_t take = std::min<size_t>(nx.size() - at, Engine::kVerify);
-                while (take > 0 && at + take < nx.size() && nx[at + take].slot == nx[at + take - 1].slot) --take;   // a slot's rows together
-                E.mtp_rows(nx.data() + at, (int) take);
-                for (; k < nx_last.size() && (size_t) nx_last[k] < at + take; ++k) {
-                    Slot& sl = slots[(size_t) act[(size_t) nx_of[k]]];
-                    sl.draft = E.mtp_pick[(size_t) nx_last[k] - at];
+            for (int at = 0, k = 0; at < n_nx;) {
+                int take = std::min(n_nx - at, Engine::kVerify);
+                while (take > 0 && at + take < n_nx && nx[at + take].slot == nx[at + take - 1].slot) --take;   // a slot's rows together
+                E.mtp_rows(nx + at, take);
+                for (; k < n_nx_slots && nx_last[k] < at + take; ++k) {
+                    Slot& sl = slots[(size_t) act[nx_of[k]]];
+                    sl.draft = E.mtp_pick[(size_t) (nx_last[k] - at)];
                     sl.draft_ready = true;
                 }
                 at += take;
@@ -212,26 +255,40 @@ struct Serve {
 
     /// One token of every active slot, no proposals.
     void window_plain() {
-        std::vector<Engine::Row> rows;
+        Engine::Row rows[Engine::kVerify];
+        int n_rows = 0;
         for (int b = 0; b < E.n_sess; ++b)
-            if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
-        if (rows.empty()) return;
-        E.step_rows(rows.data(), (int) rows.size());
+            if (slots[(size_t) b].active) rows[n_rows++] = {b, slots[(size_t) b].x};
+        if (n_rows == 0) return;
+        E.step_rows(rows, n_rows);
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
-        for (size_t r = 0; r < rows.size(); ++r) {
+        const int V = (int) E.m->g.n_vocab;
+        for (int r = 0; r < n_rows; ++r) {
             const int b = rows[r].slot;
             Slot& sl = slots[(size_t) b];
             Engine::Sess& ss = E.sess[(size_t) b];
             if (E.bmtp)   // (the hidden state a later first proposal starts from)
-                CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.m->g.n_embd, Nb, cudaMemcpyDeviceToDevice, E.st));
+                CK(cudaMemcpyAsync(ss.hlast, E.hmain + (size_t) r * (size_t) E.m->g.n_embd, Nb, cudaMemcpyDeviceToDevice, E.st));
             sl.draft_ready = false;
             ss.live.push_back(sl.x);
-            int y;
+            int y = -1;
+            bool nonfinite = false;
             if (sl.smp.needs_logits()) {
-                E.host_logits_row((int) r, lg);
-                y = sample(lg, sl.smp, sl.hist, sl.rng);
+                E.host_logits_row(r, lg);
+                if (!finite_logits(lg.data(), lg.size())) nonfinite = true;
+                else y = sample(lg, sl.smp, sl.hist, sl.rng);
             } else {
                 y = E.rows_pick[r];
+                if (y < 0 || y >= V) nonfinite = true;
+            }
+            if (nonfinite) {
+                std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+                sl.active = false;
+                ss.active = false;
+                ss.live.clear();
+                ss.imgs.clear();
+                --n_active;
+                continue;
             }
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
@@ -366,6 +423,12 @@ struct Serve {
             p = const_cast<char*>(e);
         }
         const std::vector<int32_t> ids = parse_ids(p);
+        if (!std::isfinite(smp.temperature) || !std::isfinite(smp.top_p) || !std::isfinite(smp.min_p) ||
+            !std::isfinite(smp.repeat) || !std::isfinite(smp.freq) || !std::isfinite(smp.present)) {
+            std::printf("ERR bad request: non-finite sampling parameter\n");
+            std::fflush(stdout);
+            return;
+        }
         if (max_new < 1 || ids.empty() || (geni && emb.empty())) {
             std::printf("ERR bad request: max_new or the ids\n");
             std::fflush(stdout);
@@ -481,12 +544,29 @@ struct Serve {
         const bool mtp_sampled = q36_env_mtp_sampled();
         const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
         std::vector<int32_t> fix, drafts;
+        fix.reserve((size_t) Engine::kVerify);
+        drafts.reserve((size_t) Engine::kVerify);
         int32_t picks[16];
+        const int V = (int) E.m->g.n_vocab;
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
+            bool adm_nonfinite = false;
             if (smp.needs_logits()) {
                 E.host_logits(lg);
-                nx = sample(lg, smp, hist, rng);
+                if (!finite_logits(lg.data(), lg.size())) adm_nonfinite = true;
+                else nx = sample(lg, smp, hist, rng);
+            } else if (nx < 0 || nx >= V) {
+                adm_nonfinite = true;
+            }
+            if (adm_nonfinite) {
+                ss.live.clear();
+                ss.imgs.clear();
+                E.reset();
+                std::printf("DONE 0 %zu %.1f %.1f nonfinite 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms,
+                            ms_since(d0), reuse, (long long) fresh);
+                std::printf("BADM %d 0\n", slot);
+                std::fflush(stdout);
+                return;
             }
             std::printf("T %d\n", nx);
             ++produced;
@@ -521,7 +601,20 @@ struct Serve {
         for (;;) {
             if (need_sample) {
                 E.host_logits(lg);
+                if (!finite_logits(lg.data(), lg.size())) {
+                    finish = "nonfinite";
+                    ss.live.clear();
+                    ss.imgs.clear();
+                    E.reset();
+                    break;
+                }
                 nx = sample(lg, smp, hist, rng);
+            } else if (nx < 0 || nx >= V) {
+                finish = "nonfinite";
+                ss.live.clear();
+                ss.imgs.clear();
+                E.reset();
+                break;
             }
             need_sample = smp.needs_logits();
             auto emit = [&](int t) {   // false: the answer ends here

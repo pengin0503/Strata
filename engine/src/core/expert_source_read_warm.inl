@@ -145,13 +145,16 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
         return false;   // no AIO (a seccomp profile, aio-max-nr): the caller falls back to the mapped copy
     }
     sc.win.clear();
+    const size_t est_win = n * (role_ptr_.empty() ? 1u : 3u);
+    if (sc.win.capacity() < est_win) sc.win.reserve(est_win);
+    constexpr uint64_t kSectorMask = kSector - 1;
     for (size_t k = 0; k < n; ++k) {
         const Fill& f = fills[k];
         if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
             const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
-            const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
+            const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
             sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
             continue;
         }
@@ -161,7 +164,7 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = role_bytes_[i];
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
-            const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
+            const uint64_t a0 = off & ~kSectorMask, a1 = (off + per + kSectorMask) & ~kSectorMask;
             sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
             at += per;
         }
@@ -197,10 +200,18 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
     }
     if (total > sc.cap) {
         std::free(sc.buf);
-        sc.cap = (size_t) ((total + (1u << 20) - 1) >> 20 << 20);
+        constexpr size_t kHugeAlign = 2u << 20;
+        sc.cap = (size_t) ((total + (uint64_t) kHugeAlign - 1) & ~((uint64_t) kHugeAlign - 1));
         void* p = nullptr;
-        sc.buf = posix_memalign(&p, (size_t) kSector, sc.cap) == 0 ? (uint8_t*) p : nullptr;
+        if (posix_memalign(&p, kHugeAlign, sc.cap) != 0) {
+            p = nullptr;
+            if (posix_memalign(&p, (size_t) kSector, sc.cap) != 0) p = nullptr;
+        }
+        sc.buf = (uint8_t*) p;
         if (sc.buf == nullptr) { sc.cap = 0; return false; }
+#if defined(MADV_HUGEPAGE)
+        (void) madvise(sc.buf, sc.cap, MADV_HUGEPAGE);
+#endif
     }
     sc.got.assign(sc.req.size(), -1);
     sc.cb.resize(std::min<size_t>(sc.req.size(), (size_t) kDepth));
@@ -276,8 +287,8 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
                                   (size_t) layer < layer_offsets_.size() && (size_t) layer < layer_blob_bytes_.size();
 #endif
     if (role_ptr_.empty() && !io_pf_ && !allow_win32_blob && !allow_linux_blob) return;
-    uint32_t stamp;
-    {
+    uint32_t stamp = 0;
+    if (warm_stamp_) {
         std::lock_guard<std::mutex> lk(stage_mu_);
         stamp = (uint32_t) epoch_ + 1;
     }
@@ -339,10 +350,14 @@ void FileExpertSource::warm(int64_t layer, const int64_t* experts, int64_t n) {
 #endif
 }
 
-static inline int la_pc64(uint64_t x) {   // (portable: no compiler builtin)
+static inline int la_pc64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcountll(x);
+#else
     int n = 0;
     for (; x != 0; x &= x - 1) ++n;
     return n;
+#endif
 }
 
 RouterLookahead::~RouterLookahead() {
@@ -377,6 +392,9 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     k_ = k < 1 ? 1 : k > (int) n_expert ? (int) n_expert : k;
     src_ = src;
     x_.assign((size_t) (8 * n_embd), 0.f);
+    work_x_.reserve((size_t) (8 * n_embd));
+    res_.reserve((size_t) (4 * n_expert));
+    work_res_.reserve((size_t) (4 * n_expert));
     thread_ = std::thread([this] {
         strata::platform::name_this_thread("strata-lookahead");
         strata::aux_cpus::pin_current_thread();
@@ -425,7 +443,8 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
         ++st_nopred_;
         return;
     }
-    std::vector<uint64_t> act((size_t) words_, 0);
+    thread_local std::vector<uint64_t> act;
+    act.assign((size_t) words_, 0);
     for (int64_t i = 0; i < n; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= n_expert_) continue;
@@ -445,7 +464,8 @@ void RouterLookahead::stats_score(int64_t layer, const int32_t* ids, int64_t n, 
             vt[nv++] = v - 1;
         }
         // the misses in routing order (first appearance), the PCIe share = the last (n_miss * pcie_num / 256) of them
-        std::vector<int32_t> order_miss;
+        thread_local std::vector<int32_t> order_miss;
+        order_miss.clear();
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
             if (e < 0 || e >= n_expert_) continue;
@@ -506,6 +526,10 @@ void RouterLookahead::run() {
     std::vector<int32_t> order((size_t) n_expert_);
     std::vector<int64_t> want;
     std::vector<float> wconf;   // 149-prefetch: per wanted expert, its best rank's confidence (warm_scored)
+    want.reserve((size_t) (8 * k_));
+    wconf.reserve((size_t) (8 * k_));
+    std::vector<uint64_t> sm;
+    std::vector<std::pair<int, int32_t>> votes;
     for (;;) {
         int64_t layer, nt;
         const int32_t* host_res;   // res_: layer_'s row first (submit leaves it alone while busy_)
@@ -545,10 +569,12 @@ void RouterLookahead::run() {
         strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                   work_x_.data(), (int) nt, logits.data());
 #else
-        if (strata::kernels::cpu::cpu_avx2_ok()) {
+        static const bool avx2_ok = strata::kernels::cpu::cpu_avx2_ok();
+        static const bool avx1_ok = strata::kernels::cpu::cpu_avx1_ok();
+        if (avx2_ok) {
             strata::kernels::cpu::bf16_rows_dot_multi(routers_[(size_t) layer].data(), (int) n_expert_, (int) n_embd_,
                                                       work_x_.data(), (int) nt, logits.data());
-        } else if (strata::kernels::cpu::cpu_avx1_ok()) {
+        } else if (avx1_ok) {
             strata::kernels::cpu::bf16_rows_dot_multi_avx1(routers_[(size_t) layer].data(), (int) n_expert_,
                                                            (int) n_embd_, work_x_.data(), (int) nt, logits.data());
         } else {
@@ -573,7 +599,7 @@ void RouterLookahead::run() {
 #endif
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
-        std::vector<uint64_t> sm;
+        const float depth_scale = 1.0f / (float) (1u << dj);
         if (stats_on_) sm.assign((size_t) (3 * words_), 0);
         for (int64_t t = 0; t < nt; ++t) {
             const float* lt = logits.data() + (size_t) (t * n_expert_);
@@ -587,7 +613,7 @@ void RouterLookahead::run() {
                     const auto it = std::find(want.begin(), want.end(), e);
                     // confidence: 1 for a token's top pick down to 1/k_ for its k_-th, the best over the window's tokens,
                     // halved for every layer further ahead than the next (a deeper guess is less often right)
-                    const float c = (float) (k_ - j) / (float) k_ * (dj == 0 ? 1.0f : std::pow(0.5f, (float) dj));
+                    const float c = (float) (k_ - j) / (float) k_ * depth_scale;
                     if (it == want.end()) { want.push_back(e); wconf.push_back(c); }
                     else if (scored && c > wconf[(size_t) (it - want.begin())]) wconf[(size_t) (it - want.begin())] = c;
                 }
@@ -598,7 +624,7 @@ void RouterLookahead::run() {
         }
         if (stats_on_ && dj == 0) {
             // votes: how many tokens put each non-resident expert in their top k_
-            std::vector<std::pair<int, int32_t>> votes;   // (sum of 64 - rank, expert)
+            votes.clear();   // (sum of 64 - rank, expert)
             for (int64_t t = 0; t < nt; ++t) {
                 const float* lt = logits.data() + (size_t) (t * n_expert_);
                 for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
@@ -681,7 +707,7 @@ double FileExpertSource::cached_share(int64_t samples) const {
             const uint8_t* p = role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]);
             const uintptr_t pg = 4096, a = (uintptr_t) p & ~(pg - 1);
             const size_t len = (size_t) ((uintptr_t) p + role_bytes_[i] - a), np = (len + pg - 1) / pg;
-            vec.assign(np, 0);
+            vec.resize(np);
             if (mincore((void*) a, len, vec.data()) != 0) return -1.0;
             pages += np;
             for (unsigned char v : vec) resident += v & 1;
@@ -724,6 +750,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
     if ((direct_.empty() && pdirect_.empty()) || n <= 1) return ExpertSource::copy_blobs(layers, experts, dst, n);
     thread_local std::vector<Fill> fills;
     fills.clear();
+    if (fills.capacity() < n) fills.reserve(n);
     uint64_t bytes = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t l = layers[i], e = experts[i];

@@ -8,6 +8,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <string_view>
 #include <variant>
 
 namespace strata::loop::alesha_v3 {
@@ -502,12 +503,12 @@ bool AleshaV3Adapter::load(const std::string& safetensors_path,
 void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
                                             int pass_idx, int total_passes, float* out) const {
     const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
-    std::array<float, kStateDim> n_s{};
-    std::array<float, kStateDim> n_a{};
+    std::array<float, kStateDim> n_s;
+    std::array<float, kStateDim> n_a;
     grouped_rms_norm_f32(s_prev, entry_.norm_s_weight.data(), n_s.data(), kRmsEps);
     grouped_rms_norm_f32(a,      entry_.norm_a_weight.data(), n_a.data(), kRmsEps);
 
-    std::array<float, kRank> h_mid{};
+    std::array<float, kRank> h_mid;
     for (int r = 0; r < kRank; ++r) {
         const float* row = entry_.entry_a.data() + static_cast<size_t>(r) * kEntryInDim;
         double acc = 0.0;
@@ -516,7 +517,7 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
         h_mid[r] = static_cast<float>(acc);
     }
 
-    std::array<float, kStateDim> delta{};
+    std::array<float, kStateDim> delta;
     for (int i = 0; i < kStateDim; ++i) {
         const float* row = entry_.entry_b.data() + static_cast<size_t>(i) * kRank;
         double acc = 0.0;
@@ -524,6 +525,8 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
         delta[i] = static_cast<float>(acc);
     }
 
+    const float* gs_base = entry_.g_state_base.data();
+    const float* gm_base = entry_.g_mix_base.data();
     const float* gs_pass = entry_.g_state_pass.data() + static_cast<size_t>(slot.p_eff) * kStateDim;
     const float* gs_rem  = entry_.g_state_rem.data()  + static_cast<size_t>(slot.r_eff) * kStateDim;
     const float* gm_pass = entry_.g_mix_pass.data()   + static_cast<size_t>(slot.p_eff) * kStateDim;
@@ -533,18 +536,27 @@ void AleshaV3Adapter::apply_workspace_entry(const float* s_prev, const float* a,
         const int base = h * kHiddenDim;
         const float rms_a     = stream_rms_f32(a + base, kRmsEps);
         const float rms_ns    = stream_rms_f32(n_s.data() + base, kRmsEps);
-        const float rms_delta = cfg_.delta_rms_match ? stream_rms_f32(delta.data() + base, kRmsEps) : 1.0f;
         const float s_scale   = (cfg_.s_hat_mode == SHatMode::RmsMatch) ? (rms_a / rms_ns) : rms_a;
-        const float d_scale   = cfg_.delta_rms_match ? (rms_a / rms_delta) : 1.0f;
 
-        for (int d = 0; d < kHiddenDim; ++d) {
-            const int i = base + d;
-            const float s_hat = n_s[i] * s_scale;
-            const float g_s   = entry_.g_state_base[i] + gs_pass[i] + gs_rem[i];
-            const float g_m   = entry_.g_mix_base[i]   + gm_pass[i] + gm_rem[i];
-            const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
-            out[i] = cfg_.delta_rms_match ? (mixed + std::tanh(g_m) * (delta[i] * d_scale))
-                                          : (mixed + g_m * delta[i]);
+        if (cfg_.delta_rms_match) {
+            const float d_scale = rms_a / stream_rms_f32(delta.data() + base, kRmsEps);
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float s_hat = n_s[i] * s_scale;
+                const float g_s   = gs_base[i] + gs_pass[i] + gs_rem[i];
+                const float g_m   = gm_base[i] + gm_pass[i] + gm_rem[i];
+                const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
+                out[i] = mixed + std::tanh(g_m) * (delta[i] * d_scale);
+            }
+        } else {
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float s_hat = n_s[i] * s_scale;
+                const float g_s   = gs_base[i] + gs_pass[i] + gs_rem[i];
+                const float g_m   = gm_base[i] + gm_pass[i] + gm_rem[i];
+                const float mixed = a[i] + std::tanh(g_s) * (s_hat - a[i]);
+                out[i] = mixed + g_m * delta[i];
+            }
         }
     }
 }
@@ -554,10 +566,10 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
     const auto& mw = mixers_[mixer_idx];
     const PassSlot slot = compute_pass_slot(pass_idx, total_passes, cfg_.max_trained_slot());
 
-    std::array<float, kStateDim> u{};
+    std::array<float, kStateDim> u;
     grouped_rms_norm_f32(m_prev, mw.norm_weight.data(), u.data(), kRmsEps);
 
-    std::array<float, kRank> h_mid{};
+    std::array<float, kRank> h_mid;
     for (int r = 0; r < kRank; ++r) {
         const float* row = mw.mix_a.data() + static_cast<size_t>(r) * kStateDim;
         double acc = 0.0;
@@ -565,7 +577,7 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
         h_mid[r] = static_cast<float>(acc);
     }
 
-    std::array<float, kStateDim> delta{};
+    std::array<float, kStateDim> delta;
     for (int i = 0; i < kStateDim; ++i) {
         const float* row = mw.mix_b.data() + static_cast<size_t>(i) * kRank;
         double acc = 0.0;
@@ -573,6 +585,8 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
         delta[i] = static_cast<float>(acc);
     }
 
+    const float* dk_base = mw.delta_kappa.data();
+    const float* gm_base = mw.gamma.data();
     const float* dk_pass = mw.dkappa_pass.data() + static_cast<size_t>(slot.p_eff) * kStateDim;
     const float* dk_rem  = mw.dkappa_rem.data()  + static_cast<size_t>(slot.r_eff) * kStateDim;
     const float* gm_pass = mw.gamma_pass.data()  + static_cast<size_t>(slot.p_eff) * kStateDim;
@@ -580,16 +594,21 @@ void AleshaV3Adapter::apply_cross_pass_mixer(int mixer_idx, const float* x, cons
 
     for (int h = 0; h < kNumStreams; ++h) {
         const int base = h * kHiddenDim;
-        const float rms_x     = cfg_.delta_rms_match ? stream_rms_f32(x + base, kRmsEps) : 1.0f;
-        const float rms_delta = cfg_.delta_rms_match ? stream_rms_f32(delta.data() + base, kRmsEps) : 1.0f;
-        const float d_scale   = cfg_.delta_rms_match ? (rms_x / rms_delta) : 1.0f;
-
-        for (int d = 0; d < kHiddenDim; ++d) {
-            const int i = base + d;
-            const float dk = mw.delta_kappa[i] + dk_pass[i] + dk_rem[i];
-            const float gm = mw.gamma[i]       + gm_pass[i] + gm_rem[i];
-            out[i] = cfg_.delta_rms_match ? ((1.0f + std::tanh(dk)) * x[i] + std::tanh(gm) * (delta[i] * d_scale))
-                                          : ((1.0f + dk) * x[i] + gm * delta[i]);
+        if (cfg_.delta_rms_match) {
+            const float d_scale = stream_rms_f32(x + base, kRmsEps) / stream_rms_f32(delta.data() + base, kRmsEps);
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float dk = dk_base[i] + dk_pass[i] + dk_rem[i];
+                const float gm = gm_base[i] + gm_pass[i] + gm_rem[i];
+                out[i] = (1.0f + std::tanh(dk)) * x[i] + std::tanh(gm) * (delta[i] * d_scale);
+            }
+        } else {
+            for (int d = 0; d < kHiddenDim; ++d) {
+                const int i = base + d;
+                const float dk = dk_base[i] + dk_pass[i] + dk_rem[i];
+                const float gm = gm_base[i] + gm_pass[i] + gm_rem[i];
+                out[i] = (1.0f + dk) * x[i] + gm * delta[i];
+            }
         }
     }
 }
@@ -650,10 +669,10 @@ bool AleshaV3LoopRuntime::execute_40_layers(float* R_8192, const LayerStepFn& st
     for (int l = 0; l < kCoreStartLayer; ++l) {
         if (!step_fn(l, 0, l, R_8192, err)) return false;
     }
-    std::array<float, kStateDim> a_prelude{};
+    std::array<float, kStateDim> a_prelude;
     std::memcpy(a_prelude.data(), R_8192, kStateDim * sizeof(float));
-    std::array<float, kStateDim> s_prev{};
-    std::array<float, kStateDim> tmp_buf{};
+    std::array<float, kStateDim> s_prev;
+    std::array<float, kStateDim> tmp_buf;
 
     for (int pass = 0; pass < T; ++pass) {
         if (pass >= 1) {
@@ -711,7 +730,7 @@ int AleshaV3StateLayout::qsa_pool(int global_layer, int pass_idx) const noexcept
 
 bool parse_cli_args(int argc, const char* const* argv, RuntimeSwitches& sw, bool& mtp_requested, std::string& err) {
     for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i] ? argv[i] : "";
+        const std::string_view a = argv[i] ? argv[i] : "";
         auto need_val = [&](const char* flag) -> const char* {
             if (i + 1 >= argc || argv[i + 1] == nullptr) {
                 err = std::string("missing value for ") + flag;
@@ -773,10 +792,12 @@ bool AleshaV3LoopRuntime::execute_40_layers_batched(int n_tokens, float* R_batch
         if (!step_fn(l, 0, l, n_tokens, R_batch_Tx8192, err)) return false;
     }
 
-    std::vector<float> a_prelude(total_floats);
+    thread_local std::vector<float> a_prelude;
+    thread_local std::vector<float> s_prev;
+    a_prelude.resize(total_floats);
+    s_prev.resize(total_floats);
     std::memcpy(a_prelude.data(), R_batch_Tx8192, total_floats * sizeof(float));
-    std::vector<float> s_prev(total_floats, 0.0f);
-    std::array<float, kStateDim> tmp_tok{};
+    std::array<float, kStateDim> tmp_tok;
 
     for (int pass = 0; pass < T; ++pass) {
         if (pass >= 1) {

@@ -49,7 +49,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 m.bytes = (uint64_t) sz.QuadPart;
                 m.base = (const uint8_t*) view;
 #else
-                const int fd = ::open(path.c_str(), O_RDONLY);
+                const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
                 struct stat st{};
                 if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
                     if (fd >= 0) ::close(fd);
@@ -58,7 +58,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
                 }
                 void* view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
                 if (view == MAP_FAILED) { ::close(fd); err = "FileExpertSource: cannot map " + path; return false; }
-                advise_mapped_experts(view, (size_t) st.st_size, path);
+                advise_mapped_experts(view, (size_t) st.st_size, path, fd);
                 m.fd = fd;
                 m.bytes = (uint64_t) st.st_size;
                 m.base = (const uint8_t*) view;
@@ -347,7 +347,11 @@ void FileExpertSource::verify_blob(int64_t layer, int64_t expert, const uint8_t*
 constexpr uint64_t kStagePinFloor = 3ull << 30;   // RAM left available after a pinned stage buffer
 void FileExpertSource::StageBufFree::operator()(uint8_t* p) const noexcept {
     if (pinned) (void) cudaFreeHost(p);
+#if defined(__linux__)
+    else std::free(p);
+#else
     else delete[] p;
+#endif
 }
 
 // A blob assembled from the three role slices.  The buffer of a (layer, expert) is reused for another only once
@@ -399,9 +403,42 @@ bool FileExpertSource::claim_stage(int64_t key, size_t& v, bool& fill, bool ahea
         cudaError_t pin_err = cudaSuccess;
         if (want_pin) pin_err = cudaHostAlloc(&p, (size_t) stage_blob_, cudaHostAllocDefault);
         const bool pinned = want_pin && pin_err == cudaSuccess && p != nullptr;
-        if (!pinned) (void) cudaGetLastError();   // the failed alloc's sticky error is ours, not the caller's
-        uint8_t* raw = pinned ? (uint8_t*) p : new (std::nothrow) uint8_t[(size_t) stage_blob_];
+        if (want_pin && !pinned) (void) cudaGetLastError();   // the failed alloc's sticky error is ours, not the caller's
+        uint8_t* raw = nullptr;
+        if (pinned) {
+            raw = (uint8_t*) p;
+        } else {
+#if defined(__linux__)
+            constexpr size_t kHuge = 2u << 20;
+            const size_t need = (size_t) stage_blob_;
+            const size_t align = need >= kHuge ? kHuge : 4096u;
+            const size_t alloc_sz = (need + align - 1) & ~(align - 1);
+            void* ap = nullptr;
+            if (posix_memalign(&ap, align, alloc_sz) != 0) {
+                ap = nullptr;
+                if (posix_memalign(&ap, 4096u, (need + 4095u) & ~size_t(4095)) != 0) ap = nullptr;
+            }
+            raw = static_cast<uint8_t*>(ap);
+#if defined(MADV_HUGEPAGE)
+            if (raw != nullptr && alloc_sz >= kHuge) (void) madvise(raw, alloc_sz, MADV_HUGEPAGE);
+#endif
+#else
+            raw = new (std::nothrow) uint8_t[(size_t) stage_blob_];
+#endif
+        }
         if (raw == nullptr) return false;
+        if (stage_buf_.empty()) {
+            stage_buf_.reserve(64);
+            stage_ev_.reserve(64);
+            stage_ev_live_.reserve(64);
+            stage_key_.reserve(64);
+            stage_epoch_.reserve(64);
+            stage_used_.reserve(64);
+            stage_busy_.reserve(64);
+            stage_pf_.reserve(64);
+            stage_of_.reserve(64);
+            stage_idx_.reserve(64);
+        }
         stage_buf_.emplace_back(raw, StageBufFree{pinned});
         stage_idx_[raw] = stage_buf_.size() - 1;
         stage_ev_.push_back(nullptr);
@@ -485,13 +522,14 @@ uint64_t gate_cache_room() {
         v = std::strtoull(s.c_str(), nullptr, 10);
         return v > 0;
     };
-    std::string rel;
-    {
+    static const std::string rel = [] {
+        std::string out;
         std::ifstream g("/proc/self/cgroup");
         std::string line;
         while (std::getline(g, line))
-            if (line.rfind("0::", 0) == 0) { rel = line.substr(3); break; }
-    }
+            if (line.rfind("0::", 0) == 0) { out = line.substr(3); break; }
+        return out;
+    }();
     uint64_t best = 0;
     if (!rel.empty()) {
         const std::string base = "/sys/fs/cgroup";
@@ -514,10 +552,19 @@ uint64_t gate_cache_room() {
         }
     }
     if (best > 0) return best;
-    std::ifstream info("/proc/meminfo");
-    std::stringstream text;
-    text << info.rdbuf();
-    return detail::meminfo_bytes(text.str(), "MemAvailable");
+    const int mfd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (mfd < 0) return 0;
+    char mbuf[8192];
+    const ssize_t mgot = ::read(mfd, mbuf, sizeof(mbuf) - 1);
+    ::close(mfd);
+    if (mgot <= 0) return 0;
+    mbuf[(size_t) mgot] = '\0';
+    if (const char* pos = std::strstr(mbuf, "MemAvailable:")) {
+        char* end = nullptr;
+        const uint64_t kb = std::strtoull(pos + 13, &end, 10);
+        if (end != pos + 13) return kb << 10;
+    }
+    return detail::meminfo_bytes(std::string(mbuf, (size_t) mgot), "MemAvailable");
 #else
     return 0;
 #endif

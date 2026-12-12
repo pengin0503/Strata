@@ -215,7 +215,8 @@ Taps make_taps(int in_size, int out_size) {
     t.ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
     t.bounds.assign(static_cast<size_t>(out_size) * 2, 0);
     t.kk.assign(static_cast<size_t>(out_size) * t.ksize, 0);
-    std::vector<double> k(static_cast<size_t>(t.ksize));
+    thread_local std::vector<double> k;
+    if (k.size() < static_cast<size_t>(t.ksize)) k.resize(static_cast<size_t>(t.ksize));
     for (int xx = 0; xx < out_size; ++xx) {
         const double center = (xx + 0.5) * scale, ss = 1.0 / fs;
         int xmin = static_cast<int>(center - support + 0.5);
@@ -224,7 +225,7 @@ Taps make_taps(int in_size, int out_size) {
         if (xmax > in_size) xmax = in_size;
         xmax -= xmin;
         double ww = 0;
-        std::fill(k.begin(), k.end(), 0.0);
+        std::fill(k.begin(), k.begin() + t.ksize, 0.0);
         for (int x = 0; x < xmax; ++x) {
             const double w = bicubic((x + xmin - center + 0.5) * ss);
             k[static_cast<size_t>(x)] = w;
@@ -248,7 +249,7 @@ inline uint8_t clip8(int64_t v) {
 }  // namespace
 
 void vision_pil_resize_rgb(const uint8_t* src, int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh) {
-    std::vector<uint8_t> mid;
+    thread_local std::vector<uint8_t> mid;
     const uint8_t* cur = src;
     int cw = sw;
     if (dw != sw) {
@@ -337,9 +338,14 @@ bool vision_prepare_file(const VisionCfg& c, const std::string& path, PreparedIm
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot read " + path; return false; }
     std::vector<uint8_t> buf;
-    std::vector<uint8_t> tmp(65536);
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        const long sz = std::ftell(f);
+        if (sz > 0) buf.reserve(static_cast<size_t>(sz));
+        std::fseek(f, 0, SEEK_SET);
+    }
+    uint8_t tmp[65536];
     size_t n;
-    while ((n = std::fread(tmp.data(), 1, tmp.size(), f)) > 0) buf.insert(buf.end(), tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(n));
+    while ((n = std::fread(tmp, 1, sizeof(tmp), f)) > 0) buf.insert(buf.end(), tmp, tmp + n);
     std::fclose(f);
     int w = 0, h = 0, comp = 0;
     uint8_t* px = stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &comp, 3);
@@ -393,6 +399,7 @@ void parallel_for(int n, int threads, F&& fn) {   // fn(task, thread)
     threads = std::min(threads, n);
     std::atomic<int> next{0};
     std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(threads - 1));
     for (int t = 1; t < threads; ++t)
         pool.emplace_back([&, t] {
             for (int i; (i = next.fetch_add(1)) < n;) fn(i, t);
@@ -528,7 +535,9 @@ void gemm(int M, int N, int K, const float* A, int64_t lda, const WSrc& W, const
     if (add) {
         // C += A W^T + bias: the product is summed on its own (small numbers) and added to C once.  Summing the terms into C itself would round every partial sum at the scale of the residual
         // stream, whose few outlier channels are large: that cost the CPU encoder a factor 3 in accuracy against the GPU one.
-        std::vector<float> tmp(static_cast<size_t>(M) * N);
+        thread_local std::vector<float> tmp;
+        const size_t need = static_cast<size_t>(M) * N;
+        if (tmp.size() < need) tmp.resize(need);
         gemm(M, N, K, A, lda, W, bias, tmp.data(), N, false, threads);
         parallel_for((M + 15) / 16, threads, [&](int blk, int) {
             for (int r = blk * 16; r < std::min(M, blk * 16 + 16); ++r)
@@ -596,7 +605,12 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
     if (threads <= 0) threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     const int S = img.gh * img.gw, D = c.hidden, H = c.heads, hd = c.head_dim(), F = c.ffn, PV = c.patch_vals();
     const int gh = img.gh, gw = img.gw, M2 = c.merge;
-    std::vector<float> x(static_cast<size_t>(S) * D), h(static_cast<size_t>(S) * D), qkv(static_cast<size_t>(S) * 3 * D), att(static_cast<size_t>(S) * D), mlp(static_cast<size_t>(S) * F);
+    thread_local std::vector<float> x, h, qkv, att, mlp;
+    x.resize(static_cast<size_t>(S) * D);
+    h.resize(static_cast<size_t>(S) * D);
+    qkv.resize(static_cast<size_t>(S) * 3 * D);
+    att.resize(static_cast<size_t>(S) * D);
+    mlp.resize(static_cast<size_t>(S) * F);
     // patch embed (conv3d as a linear layer over the flattened [C, T, P, P]) + the learned position grid, bilinearly resampled to (gh, gw)
     gemm(S, D, PV, img.pix.data(), PV, WSrc{W.patch_w.data(), true, false, PV}, W.patch_b.data(), x.data(), D, false, threads);
     {
@@ -656,12 +670,19 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
             for (int part = 0; part < 2; ++part)                       // q then k
                 for (int hh = 0; hh < H; ++hh) {
                     float* v = row + part * D + hh * hd;
-                    for (int j = 0; j < half; ++j) {
-                        const int pos = j < nf ? prow[static_cast<size_t>(s)] : pcol[static_cast<size_t>(s)];
-                        const float co = cc[static_cast<size_t>(pos) * nf + (j % nf)], si = sr[static_cast<size_t>(pos) * nf + (j % nf)];
+                    const size_t r_off = static_cast<size_t>(prow[static_cast<size_t>(s)]) * nf;
+                    const size_t c_off = static_cast<size_t>(pcol[static_cast<size_t>(s)]) * nf;
+                    for (int j = 0; j < nf; ++j) {
+                        const float co = cc[r_off + j], si = sr[r_off + j];
                         const float a = v[j], b = v[j + half];
                         v[j] = a * co - b * si;
                         v[j + half] = b * co + a * si;
+                    }
+                    for (int j = 0; j < nf; ++j) {
+                        const float co = cc[c_off + j], si = sr[c_off + j];
+                        const float a = v[nf + j], b = v[nf + j + half];
+                        v[nf + j] = a * co - b * si;
+                        v[nf + j + half] = b * co + a * si;
                     }
                 }
         });
@@ -673,7 +694,7 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
             sc.resize(static_cast<size_t>(QB) * S);
             const float* Qh = &qkv[static_cast<size_t>(q0) * 3 * D + hh * hd];
             gemm(qn, S, hd, Qh, 3 * D, WSrc{&qkv[static_cast<size_t>(D) + hh * hd], false, false, 3 * D}, nullptr, sc.data(), S, false, 1);
-            std::vector<float> inv(static_cast<size_t>(qn));
+            float inv[QB];
             for (int r = 0; r < qn; ++r) {
                 float* s = &sc[static_cast<size_t>(r) * S];
                 float mx = s[0];
@@ -704,9 +725,14 @@ bool vision_encode_cpu(const VisionWeights& W, const PreparedImage& img, std::ve
     layer_norm_rows(x.data(), W.merger_w.data(), W.merger_b.data(), h.data(), S, D, c.eps, threads);   // [S, 1152] == [S/4, 4608] (4 consecutive patches per merged token)
     if (ck) ck->merged = h;
     const int T = S / (M2 * M2), MD = c.merged_dim(), O = c.out_dim, MID = c.mid();
-    std::vector<float> p0(static_cast<size_t>(T) * MID);
+    thread_local std::vector<float> p0;
+    const size_t p0_n = static_cast<size_t>(T) * MID;
+    if (p0.size() < p0_n) p0.resize(p0_n);
     gemm(T, MID, MD, h.data(), MD, WSrc{W.lp0_w.data(), true, false, MD}, W.lp0_b.data(), p0.data(), MID, false, threads);
-    for (float& v : p0) v = gelu_erf_f(v);
+    parallel_for((T + 15) / 16, threads, [&](int blk, int) {
+        const size_t a = static_cast<size_t>(blk) * 16 * MID, b = std::min(p0_n, a + static_cast<size_t>(16) * MID);
+        for (size_t i = a; i < b; ++i) p0[i] = gelu_erf_f(p0[i]);
+    });
     out.assign(static_cast<size_t>(T) * O, 0.0f);
     gemm(T, O, MID, p0.data(), MID, WSrc{W.lp2_w.data(), true, false, MID}, W.lp2_b.data(), out.data(), O, false, threads);
     return true;
@@ -718,6 +744,9 @@ bool vision_expand_pads(const VisionCfg& c, const std::vector<int>& ids, const s
     for (int t : ids) pads += t == c.image_token;
     if (pads != tokens_per_image.size()) { err = std::to_string(tokens_per_image.size()) + " pictures for " + std::to_string(pads) + " image placeholders"; return false; }
     out.clear();
+    size_t reserve_n = ids.size() + (newline_id >= 0 ? tokens_per_image.size() : 0);
+    for (int tcnt : tokens_per_image) reserve_n += static_cast<size_t>(tcnt > 0 ? tcnt - 1 : 0);
+    out.reserve(reserve_n);
     size_t k = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         if (ids[i] != c.image_token) { out.push_back(ids[i]); continue; }

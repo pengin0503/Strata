@@ -1,12 +1,9 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
-// HostGraphLaunch (the graph launched by the calling thread, or by a helper thread so this one can serve the doorbells): CUDA and
-// non-gfx906 HIP builds on Linux & Windows (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
-#if !defined(STRATA_HIP_GFX906)
+// HostGraphLaunch (RX 7800 XT gfx1101, ROCm 10.2 / HIP, Ubuntu 24.04.5 LTS exclusive):
+// STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs launch timing.
 #define STRATA_VERIFY_HGL 1
-#endif
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/device_hits_plan.hpp"
@@ -18,27 +15,14 @@
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/alesha_v3_loop.hpp"
 #include "strata/kernels/alesha_v3_kernels.hpp"
-#include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
-#if defined(STRATA_VERIFY_HGL)
 #include "strata/core/host_graph_launch.hpp"
-#endif
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <intrin.h>
-#endif
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -103,25 +87,6 @@
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
 
-#if defined(STRATA_GPU_METAL)
-// The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
-namespace strata::metal_engine {
-void window_destroy(void* w);
-void* window_create();
-bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int max_t, int64_t max_cells,
-                 int64_t* n_vocab, std::string& err);
-bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
-bool window_commit(void* w, int n_keep, std::string& err);
-bool window_copy_logits(void* w, int t, float* host);
-void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len);
-const float* window_logits(void* w, int t);   // row t of the last window's head logits, null past its rows (#879)
-bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
-bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
-bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
-bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err);   // dflash2.inc
-}  // namespace strata::metal_engine
-#endif
-
 namespace strata::core {
 #include "verify_helpers.inl"
 #include "verify_init.inl"
@@ -143,34 +108,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (measure && (!head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f)) {
         err = "verify: proposal requires sampled head"; return false;
     }
-#if defined(STRATA_GPU_METAL)
-    if (measure) { err = "verify: proposal unsupported on Metal"; return false; }
-    (void) pool;
-    (void) user;
-    {   // a sampled, penalised or biased request: the head rows are sampled on the GPU (metal/kernels/sample.metal), Philox(seed, pos0 + t) as the CUDA head
-        const bool sampled_m = !sampling_.greedy && sampling_.temperature > 0.0f;
-        if (head_sampling_ && (sampled_m || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
-            strata::kernels::SamplerParams sp_m = sampling_;
-            sp_m.counter = (uint64_t) pos0;
-            strata::metal_engine::window_set_sampling(metal_, &sp_m, hist_d_, hist_len_);
-        } else {
-            strata::metal_engine::window_set_sampling(metal_, nullptr, nullptr, 0);
-        }
-    }
-    if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
-    // #879 on Metal: the CUDA path records the fact with its device row check inside run(); this branch returned
-    // before note_nonfinite, so a window whose logits had gone non-finite streamed the sampler's token-0 "no
-    // candidate" answer forever.  The port has no device kernel; the head rows stand in unified memory after the
-    // window and carry the same fact (metal_scan_rows, the CUDA kernel's bit test).  note_nonfinite resets and
-    // honours the guard switch; the fold adds the scan's rows after it.
-    last_pos0_ = pos0;   // (before note_nonfinite: its position of a flagged row is last_pos0_ + row, as on CUDA)
-    note_nonfinite(T, nullptr);
-    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, T, n_vocab_) : 0u;
-    metal_fold_nf(nf_mask_, nf_scan, T, nullptr, pos0, nf_mask_, nf_row_, nf_pos_);
-    progress_at("decode");   // (as the CUDA / HIP path's end of run(): a finished window is progress for the serve watchdog)
-    progress_beat();
-    return true;
-#endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     last_batch_ = false;
@@ -213,9 +150,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
         }
     }
-#if defined(STRATA_VERIFY_HGL)
     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
-#endif
     const bool test_stall = g_test_stall > 0 && windows + 1 == g_test_stall;   // #267 test hook (off: false)
     bool flag_raised = false;   // the PLE flag went up before the launch (early_ple_flag_mode)
     bool& graph_launched = ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T];
@@ -234,7 +169,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     static std::atomic<int> probe_count{0};
     const int probe_idx = probe_on && !pre ? probe_count.fetch_add(1) : -1;
     const bool probe_this = probe_idx >= 0 && probe_idx < 12;
-    Clock::time_point probe_t0 = Clock::now();
+    Clock::time_point probe_t0{};
     if (!pre) {
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -246,7 +181,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
-#if defined(STRATA_VERIFY_HGL)
         // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
         static const bool threaded_launch = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
@@ -287,18 +221,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          probe_idx, T, threaded_launch ? "handed to the helper" : "returned", ms_since(probe_t0),
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
         }
-#else
-        strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
-#endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
-#if defined(STRATA_VERIFY_HGL)
         (void) launch_o->query();
-#else
-        (void) cudaStreamQuery(cs_);
-#endif
         VDBG("launched\n");
     }
     // The overlapped split: the next stage's window is staged and launched on a helper thread while this thread
@@ -354,7 +280,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         } else {
             *flag = 1;
         }
-    } else
+    } else {
+    static const auto verify_timeout = [] {
+        constexpr int kDefSec = 30;   // #5718: ROCm/Linux memory-pressure reclaim can delay a layer past 20 s
+        const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
+        const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
+        return std::chrono::seconds(s > 0 ? s : kDefSec);
+    }();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t step_idx = k / G;
         int64_t l = lb_ + step_idx;
@@ -370,16 +302,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        static const auto verify_timeout = [] {
-#if defined(STRATA_USE_HIP)
-            constexpr int kDefSec = 30;   // #5718: RDNA4/Linux memory-pressure reclaim can delay a layer past 20 s
-#else
-            constexpr int kDefSec = 20;
-#endif
-            const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
-            const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
-            return std::chrono::seconds(s > 0 ? s : kDefSec);
-        }();
         bool republished = false;
         while (*seq < want) {
             strata_cpu_pause();
@@ -387,11 +309,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
-#if defined(STRATA_VERIFY_HGL)
                 const cudaError_t q = launch_o ? launch_o->query() : cudaStreamQuery(cs_);
-#else
-                const cudaError_t q = cudaStreamQuery(cs_);
-#endif
                 if (q != cudaErrorNotReady && *seq < want) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
@@ -417,11 +335,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
                 if (now - a <= verify_timeout + std::chrono::seconds(5)) continue;
                 // #267: the caller ends the engine; no spin kernel may outlive it
-#if defined(STRATA_VERIFY_HGL)
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
-#else
-                trace_ev("TIMEOUT", k, l, (int64_t) cudaStreamQuery(cs_));
-#endif
                 if (g_trace) {
                     diag(stderr);   // the words and the breadcrumbs before the release ...
                     const bool drained = release_gpu_waits(5000);
@@ -492,6 +406,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
@@ -525,13 +440,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
     // beside the expert workers).
-#if defined(STRATA_VERIFY_HGL)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
         return false;
     }
-#endif
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
@@ -631,9 +544,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static std::FILE* lf = std::fopen(logits_path, "wb");
         static int32_t lrec = 0;
         if (lf != nullptr) {
-            ensure_full_logits(T, true);
-            std::vector<float> h((size_t) T * (size_t) n_vocab_);
-            const cudaError_t le = cudaMemcpy(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            ensure_full_logits(T, false);
+            thread_local std::vector<float> h;
+            h.resize((size_t) T * (size_t) n_vocab_);
+            cudaError_t le = cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            if (le == cudaSuccess) le = cudaStreamSynchronize(cs_);
             if (le == cudaSuccess) {
                 const int32_t hdr[4] = {0x53474F4C /*"LOGS"*/, T, (int32_t) n_vocab_, lrec++};
                 const int64_t hpos = pos0;
@@ -654,9 +569,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
         static bool reported = false;
         if (!reported) {
-            ensure_full_logits(T, true);
-            std::vector<float> h((size_t) T * (size_t) n_vocab_);
-            cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost);
+            ensure_full_logits(T, false);
+            thread_local std::vector<float> h;
+            h.resize((size_t) T * (size_t) n_vocab_);
+            if (cudaMemcpyAsync(h.data(), head_logits_, h.size() * sizeof(float), cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+                cudaStreamSynchronize(cs_) == cudaSuccess)
             for (int t = 0; t < T && !reported; ++t) {
                 int64_t bad = 0;
                 for (int64_t v = 0; v < n_vocab_; ++v) bad += !std::isfinite(h[(size_t) t * n_vocab_ + v]);

@@ -31,14 +31,15 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
+    int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+    int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
-        int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
-        int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
-        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
-        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos[t];
+        const int32_t pos_t = (int32_t) pos[t];
+        std::fill_n(h_pos_ + (size_t) t * (size_t) g.n_head, (size_t) g.n_head, pos_t);
+        std::fill_n(pk + (size_t) t * (size_t) g.n_head_kv, (size_t) g.n_head_kv, pos_t);
+        std::fill_n(pi + (size_t) t * (size_t) g.idx_q_heads, (size_t) g.idx_q_heads, pos_t);
     }
     if (ss_->ple.ready() && ple_stage()) {
         uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
@@ -88,39 +89,6 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
-    if (S < 1 || S > (int) strata::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
-    (void) pool; (void) user;
-    if (!strata::metal_engine::window_run_slots(metal_, rows, S, tokens, pos, out, err)) return false;
-    last_t_ = S;
-    for (int t = 0; t < S; ++t) { last_rows_[t] = rows[t]; last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
-    last_batch_ = true;
-    // a slot with its own sampling, penalties or logit bias (set_slot_sampling / set_slot_history / set_slot_logit_bias): its row is drawn again from the
-    // window's logits with Philox(seed, position), as a solo window draws it; a plain greedy slot keeps the window's argmax token
-    {
-        std::vector<int32_t> hrows;
-        for (int t = 0; t < S; ++t) {
-            strata::kernels::SamplerParams sp;
-            const int32_t* hist = nullptr;
-            int hlen = 0;
-            const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
-            if (r < 0) return false;
-            if (r == 0) continue;
-            if (!strata::metal_engine::window_sample_slot_row(metal_, t, sp, hist, hlen, &out[t], err)) return false;
-        }
-    }
-    // #879 on batch slots (Metal): the CUDA path records the row check after the run; the scan here is the same
-    // fact, and nonfinite_in(t) is what the batch serve loop already consults per row.
-    note_nonfinite(S, last_pos_b_);
-    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, S, n_vocab_) : 0u;
-    metal_fold_nf(nf_mask_, nf_scan, S, last_pos_b_, 0, nf_mask_, nf_row_, nf_pos_);
-    // the serve watchdog (issue #29): a finished batch window is progress, as in the CUDA / HIP path below.  Without it a Metal --batch
-    // decode with no admission for 60 s was ended as "no progress" (both slots mid-decode at 53 tok/s)
-    progress_at("decode");
-    progress_beat();
-    return true;
-#endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
@@ -160,6 +128,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         progress_beat();
         return true;
     }
+    static const auto batch_timeout = [] {
+        constexpr int kDefSec = 30;
+        const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
+        const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
+        return std::chrono::seconds(s > 0 ? s : kDefSec);
+    }();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -180,7 +154,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
                     return false;
                 }
             }
-            if (now - a > std::chrono::seconds(20)) {
+            if (now - a > batch_timeout) {
                 err = "verify batch: timed out at layer " + std::to_string(l) + released_note(release_gpu_waits(5000));
                 return false;
             }
@@ -227,17 +201,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 }
 
 bool Verifier::commit_slots(std::string& err) {
-    std::vector<int> keep(slots_.size(), 0);
+    thread_local std::vector<int> keep;
+    keep.assign(slots_.size(), 0);
     for (int t = 0; t < last_t_; ++t) ++keep[(size_t) last_rows_[t]];
     return commit_slot_prefixes(keep.data(), err);
 }
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    (void) keep;   // (greedy one-row windows, committed by window_run_slots)
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
-    return true;
-#endif
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     const int S = last_t_;
@@ -297,7 +267,8 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
         if (cudaMalloc((void**) &d, bytes) != cudaSuccess) { err = "cannot allocate the slot's logit_bias"; return false; }
         slot_bias_dev_[(size_t) slot] = d;
     }
-    if (cudaMemcpy(slot_bias_dev_[(size_t) slot], bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
+    if (cudaMemcpyAsync(slot_bias_dev_[(size_t) slot], bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
     slot_sp_[(size_t) slot].logit_bias = slot_bias_dev_[(size_t) slot];
     return true;
 }
@@ -316,8 +287,10 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
     sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
     if (!pen) { sp.penalty_last_n = 0; return 1; }
-    std::vector<const int32_t*> tails(slots_.size(), nullptr);
-    std::vector<int64_t> n_tails(slots_.size(), 0);
+    thread_local std::vector<const int32_t*> tails;
+    thread_local std::vector<int64_t> n_tails;
+    tails.assign(slots_.size(), nullptr);
+    n_tails.assign(slots_.size(), 0);
     for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
     hlen = std::min(sp.penalty_last_n, kSlotHistMax);
     const size_t need = (size_t) S * (size_t) hlen;
@@ -330,23 +303,14 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
         if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
         slot_hist_cap_ = need;
     }
-#if defined(STRATA_GPU_METAL)
-    if (cudaMemcpy(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
-#else
     if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
                         cudaMemcpyHostToDevice, cs_) != cudaSuccess)
-#endif
     { err = "verify batch: the penalty-history copy failed"; return -1; }
     hist = slot_hist_d_ + (size_t) t * (size_t) hlen;
     return 1;
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {
-#if defined(STRATA_GPU_METAL)
-    (void) S;
-    err = "verify batch: sample_rows is the CUDA / HIP path";
-    return false;
-#else
     bool any = false;
     bool lora_applied = false;
     if (lm_head_lora_runtime().ready) {
@@ -356,7 +320,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        g_->n_embd, n_vocab_, cs_, lora_applied, err))
             return false;
     }
-    std::vector<int32_t> hrows;
+    thread_local std::vector<int32_t> hrows;
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp;
         const int32_t* hist = nullptr;
@@ -370,7 +334,6 @@ bool Verifier::sample_rows(int S, std::string& err) {
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
-#endif
 }
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
@@ -381,9 +344,10 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
+    const auto key = bkey(rows, S, base);
+    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
-        le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
+        le = cudaGraphLaunch(commit_bm_[key], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
@@ -448,6 +412,12 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!b_running_) return 1;
+    static const auto batch_poll_timeout = [] {
+        constexpr int kDefSec = 30;
+        const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
+        const int s = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
+        return std::chrono::seconds(s > 0 ? s : kDefSec);
+    }();
     // set_external_serve: another thread serves the doorbells (batch_serve) and this one only checks for a window that
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.
@@ -467,7 +437,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 b_running_ = false;
                 return -1;
             }
-            if (now - last_ring() > std::chrono::seconds(20)) {
+            if (now - last_ring() > batch_poll_timeout) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -490,7 +460,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 b_running_ = false;
                 return -1;
             }
-            if (now - last_ring() > std::chrono::seconds(20)) {
+            if (now - last_ring() > batch_poll_timeout) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) +
                       released_note(release_gpu_waits(5000));
                 b_running_ = false;
@@ -549,13 +519,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_row_ = -1;
     nf_pos_ = -1;
     nf_mask_ = 0;
-#if defined(STRATA_GPU_METAL)
-    // the Metal port has no device flags (h_nf_ stays null: its rows are scanned on the host after this, metal_scan_rows);
-    // STRATA_NAN_INJECT below still applies, so the #879 path can be tested on a Mac (#3287)
-    if (!nan_guard_on() || !last_stage()) return;
-#else
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
-#endif
     if (h_nf_ != nullptr) {
         const volatile uint32_t* f = h_nf_;
         for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
@@ -576,27 +540,20 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 }
 
 void Verifier::ensure_full_logits(int T, bool sync) const {
-#if defined(STRATA_GPU_METAL)
-    (void) T;
-    (void) sync;
-#else
     if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
     const OnDevice on_device(device_);
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
-#endif
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
-#if defined(STRATA_GPU_METAL)
-    return strata::metal_engine::window_copy_logits(metal_, t, host);
-#endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
-    ensure_full_logits(last_t_, true);
-    return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
-                      cudaMemcpyDeviceToHost) == cudaSuccess;
+    ensure_full_logits(last_t_, false);
+    return cudaMemcpyAsync(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
+                           cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+           cudaStreamSynchronize(cs_) == cudaSuccess;
 }
 
 

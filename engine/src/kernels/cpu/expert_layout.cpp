@@ -76,40 +76,6 @@ bool cpu_isa_free() {                                    // STRATA_FORCE_AVX2 an
     return cpu_isa_cap() >= 3;
 }
 
-bool cpu_avx512_ok() {
-    static const bool ok = [] {
-        if (!cpu_isa_free()) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        auto cpuid = [&](unsigned leaf, unsigned sub) {
-#if defined(_MSC_VER)
-            int x[4];
-            __cpuidex(x, (int) leaf, (int) sub);
-            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
-        };
-        cpuid(0, 0);
-        if (r[0] < 7) return false;
-        cpuid(1, 0);
-        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
-#if defined(_MSC_VER)
-        const unsigned long long xcr0 = _xgetbv(0);
-#else
-        unsigned lo = 0, hi = 0;
-#if !defined(__aarch64__)   // arm64 (the Metal build): no XCR0; cpuid reads zero there, so this is never reached
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-#endif
-        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
-#endif
-        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
-        cpuid(7, 0);
-        const unsigned ebx = r[1], ecx = r[2];
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
-    }();
-    return ok;
-}
-
 static void isa_probe(unsigned& ebx, unsigned& ecx) {
     unsigned r[4] = {0, 0, 0, 0};
     auto cpuid = [&](unsigned leaf, unsigned sub) {
@@ -129,13 +95,25 @@ static void isa_probe(unsigned& ebx, unsigned& ecx) {
     const unsigned long long xcr0 = _xgetbv(0);
 #else
     unsigned lo = 0, hi = 0;
+#if !defined(__aarch64__)
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+#endif
     const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
 #endif
     if ((xcr0 & 0xE6) != 0xE6) return;                    // the OS saves the AVX-512 state
     cpuid(7, 0);
     ebx = (unsigned) r[1];
     ecx = (unsigned) r[2];
+}
+
+bool cpu_avx512_ok() {
+    static const bool ok = [] {
+        if (!cpu_isa_free()) return false;
+        unsigned ebx = 0, ecx = 0;
+        isa_probe(ebx, ecx);
+        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
+    }();
+    return ok;
 }
 
 bool cpu_vbmi_ok() {                                     // the byte-permute shuffles (VPERMB, VPMULTISHIFTQB)
@@ -379,7 +357,7 @@ const char* CpuFeatures::reason() const {
     if (usable()) return "ok";
     // Named individually: "AVX-512 not supported" sends a user looking for a new CPU when the machine may have
     // AVX-512F and be missing only VNNI, which is a much narrower and more explicable gap.
-    static char buf[160];
+    thread_local char buf[160];
     std::snprintf(buf, sizeof buf, "missing %s%s%s%s%s", avx512f ? "" : "AVX512F ",
                   avx512bw ? "" : "AVX512BW ", avx512vl ? "" : "AVX512VL ",
                   avx512_vnni ? "" : "AVX512-VNNI ", avx512_vbmi ? "" : "AVX512-VBMI");
@@ -429,6 +407,14 @@ void cpu_require_expert_support() {
 
 void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt, float* const* out,
                  int r0, int r1) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (w != nullptr && r0 < r1) {
+        const uint8_t* p0 = w + (size_t) r0 * row_bytes;
+        __builtin_prefetch(p0, 0, 3);
+        if (row_bytes >= 64) __builtin_prefetch(p0 + 64, 0, 3);
+        if (r0 + 1 < r1) __builtin_prefetch(p0 + row_bytes, 0, 2);
+    }
+#endif
     // VNNI-512 without VBMI: expert.cpp's zmm row dot has a substitute for the VBMI-only 2-bit unpack there
     // (q2_rows_512_ok also leaves the STRATA_CPU_YMM=1 choice to the AVX-2 kernel, on this CPU on the rung below).
     if (q2_rows_512_ok()) q2_0_gguf_rows_multi(w, row_bytes, nblocks, a, nt, out, r0, r1);
@@ -437,6 +423,12 @@ void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* co
 }
 
 void act_quant_any(const float* x, int n, ActQ& a) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (x != nullptr && n > 0) {
+        __builtin_prefetch(x, 0, 3);
+        if (n >= 16) __builtin_prefetch(x + 16, 0, 3);
+    }
+#endif
     // the q8 quantizer is VBMI-free: a VNNI-but-no-VBMI CPU (Cascade Lake Xeon) keeps its 512-bit form
     if (cpu_vnni_ok()) act_quant_q8_1(x, n, a);
     else if (cpu_avx2_ok()) act_quant_q8_1_avx2(x, n, a);
@@ -526,24 +518,28 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 // "gate,up,down" instead (v4), an empty field meaning the --native shard.  A GGUF file name has no
                 // comma, so the split is unambiguous; an engine older than v4 fails to open such a "file" loudly.
                 // The comma form is from #255 (gopinath87607).
-                std::vector<std::string> parts;
+                std::string parts[3];
+                size_t n_parts = 0;
+                bool too_many = false;
                 for (size_t from = 0;;) {
                     const size_t comma = file.find(',', from);
-                    parts.push_back(file.substr(from, comma == std::string::npos ? comma : comma - from));
+                    if (n_parts >= 3) { too_many = true; break; }
+                    parts[n_parts++] = file.substr(from, comma == std::string::npos ? comma : comma - from);
                     if (comma == std::string::npos) break;
                     from = comma + 1;
                 }
-                if (parts.size() == 1) {
-                    const std::string one = parts[0];   // not parts.assign(3, parts[0]): that aliases the element
-                    parts.assign(3, one);                //   the assignment is about to overwrite
+                if (n_parts == 1) {
+                    parts[1] = parts[0];
+                    parts[2] = parts[0];
+                    n_parts = 3;
                 }
                 std::string extra;
-                if (parts.size() != 3 || (ss >> extra)) {
+                if (too_many || n_parts != 3 || (ss >> extra)) {
                     err = "native_experts.txt: layer " + std::to_string(l) + ": the shard column is one name or "
                           "gate,up,down, not: " + line;
                     return false;
                 }
-                for (size_t r = 0; r < 3; ++r) L.gguf_file[(size_t) (3 * l) + r] = parts[r];
+                for (size_t r = 0; r < 3; ++r) L.gguf_file[(size_t) (3 * l) + r] = std::move(parts[r]);
             }
         }
         L.fmt[(size_t) l] = f;

@@ -6,6 +6,21 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "native_bf16 requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
+#ifndef STRATA_HIP_LDS_BARRIER
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -40,8 +55,14 @@ namespace {
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+// Pure RDNA3 Wave32 DPP butterfly reduction (gfx1101: permlanex16 + row_xmask mov_dpp, bit-identical to tplain<16>).
 __device__ __forceinline__ float mmvf_warp_sum(float value) {
-    return s26ts::tplain<16>(value);
+    value += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(value), __float_as_int(value), 0x76543210u, 0xfedcba98u, false, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x168, 0xf, 0xf, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x164, 0xf, 0xf, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x162, 0xf, 0xf, false));
+    value += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(value), 0x161, 0xf, 0xf, false));
+    return value;
 }
 
 // STRATA_MMVF_CHECK=1 (diagnostic): the constant-trip fast path also runs the plain loop with volatile loads (so the loads happen again, later) and
@@ -57,7 +78,7 @@ __device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, 
 }
 
 template <int BLOCK_SIZE>
-__global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int n_in, int fast) {
     constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
     const int t = threadIdx.x;
@@ -72,7 +93,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* 
         uint32_t wv[5];
         float2 xv[5];
 #pragma unroll
-        for (int qq = 0; qq < 5; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+        for (int qq = 0; qq < 5; ++qq) { wv[qq] = __ldg(weights2 + t + qq * BLOCK_SIZE); xv[qq] = __ldg(inputs2 + t + qq * BLOCK_SIZE); }
 #pragma unroll
         for (int qq = 0; qq < 5; ++qq) {
             acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
@@ -94,7 +115,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* 
         uint32_t wv[4];
         float2 xv[4];
 #pragma unroll
-        for (int qq = 0; qq < 4; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+        for (int qq = 0; qq < 4; ++qq) { wv[qq] = __ldg(weights2 + t + qq * BLOCK_SIZE); xv[qq] = __ldg(inputs2 + t + qq * BLOCK_SIZE); }
 #pragma unroll
         for (int qq = 0; qq < 4; ++qq) {
             acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
@@ -102,8 +123,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* 
         }
     } else
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        const uint32_t weight = weights2[pair];
-        const float2 input = inputs2[pair];
+        const uint32_t weight = __ldg(weights2 + pair);
+        const float2 input = __ldg(inputs2 + pair);
         // Match the two ordered multiply-adds in ggml_cuda_mad, not a pair sum followed by one add.
         acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
         acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
@@ -112,7 +133,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* 
     if constexpr (BLOCK_SIZE > 32) {
         // All lanes have the same reduced value; one store avoids a same-value shared-memory race.
         if ((t & 31) == 0) partials[t >> 5] = acc;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t < 32) acc = mmvf_warp_sum(t < NW ? partials[t] : 0.0f);
     }
     if (t == 0) y[blockIdx.x] = acc;
@@ -120,7 +141,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_kernel(const float* 
 
 // STRATA_MMVF_WAVE=1 (opt-in, default OFF): one wave32 per row BF16 GEMV (ported from upstream PR #8123 for RDNA3/4 gfx1101).
 template <int NIT, int NT, bool EXACT_T>
-__global__ void __launch_bounds__(128) bf16_mmvf_wave_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(128, 2) bf16_mmvf_wave_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
                                                             float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
     constexpr int B = 256;
     const int lane = threadIdx.x & 31;
@@ -163,7 +184,7 @@ __global__ void __launch_bounds__(128) bf16_mmvf_wave_kernel(const float* __rest
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
-__global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 4 : 2)) bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
     constexpr int NW = BLOCK_SIZE > 32 ? BLOCK_SIZE / 32 : 1;
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
@@ -269,7 +290,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_multi_kernel(const f
 #pragma unroll
             for (int k = 0; k < NT; ++k)
                 if (EXACT_T || k < n_tok) partials[k][t >> 5] = acc[k];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t < 32)
 #pragma unroll
             for (int k = 0; k < NT; ++k)
@@ -288,7 +309,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_multi_kernel(const f
 // S26 STRATA_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
 // code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (the shared expert's gate)
 template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false>
-__global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+__global__ void __launch_bounds__(BLOCK_SIZE, (BLOCK_SIZE <= 128 ? 2 : 1)) bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
                                           const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
                                           int64_t ldy_aux = 0) {
@@ -308,11 +329,11 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_rows_kernel(const fl
         float2 in[NT];
 #pragma unroll
         for (int k = 0; k < NT; ++k)
-            if (k < n_tok) in[k] = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+            if (k < n_tok) in[k] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
 #pragma unroll
         for (int r = 0; r < RPB; ++r) {
             if (o0 + r >= n_out) break;
-            const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in)[pair];
+            const uint32_t weight = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + pair);
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
@@ -333,7 +354,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_rows_kernel(const fl
         float sum = s26ts::tsum<P>(v, lane);
         if constexpr (BLOCK_SIZE > 32) {
             if (own) partials[j / NT][j % NT][t >> 5] = sum;
-            __syncthreads();
+            STRATA_HIP_LDS_BARRIER();
             if (t >= 32) return;
 #pragma unroll
             for (int q = 0; q < P; ++q) v[q] = (q < V && t < NW) ? partials[q / NT][q % NT][t] : 0.0f;
@@ -353,7 +374,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE) bf16_f32_mmvf_rows_kernel(const fl
             for (int r = 0; r < RPB; ++r)
 #pragma unroll
                 for (int k = 0; k < NT; ++k) partials[r][k][t >> 5] = acc[r][k];
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (t < 32)
 #pragma unroll
             for (int r = 0; r < RPB; ++r)
@@ -403,24 +424,7 @@ int mmvf_fast_bit() {
         const char* e = std::getenv("STRATA_SMALL_UNR");
         return e != nullptr ? (std::atoi(e) & 1) : -1;
     }();
-    if (env_override >= 0) return env_override;
-#if defined(__HIPCC__)
-    return 0;
-#else
-    static std::atomic<int> per_dev[64]{};   // 0 unknown, else bit + 1
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    int v = per_dev[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        int ma = 0, mi = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        v = 1 + (ok ? (strata::small_unr_default(ma, mi) & 1) : 0);
-        per_dev[dev].store(v, std::memory_order_relaxed);
-    }
-    return v - 1;
-#endif
+    return env_override >= 0 ? env_override : 0;
 }
 // AMD-Q STRATA_MMVF_CHECK=1 (with the switch on): the kernel also computes the plain read and counts the accumulators that differ (2 = check mode)
 int mmvf_fast() {
@@ -472,10 +476,6 @@ void wave_launch_nit(const float* x, int64_t ldx, const uint16_t* w, float* y, i
 
 bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in, int64_t n_out,
                               int n_tok, void* stream) {
-#if defined(STRATA_HIP_GFX906)
-    (void) x; (void) ldx; (void) w; (void) y; (void) ldy; (void) n_in; (void) n_out; (void) n_tok; (void) stream;
-    return false;  // Wave32-only kernel; decline on Wave64 builds
-#else
     if (n_tok < 1 || n_tok > 8 || n_out <= 0 || n_out > std::numeric_limits<int>::max() || x == nullptr || w == nullptr ||
         y == nullptr || (ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         mmvf_block_size(n_in) != 256)
@@ -490,7 +490,6 @@ bool bf16_gemv_fp32_mmvf_wave(const float* x, int64_t ldx, const uint16_t* w, fl
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess) throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_wave launch: ") + cudaGetErrorString(result));
     return true;
-#endif
 }
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,

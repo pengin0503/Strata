@@ -2,7 +2,7 @@
 
 namespace {
 bool mtp_hip_graph_disabled() {
-    // MTP's 1-layer graph is safe and fast on Windows 11 ROCm 10.2 (Step 17: 3.13 ms/round).
+    // MTP's 1-layer graph is safe and fast on ROCm 10.2 / gfx1101 (RX 7800 XT).
     // Only disable via explicit opt-in STRATA_MTP_HIP_GRAPH=0 (do not inherit STRATA_HIP_GRAPH=0).
     static const bool disabled = [] {
         const char* v = std::getenv("STRATA_MTP_HIP_GRAPH");
@@ -164,15 +164,11 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
     return true;
 }
 
-// STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP's default
+// STRATA_MTP_PREFILL_SYNC: the prompt pass's per-group loop (see MtpDrafter::prefill); HIP default is 1.
 static bool prefill_per_group_sync() {
     static const bool v = [] {
         if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
-#if defined(STRATA_USE_HIP)
         return true;
-#else
-        return false;
-#endif
     }();
     return v;
 }
@@ -206,25 +202,14 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
-#if defined(STRATA_GPU_METAL)
-    (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
-#endif
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
     const int64_t first_needed = this->first_needed();
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
-    // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
-    // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
-    // order.  STRATA_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
-    // HIP defaults to the old loop.  This pass runs whenever E-9 (Prefill::draft_kv) declines, which it does for the
-    // drafter's ring (KV streaming, --kv-resident), and on gfx1201 / ROCm 7.2.4 the E-4 queue (a graph launch and four
-    // device copies per group, ~2,000 groups per 8192-token chunk, no sync) sometimes never completes: the prompt hangs
-    // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
-    // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
-    // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
+    // graph on the one stream, with a single sync at the end.  STRATA_MTP_PREFILL_SYNC=1 keeps the per-group loop,
+    // =0 forces E-4 (HIP defaults to 1 to avoid deep un-synced hipGraphLaunch queue stalls under KV streaming).
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
@@ -238,7 +223,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             }
             pf_cap_ = n * per_row;
         }
-        std::vector<int32_t> rec((size_t) (n * per_row));
+        // Reusable thread-local staging vector avoids per-prefill heap allocation.
+        thread_local std::vector<int32_t> rec;
+        rec.resize((size_t) (n * per_row));
         int32_t* tk = rec.data();
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
@@ -324,7 +311,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return true;
 }
 
-// STRATA_DRAFT_TIMING=1: where a draft round's time goes, from cudaEvent pairs around each graph launch (GPU time of the round
+// STRATA_DRAFT_TIMING=1: where a draft round's time goes, from hipEvent pairs around each graph launch (GPU time of the round
 // graph and of each step, and the idle gap the host's decision leaves between two steps) and the host's own wall time.
 namespace {
 struct DraftTiming {
@@ -361,21 +348,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                        float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
-#if defined(STRATA_GPU_METAL)
-    {
-        if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
-        const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
-        const Clock::time_point t0 = Clock::now();
-        int n = 0;
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
-        for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
-        if (n_drafts) *n_drafts = n;
-        if (result) *result = {n, max_steps};
-        ms_draft += ms_since(t0);
-        ++rounds;
-        return true;
-    }
-#endif
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
@@ -429,6 +401,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    const uint32_t poll_mask = strata::core::zero_sync_decode_enabled() ? 4095u : 1023u;
     int n = 0;
     auto launch_round = [&]() -> bool {
         if (mtp_hip_graph_disabled()) {
@@ -463,10 +436,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 0; j + 1 < max_steps; ++j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
                 strata_cpu_pause();
-#endif
-                if ((++spins & (strata::core::zero_sync_decode_enabled() ? 4095u : 1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                if ((++spins & poll_mask) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
             strata_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
             drafts[j] = ((volatile int32_t*) h_out_)[j];
@@ -497,10 +468,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         auto wait_step = [&](int j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
                 strata_cpu_pause();
-#endif
-                if ((++spins & (strata::core::zero_sync_decode_enabled() ? 4095u : 1023u)) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                if ((++spins & poll_mask) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
             strata_load_fence();
         };
@@ -678,7 +647,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
         if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    (void) cudaStreamQuery(cs_);   // submit queue immediately
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -711,7 +680,7 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
         if (err.empty()) err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    (void) cudaStreamQuery(cs_);   // submit queue immediately
     chain_early_ = n_out;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -752,25 +721,24 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
                              float* probs, float min_p, int* n_drafts, DraftResult* result) {
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (!decode_ready(err)) return false;   // the first round's steps read the 512 experts
-#if defined(STRATA_GPU_METAL)
-    {   // the decode window's row 0 is the residual (the window that just ran)
-        (void) R_row;
-        thread_local std::vector<int32_t> toks;
-        toks.assign((size_t) T, token);
-        return draft(1, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts, result);
-    }
-#endif
     const OnDevice on_device(device_);
-    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
+    // row 0 is the real pair; rows 1.. are only read when STRATA_MTP_CATCHUP_ALL=1
     const int64_t HCN = g_->hc * g_->n_embd;
-    for (int t = 0; t < T; ++t)
+    const int copy_t = mtp_catchup_all() ? T : 1;
+    for (int t = 0; t < copy_t; ++t)
         if (cudaMemcpyAsync((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
             err = "mtp: staging the first residual failed";
             return false;
         }
-    thread_local std::vector<int32_t> toks;
-    toks.assign((size_t) T, token);
-    return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts, result);
+    int32_t stack_toks[32];
+    int32_t* tok_ptr = stack_toks;
+    thread_local std::vector<int32_t> heap_toks;
+    if (T <= 32) {
+        for (int t = 0; t < T; ++t) stack_toks[t] = token;
+    } else {
+        heap_toks.assign((size_t) T, token);
+        tok_ptr = heap_toks.data();
+    }
+    return draft(T, tok_ptr, cell, 0, drafts, err, probs, min_p, n_drafts, result);
 }
-

@@ -50,6 +50,21 @@
 
 #include <cuda_runtime.h>
 
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "qsa requires Wave32 on RX 7800 XT (gfx1101)");
+#endif
+
+#ifndef STRATA_HIP_LDS_BARRIER
+// WGP-safe LDS-only barrier for RX 7800 XT (gfx1101, ROCm 10.2): waits on lgkmcnt(0) without draining in-flight vmcnt.
+#define STRATA_HIP_LDS_BARRIER()                                        \
+    do {                                                                \
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); \
+        __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));                 \
+        __builtin_amdgcn_s_barrier();                                   \
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); \
+    } while (0)
+#endif
+
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -118,37 +133,23 @@ void validate(const QsaShapes& s, const char* who) {
 
 __device__ __forceinline__ float h2f(uint16_t bits) { return f32_from_f16(bits); }
 
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
-#define STRATA_QSA_DPP_W32 1
-#else
-#define STRATA_QSA_DPP_W32 0
-#endif
-
+// Pure RDNA3 Wave32 DPP butterfly primitives (gfx1101: permlanex16 + row_xmask mov_dpp, zero LDS traffic).
 template <int O>
 __device__ __forceinline__ int shfl_xor_i32(int v) {
-#if STRATA_QSA_DPP_W32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
 }
 
 template <int O>
 __device__ __forceinline__ float shfl_xor_f32(float v) {
-#if STRATA_QSA_DPP_W32
     return __int_as_float(shfl_xor_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
 }
 
 template <int O>
 __device__ __forceinline__ double shfl_xor_f64(double v) {
-#if STRATA_QSA_DPP_W32
     int halves[2];
     memcpy(halves, &v, sizeof(double));
     halves[0] = shfl_xor_i32<O>(halves[0]);
@@ -156,9 +157,6 @@ __device__ __forceinline__ double shfl_xor_f64(double v) {
     double out;
     memcpy(&out, halves, sizeof(double));
     return out;
-#else
-    return __shfl_xor_sync(0xffffffffu, v, O);
-#endif
 }
 
 __device__ __forceinline__ int warp_sum_i32(int v) {
@@ -262,7 +260,7 @@ __global__ void __launch_bounds__(1024, 1) indexer_key_append_kernel(const float
     m = __dadd_rn(m, (double) raw[d]);
     m = m / (double) r;
     s_mean[d] = m;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     double ss = 0.0;
     for (int i = 0; i < idx_dim; ++i) ss = __dadd_rn(ss, __dmul_rn(s_mean[i], s_mean[i]));
@@ -324,7 +322,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_index_kernel(const float* __restr
     acc = __dadd_rn(acc, shfl_xor_f64<2>(acc));
     acc = __dadd_rn(acc, shfl_xor_f64<1>(acc));
     if (lane == 0) s_dot[wid] = acc;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     if (threadIdx.x != 0) return;
     double score = 0.0;
@@ -383,13 +381,13 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
         for (long long j = lo; j < hi; ++j) if (order_key(scores[j]) >= cand) ++c;
         c = warp_sum_i32(c);
         if (lane == 0) s_a[wid] = c;
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         if (wid == 0) {
             int wsum = (lane < kTopkWarps) ? s_a[lane] : 0;
             wsum = warp_sum_i32(wsum);
             if (lane == 0) s_tot = wsum;
         }
-        __syncthreads();
+        STRATA_HIP_LDS_BARRIER();
         const int tot = s_tot;
         if (tot >= (int) width) v = cand;
     }
@@ -406,7 +404,7 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
     }
     s_a[t] = gt;
     s_b[t] = eq;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         long long ag = 0, ae = 0;
         for (int i = 0; i < TOPK_THREADS; ++i) {
@@ -418,7 +416,7 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
         }
         s_cgt = ag;    // how many are strictly above the threshold, i.e. where the equals start
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     // THE RANK VS THE COUNT.  `off_eq` is how many equal-to-threshold cells come BEFORE this chunk, and it is
     // compared against `eq_budget`, the number of them the selection has room for.  The first version wrote
     // `c_gt + prefix_eq` - where an equal cell would land in a "greater-than first, then equal" LAYOUT - and
@@ -439,7 +437,7 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
         }
     }
     s_a[t] = sel;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (t == 0) {
         long long a = 0;
         for (int i = 0; i < TOPK_THREADS; ++i) {
@@ -448,7 +446,7 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
             a += c;
         }
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     // ---- emit, walking the cells ASCENDING so the tie rule's "first by index" is the walk order itself
     long long w = s_a[t];
@@ -462,24 +460,30 @@ __global__ void __launch_bounds__(TOPK_THREADS, 2) topk_kernel(const float* __re
 
 // ================= 5. kv_gather =================
 
+template <bool VEC4>
 __global__ void __launch_bounds__(256, 4) kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
                                  const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                 const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
                                 uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
-    const int per = head_dim / 4;                       // 4 halfs per uint2
+    const int per = VEC4 ? (head_dim >> 3) : (head_dim >> 2);  // 8 halfs/uint4 or 4 halfs/uint2
     const long long total = n_ids * kv_heads * per;
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= total) return;
     const long long id = i / (kv_heads * (long long) per);
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q = rem - h * per;
-    const int cell = ids[id];
-    const long long page = (long long) table[cell / page_size];
+    const int cell = __ldg(ids + id);
+    const long long page = (long long) __ldg(table + (cell / page_size));
     const long long src = ((page * kv_heads + h) * page_size + (cell % page_size)) * (long long) per + q;
     const long long dst = (id * kv_heads + h) * (long long) per + q;
-    reinterpret_cast<uint2*>(k_scratch)[dst] = reinterpret_cast<const uint2*>(k_pool)[src];
-    reinterpret_cast<uint2*>(v_scratch)[dst] = reinterpret_cast<const uint2*>(v_pool)[src];
+    if constexpr (VEC4) {
+        reinterpret_cast<uint4*>(k_scratch)[dst] = __ldg(reinterpret_cast<const uint4*>(k_pool) + src);
+        reinterpret_cast<uint4*>(v_scratch)[dst] = __ldg(reinterpret_cast<const uint4*>(v_pool) + src);
+    } else {
+        reinterpret_cast<uint2*>(k_scratch)[dst] = __ldg(reinterpret_cast<const uint2*>(k_pool) + src);
+        reinterpret_cast<uint2*>(v_scratch)[dst] = __ldg(reinterpret_cast<const uint2*>(v_pool) + src);
+    }
 }
 
 // ================= 6. qsa_attend =================
@@ -526,27 +530,44 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
     const float scale = 1.0f / sqrtf((float) head_dim);
     const int lane = d & 31, wid = d >> 5, nwarp = (int) ((blockDim.x + 31) >> 5);
 
+    const float* qh = q + (size_t) h * head_dim;
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(qh) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(k_scratch) & 7u) == 0u);
     for (long long j = d; j < n_ids; j += blockDim.x) {
         const uint16_t* krow = k_scratch + (j * n_head_kv + kv) * head_dim;
         float acc = 0.0f;
-        for (int i = 0; i < head_dim; ++i) acc += h2f(krow[i]) * q[(size_t) h * head_dim + i];
+        if (vec4_ok) {
+            const uint2* krow2 = reinterpret_cast<const uint2*>(krow);
+            const float4* q4 = reinterpret_cast<const float4*>(qh);
+            const int hd4 = head_dim >> 2;
+            for (int i = 0; i < hd4; ++i) {
+                const uint2 kv4 = __ldg(krow2 + i);
+                const float4 qv = __ldg(q4 + i);
+                acc += h2f((uint16_t) (kv4.x & 0xFFFFu)) * qv.x;
+                acc += h2f((uint16_t) (kv4.x >> 16)) * qv.y;
+                acc += h2f((uint16_t) (kv4.y & 0xFFFFu)) * qv.z;
+                acc += h2f((uint16_t) (kv4.y >> 16)) * qv.w;
+            }
+        } else {
+            for (int i = 0; i < head_dim; ++i) acc += h2f(krow[i]) * qh[i];
+        }
         w[j] = acc * scale;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
-    float mx = -FLT_MAX;    // not -inf, whose double -> float conversion nvcc warns about
+    float mx = -FLT_MAX;
     for (long long j = d; j < n_ids; j += blockDim.x) mx = fmaxf(mx, w[j]);
     mx = warp_max(mx);
     if (lane == 0) red[wid] = mx;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (wid == 0) {
         mx = (lane < nwarp) ? red[lane] : -FLT_MAX;
         mx = warp_max(mx);
         if (lane == 0) red[0] = mx;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     mx = red[0];
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
 
     float sum = 0.0f;
     for (long long j = d; j < n_ids; j += blockDim.x) {
@@ -556,13 +577,13 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
     }
     sum = warp_sum(sum);
     if (lane == 0) red[wid] = sum;
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     if (wid == 0) {
         sum = (lane < nwarp) ? red[lane] : 0.0f;
         sum = warp_sum(sum);
         if (lane == 0) red[0] = 1.0f / sum;
     }
-    __syncthreads();
+    STRATA_HIP_LDS_BARRIER();
     const float inv = red[0];
 
     float acc = 0.0f;
@@ -576,7 +597,7 @@ __global__ void __launch_bounds__(1024, 1) qsa_attend_kernel(const float* __rest
 
 // ================= 7. qsa_gate_apply =================
 
-__global__ void __launch_bounds__(256, 2) qsa_gate_apply_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+__global__ void __launch_bounds__(256, 4) qsa_gate_apply_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
                                       int n_head, int head_dim, uint16_t* __restrict__ out) {
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;
@@ -603,14 +624,23 @@ inline unsigned grid_for(long long n, int threads) {
 namespace {
 
 int32_t* step_scratch() {
-    static int32_t* d_step = nullptr;
-    if (d_step == nullptr) {
-        if (cudaMalloc(&d_step, qsa_step_bytes()) != cudaSuccess) {
+    static std::atomic<int32_t*> d_step{nullptr};
+    int32_t* ptr = d_step.load(std::memory_order_acquire);
+    if (ptr == nullptr) {
+        int32_t* fresh = nullptr;
+        if (cudaMalloc(&fresh, qsa_step_bytes()) != cudaSuccess) {
             std::fprintf(stderr, "qsa: step upload: cudaMalloc failed\n");
             std::exit(1);
         }
+        int32_t* expected = nullptr;
+        if (d_step.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel)) {
+            ptr = fresh;
+        } else {
+            cudaFree(fresh);
+            ptr = expected;
+        }
     }
-    return d_step;
+    return ptr;
 }
 
 void step_upload_raw(const int32_t* h_step) {
@@ -712,10 +742,20 @@ void kv_gather_step(const uint16_t* k_pool, const uint16_t* v_pool, const int32_
     if (max_ids <= 0) return;
     // THE GRID IS THE CAPACITY.  The kernel reads the real `n_ids` from `step` and its `if (i >= total) return;`
     // guard leaves the surplus threads idle.
-    const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
-    kv_gather_kernel<<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        k_scratch, v_scratch);
+    const bool vec4 = (s.head_dim % 8 == 0) &&
+                      (((reinterpret_cast<uintptr_t>(k_pool) | reinterpret_cast<uintptr_t>(v_pool) |
+                         reinterpret_cast<uintptr_t>(k_scratch) | reinterpret_cast<uintptr_t>(v_scratch)) & 15u) == 0u);
+    if (vec4) {
+        const long long total = max_ids * s.n_head_kv * (s.head_dim / 8);
+        kv_gather_kernel<true><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+            k_scratch, v_scratch);
+    } else {
+        const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
+        kv_gather_kernel<false><<<grid_for(total, 256), 256, 0, (cudaStream_t) stream>>>(
+            k_pool, v_pool, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+            k_scratch, v_scratch);
+    }
     check_launch("kv_gather");
     if (stream == nullptr) check_sync("kv_gather");
 }
@@ -733,13 +773,18 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
     const size_t smem = (size_t) (max_ids + 32) * sizeof(float);
     // per DEVICE: the opt-in is a device setting (a layer split runs this on two cards)
     static std::atomic<size_t> s_configured_dev[64] = {};
+    static std::atomic<int> s_max_shared_dev[64] = {};
     int cur_dev = 0;
     cudaGetDevice(&cur_dev);
-    std::atomic<size_t>& s_configured = s_configured_dev[(cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0];
+    const int dev_idx = (cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0;
+    std::atomic<size_t>& s_configured = s_configured_dev[dev_idx];
     if (smem > s_configured.load(std::memory_order_acquire)) {
-        int max_shared = 0;
-        cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur_dev);
-        max_shared = strata::smem_optin_of(max_shared);
+        int max_shared = s_max_shared_dev[dev_idx].load(std::memory_order_acquire);
+        if (max_shared == 0) {
+            cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, cur_dev);
+            max_shared = strata::smem_optin_of(max_shared);
+            s_max_shared_dev[dev_idx].store(max_shared, std::memory_order_release);
+        }
         if ((int) smem > max_shared) {
             std::fprintf(stderr, "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit\n",
                          (long long) max_ids, smem, max_shared);
@@ -855,7 +900,7 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
 
 /// The same multiply as `qsa_gate_apply_kernel` WITHOUT the fp16 round - see the header for why the caller
 /// whose weight is a K-quant needs the f32 form.  Identical arithmetic up to the last step.
-__global__ void __launch_bounds__(256, 2) qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+__global__ void __launch_bounds__(256, 4) qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
                                           int n_head, int head_dim, float* __restrict__ out) {
     const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
     if (i >= (long long) n_head * head_dim) return;

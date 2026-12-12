@@ -3,10 +3,8 @@
 // Built without fast-math: the float steps are IEEE, so the FWHT and the Q8_1 quantiser reproduce the CPU functions bit for bit.
 #include "ling32_dev.cuh"
 
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
 #include <cuda_fp16.h>
-#if !defined(STRATA_USE_HIP)
-#include <mma.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -33,37 +31,36 @@ namespace {
 
 using namespace dev;
 
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ling32_kernels requires Wave32 (gfx1101)");
+#endif
+
+__device__ __forceinline__ void l32k_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 __device__ __forceinline__ float warp_sum32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false));
     v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false));
     return v;
-#else
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    return v;
-#endif
 }
 
 __device__ __forceinline__ float warp_max16(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xF, 0xF, false)));
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xF, 0xF, false)));
     return v;
-#else
-#pragma unroll
-    for (int m = 8; m >= 1; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m, 16));
-    return v;
-#endif
 }
 
 template <bool FWHT>
-__global__ void __launch_bounds__(128) quant_q8_kernel(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
+__global__ void __launch_bounds__(128, 4) quant_q8_kernel(const float* __restrict__ x, Q8Blk* __restrict__ out, int n128) {
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (blk >= n128) return;
@@ -73,7 +70,7 @@ __global__ void __launch_bounds__(128) quant_q8_kernel(const float* __restrict__
     q8_store_warp(v, lane, out + static_cast<size_t>(blk) * 2);
 }
 
-__global__ void __launch_bounds__(128) fwht128_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
+__global__ void __launch_bounds__(128, 4) fwht128_kernel(const float* __restrict__ x, float* __restrict__ y, int n128) {
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (blk >= n128) return;
@@ -84,7 +81,7 @@ __global__ void __launch_bounds__(128) fwht128_kernel(const float* __restrict__ 
 }
 
 template <int CODE, int NT, bool Q8>
-__global__ void __launch_bounds__(128) gemv_sk_kernel(const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, int N, float* __restrict__ out,
+__global__ void __launch_bounds__(128, 4) gemv_sk_kernel(const uint8_t* __restrict__ W, int rows, int K, const void* __restrict__ act, int N, float* __restrict__ out,
                                                        int out_stride, int accumulate) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     pdl_trigger();
@@ -112,7 +109,6 @@ template <int CODE, int NT>
 void launch_gemv_nt(const uint8_t* W, int rows, int K, const void* act, bool q8, int N, float* out, int out_stride, int accumulate, cudaStream_t s) {
     const dim3 grid((rows + 3) / 4, (N + NT - 1) / NT);
     if (q8) gemv_sk_kernel<CODE, NT, true><<<grid, 128, 0, s>>>(W, rows, K, act, N, out, out_stride, accumulate);
-    else if (NT == 1) launch_pdl(gemv_sk_kernel<CODE, NT, false>, grid, dim3(128), 0, s, W, rows, K, act, N, out, out_stride, accumulate);
     else gemv_sk_kernel<CODE, NT, false><<<grid, 128, 0, s>>>(W, rows, K, act, N, out, out_stride, accumulate);
 }
 template <int CODE>
@@ -127,7 +123,7 @@ void launch_gemv_code(const uint8_t* W, int rows, int K, const void* act, bool q
 // NR weight rows per warp for batches (L32-SPARK): the activation block of a token group is read once for NR rows instead of once per row (the 4096-token router gate was L2-bound at 1.2 TFLOP/s).
 // Per output the arithmetic is the one of gemv_f32_kernel below, statement for statement (lane-strided float4 steps, the same expression, the same xor-shuffle reduction): bit-identical results.
 template <int NT, int NR>
-__global__ void __launch_bounds__(128) gemv_f32_rows_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
+__global__ void __launch_bounds__(128, 2) gemv_f32_rows_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
     const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * NR;
     if (row0 >= rows) return;
     const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT;
@@ -164,7 +160,7 @@ __global__ void __launch_bounds__(128) gemv_f32_rows_kernel(const float* __restr
 }
 
 template <int NT>
-__global__ void __launch_bounds__(128) gemv_f32_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
+__global__ void __launch_bounds__(128, 4) gemv_f32_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
     const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT;
@@ -189,7 +185,7 @@ __global__ void __launch_bounds__(128) gemv_f32_kernel(const float* __restrict__
             if (t0 + t < N) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t];
 }
 
-__global__ void __launch_bounds__(256) rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ gamma, float eps, float* __restrict__ y, int D) {
+__global__ void __launch_bounds__(256, 4) rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ gamma, float eps, float* __restrict__ y, int D) {
     const float* xr = x + static_cast<size_t>(blockIdx.x) * D;
     float* yr = y + static_cast<size_t>(blockIdx.x) * D;
     float ss = 0.0f;
@@ -197,18 +193,18 @@ __global__ void __launch_bounds__(256) rmsnorm_kernel(const float* __restrict__ 
     __shared__ float part[32];
     ss = warp_sum32(ss);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
-    __syncthreads();
+    l32k_lds_barrier();
     if (threadIdx.x < 32) {
         float v = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
         v = warp_sum32(v);
         if (threadIdx.x == 0) part[0] = v;
     }
-    __syncthreads();
+    l32k_lds_barrier();
     const float r = 1.0f / sqrtf(part[0] / static_cast<float>(D) + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = xr[i] * r * (gamma ? gamma[i] : 1.0f);
 }
 
-__global__ void __launch_bounds__(256) embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int* __restrict__ ids, float* __restrict__ x) {
+__global__ void __launch_bounds__(256, 4) embed_s8k_kernel(const uint8_t* __restrict__ W, int D, const int* __restrict__ ids, float* __restrict__ x) {
     const int nsb = D >> 8;
     const uint8_t* row = W + static_cast<size_t>(ids[blockIdx.x]) * nsb * 262;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
@@ -220,173 +216,13 @@ __global__ void __launch_bounds__(256) embed_s8k_kernel(const uint8_t* __restric
 }
 
 
-// ------------------------------------------------------------------------------------------------ tensor-core GEMM (prefill / verify batches)
-// out[t][r] (+)= sum_k W[r][k] * x[t][k] with the S_K weights decoded to fp16 tiles and the float activations rounded to fp16 (fp32 accumulate).
-// Block: 64 weight rows x 64 tokens, K in groups of 64 (one S_K scale per row and group), 4 warps, each 16 rows x 64 tokens with wmma 16x16x16.
-constexpr int kTcM = 64, kTcN = 64, kTcLd = 72;
-
-#if !defined(STRATA_USE_HIP)   // the CUDA kernel (PTX mma); AMD uses ling32_wmma2.inc
-// ONE: a single weight stage (the next superblock is loaded after the last group of the current one) instead of two.  The double-buffered S8 block needs 62 KB of shared memory (S6: 54 KB): on an SM with
-// 100 KB (sm_86 / sm_89 / sm_120 / sm_121) that is one block of 4 warps per SM, with ONE stage two blocks fit and hide each other's waits.  The launcher picks by the measured occupancy of the two variants
-// (prefer_one_stage), so a device with more shared memory keeps two stages.  Same decode and MMA sequence: the results are bit-identical.
-template <int CODE, int MODE, bool ONE>
-__global__ void __launch_bounds__(128) gemm_sk_tc_kernel(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride, int accumulate) {
-    extern __shared__ __align__(128) uint8_t smem[];
-    constexpr int SB = Stage<CODE>::kBytes;
-    constexpr bool kOneStage = ONE;
-    constexpr int NST = kOneStage ? 1 : Stage<CODE>::kStages;
-    uint8_t* stg[2] = {smem, smem + (NST - 1) * SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + NST * SB);
-    __half* Xh = Ws + kTcM * kTcLd;
-    __half* Xl = Xh + kTcN * kTcLd;
-    __half* Xm = Xl + kTcN * kTcLd;   // third term, MODE & 1 only
-    float* Sx = reinterpret_cast<float*>(Xl + kTcN * kTcLd + ((MODE & 1) ? kTcN * kTcLd : 0));   // per token: the inverse power-of-two scale of the current group
-    float* Cb = reinterpret_cast<float*>(smem);   // the staging area again, after the last group
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int row0 = blockIdx.x * kTcM, tok0 = blockIdx.y * kTcN;
-    const int nsb = K >> 8;
-    const int wr = tid >> 1, half_ = (tid & 1) * 32;        // this thread decodes 32 weights of tile row wr
-    const bool row_ok = row0 + wr < rows;
-    const int xk4 = tid & 15, xtl = tid >> 4;                // activation tile: lane = float4 index within 64 k, 8 tokens per pass
-    const int gq = lane >> 2, tq = lane & 3;                 // MMA fragment coordinates
-    const int rA = warp * 16 + gq, rB = rA + 8;              // the two tile rows of this lane's accumulators
-    const bool okA = row0 + rA < rows, okB = row0 + rB < rows;
-    float tot[8][4];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) tot[j][0] = tot[j][1] = tot[j][2] = tot[j][3] = 0.0f;
-    float4 xc[8], xn[8];
-    auto fetch_x = [&](int gi, float4 (&xv)[8]) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int t = tok0 + xtl + 8 * i;
-            xv[i] = t < N ? *reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + gi * 64 + xk4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-    };
-    const int grow = row_ok ? row0 + wr : row0;
-    stage_issue<CODE>(stg[0], W, row0, rows, nsb, 0, tid);
-    cp_async_commit();
-    fetch_x(0, xc);
-    for (int sb = 0; sb < nsb; ++sb) {
-        if (!kOneStage && sb + 1 < nsb) {
-            stage_issue<CODE>(stg[(sb + 1) & 1], W, row0, rows, nsb, sb + 1, tid);
-            cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            if (kOneStage && sb > 0) {   // the single stage is free again: the last group of the previous superblock ended with a __syncthreads after its last read of it
-                stage_issue<CODE>(stg[0], W, row0, rows, nsb, sb, tid);
-                cp_async_commit();
-            }
-            cp_async_wait<0>();
-        }
-        __syncthreads();
-        const uint8_t* blk = stage_row<CODE>(stg[sb & 1], W, grow, wr, nsb, sb);
-        const uint8_t* blkA = stage_row<CODE>(stg[sb & 1], W, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
-        const uint8_t* blkB = stage_row<CODE>(stg[sb & 1], W, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
-        const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(blkA[0] | (blkA[1] << 8))));
-        const float DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(blkB[0] | (blkB[1] << 8))));
-        for (int g = 0; g < 4; ++g) {
-            const int gi = sb * 4 + g;
-            if (gi + 1 < nsb * 4) fetch_x(gi + 1, xn);
-            uint4* wd = reinterpret_cast<uint4*>(Ws + wr * kTcLd + half_);
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                uint32_t w[2];
-                load_w8<CODE>(blk + 6, g * 64 + half_ + c * 8, w);
-                wd[c] = decode8_int<CODE>(w);
-            }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float am = fmaxf(fmaxf(fabsf(xc[i].x), fabsf(xc[i].y)), fmaxf(fabsf(xc[i].z), fabsf(xc[i].w)));
-                am = warp_max16(am);
-                float sc, isc;
-                group_pow2(am, sc, isc);
-                if (xk4 == 0) Sx[xtl + 8 * i] = isc;
-                uint2 hi, mid, lo;
-                split_x4<(MODE & 1) != 0>(make_float4(xc[i].x * sc, xc[i].y * sc, xc[i].z * sc, xc[i].w * sc), hi, mid, lo);
-                *reinterpret_cast<uint2*>(Xh + (xtl + 8 * i) * kTcLd + xk4 * 4) = hi;
-                *reinterpret_cast<uint2*>(Xl + (xtl + 8 * i) * kTcLd + xk4 * 4) = lo;
-                if (MODE & 1) *reinterpret_cast<uint2*>(Xm + (xtl + 8 * i) * kTcLd + xk4 * 4) = mid;
-            }
-            __syncthreads();
-            float cg[8][4];
-#if defined(L32_VOLTA_PATH)   // sm_70: WMMA group step (ling32_dev.cuh); the fresh-accumulator mode (MODE & 2) is not modelled there
-            volta_group_step<MODE, 4>(Ws + warp * 16 * kTcLd, Xh, Xl, Xm, kTcLd, Sx + kTcN + warp * 16 * kVoltaCwLd, lane, cg);
-#else
-#pragma unroll
-            for (int j = 0; j < 8; ++j) cg[j][0] = cg[j][1] = cg[j][2] = cg[j][3] = 0.0f;
-#pragma unroll
-            for (int k16 = 0; k16 < 4; ++k16) {
-                uint32_t a[4];
-                ldsm_x4(a, Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kTcLd + k16 * 16 + (lane >> 4) * 8);
-                float cz[8][4];
-                if (MODE & 2) {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) cz[j][0] = cz[j][1] = cz[j][2] = cz[j][3] = 0.0f;
-                }
-#pragma unroll
-                for (int nb = 0; nb < 4; ++nb) {
-                    uint32_t bh[4], bl[4], bm[4];
-                    const int off = (nb * 16 + ((lane >> 4) & 1) * 8 + (lane & 7)) * kTcLd + k16 * 16 + ((lane >> 3) & 1) * 8;
-                    ldsm_x4(bh, Xh + off);
-                    ldsm_x4(bl, Xl + off);
-                    if (MODE & 1) ldsm_x4(bm, Xm + off);
-                    float (&c0)[4] = (MODE & 2) ? cz[2 * nb] : cg[2 * nb];
-                    float (&c1)[4] = (MODE & 2) ? cz[2 * nb + 1] : cg[2 * nb + 1];
-                    mma16816(c0, a, bh[0], bh[1]);
-                    mma16816(c1, a, bh[2], bh[3]);
-                    if (MODE & 1) {
-                        mma16816(c0, a, bm[0], bm[1]);
-                        mma16816(c1, a, bm[2], bm[3]);
-                    }
-                    mma16816(c0, a, bl[0], bl[1]);
-                    mma16816(c1, a, bl[2], bl[3]);
-                }
-                if (MODE & 2) {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) { cg[j][0] += cz[j][0]; cg[j][1] += cz[j][1]; cg[j][2] += cz[j][2]; cg[j][3] += cz[j][3]; }
-                }
-            }
-#endif
-            const float effA = okA ? group_scale<CODE>(blkA, DhA, g) : 0.0f, effB = okB ? group_scale<CODE>(blkB, DhB, g) : 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float c0 = Sx[j * 8 + 2 * tq], c1 = Sx[j * 8 + 2 * tq + 1];
-                tot[j][0] += (effA * c0) * cg[j][0];
-                tot[j][1] += (effA * c1) * cg[j][1];
-                tot[j][2] += (effB * c0) * cg[j][2];
-                tot[j][3] += (effB * c1) * cg[j][3];
-            }
-            __syncthreads();
-#pragma unroll
-            for (int i = 0; i < 8; ++i) xc[i] = xn[i];
-        }
-    }
-    // epilogue: accumulators -> smem [token][row] -> global, rows contiguous
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        Cb[(j * 8 + 2 * tq) * (kTcM + 4) + rA] = tot[j][0];
-        Cb[(j * 8 + 2 * tq + 1) * (kTcM + 4) + rA] = tot[j][1];
-        Cb[(j * 8 + 2 * tq) * (kTcM + 4) + rB] = tot[j][2];
-        Cb[(j * 8 + 2 * tq + 1) * (kTcM + 4) + rB] = tot[j][3];
-    }
-    __syncthreads();
-    for (int i = tid; i < kTcN * kTcM; i += 128) {
-        const int t = i / kTcM, r = i % kTcM;
-        if (tok0 + t < N && row0 + r < rows) {
-            float* o = out + static_cast<size_t>(tok0 + t) * out_stride + row0 + r;
-            const float v = Cb[t * (kTcM + 4) + r];
-            *o = accumulate ? *o + v : v;
-        }
-    }
-}
-
-#endif   // !STRATA_USE_HIP
+// RDNA3 WMMA trunk GEMM is provided by ling32_wmma2.inc (dead CUDA PTX gemm_sk_tc_kernel stripped).
 
 
 // ------------------------------------------------------------------------------------------------ packed S8_K (decode GEMV)
 // A S8_K matrix repacked at load: q int8 [rows][K] (16-byte aligned rows) and the group scales eff = D * (u / 255) as fp32 [rows][K / 64] (the exact value the superblock path computes).
 // One warp per row, 16 weights per lane and step in one 16-byte load, the group scale shared by 4 lanes.
-__global__ void __launch_bounds__(256) repack_s8_kernel(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
+__global__ void __launch_bounds__(256, 4) repack_s8_kernel(const uint8_t* __restrict__ W, int rows, int K, int8_t* __restrict__ q, float* __restrict__ sc) {
     const int nsb = K >> 8;
     const size_t total = static_cast<size_t>(rows) * nsb * 4;
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
@@ -401,7 +237,7 @@ __global__ void __launch_bounds__(256) repack_s8_kernel(const uint8_t* __restric
 }
 
 template <int NT>
-__global__ void __launch_bounds__(128) gemv_s8p_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride,
+__global__ void __launch_bounds__(128, 4) gemv_s8p_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, int N, float* __restrict__ out, int out_stride,
                                                        int accumulate) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
@@ -448,7 +284,7 @@ __global__ void __launch_bounds__(128) gemv_s8p_kernel(const int8_t* __restrict_
 // An S8_K matrix repacked once at load into q int8 [rows][K] (payload bytes in row order, 256 B per superblock) and eff fp32 [rows][K / 64] = D * (u / 255) (the exact value row_dot computes per group):
 // a lane then reads its 8 weights of a superblock as ONE aligned 8-byte word and the group scale as one float, instead of 8 byte loads at odd addresses + 3 more.  The arithmetic per lane is the one of row_dot
 // (float activation, N = 1): s = sum_j q_j x_j in order, acc += eff * s per superblock, then the same butterfly: the results are bit-identical to gemv_sk.
-__global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int accumulate) {
+__global__ void __launch_bounds__(128, 4) gemv_s8p1_kernel(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int accumulate) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     pdl_trigger();
     if (row >= rows) return;
@@ -483,14 +319,11 @@ __global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict
     }
 }
 
-#if defined(STRATA_USE_HIP)
 #define W2_SUNROLL 4
 #include "ling32_wmma2.inc"
-#endif
 
 }  // namespace
 
-#if defined(STRATA_USE_HIP)
 const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm) {
     return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
 }
@@ -503,7 +336,6 @@ void w2_reserve(cudaStream_t s) {
         if (cudaMalloc(reinterpret_cast<void**>(&sc.p), w2_scratch_halves(sc.cap) * sizeof(__half)) != cudaSuccess) { std::fprintf(stderr, "ling32: no memory for the split activations\n"); std::abort(); }
     }
 }
-#endif
 
 // ------------------------------------------------------------------------------------------------ host launchers
 void quant_q8(const float* x, Q8Blk* out, int M, int K, bool fwht, cudaStream_t s) {
@@ -521,7 +353,9 @@ void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
 
 
 void repack_s8(const uint8_t* W, int rows, int K, int8_t* q, float* sc, cudaStream_t s) {
-    repack_s8_kernel<<<4096, 256, 0, s>>>(W, rows, K, q, sc);
+    const size_t total = static_cast<size_t>(rows) * (K >> 6);
+    const unsigned grid = static_cast<unsigned>(std::min<size_t>(4096, std::max<size_t>(1, (total + 255) / 256)));
+    repack_s8_kernel<<<grid, 256, 0, s>>>(W, rows, K, q, sc);
 }
 
 void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
@@ -530,7 +364,7 @@ void gemv_s8p(const int8_t* q, const float* sc, int rows, int K, const float* x,
 }
 
 void gemv_s8p1(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, bool accumulate, cudaStream_t s) {
-    launch_pdl(gemv_s8p1_kernel, dim3((rows + 3) / 4), dim3(128), 0, s, q, ep, rows, K, x, out, accumulate ? 1 : 0);
+    gemv_s8p1_kernel<<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, accumulate ? 1 : 0);
 }
 
 int g_tc_min_n = 0;   // 0: the float / dp4a GEMV always; n > 0: float activations with at least n tokens go through the tensor-core GEMM
@@ -539,29 +373,7 @@ int g_tc_mode = 0;   // bit 0: split the activation in three fp16 terms (exact f
 
 template <int CODE, int MODE>
 static void launch_tc_mode(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, bool accumulate, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
-    launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);   // AMD: WMMA from registers (ling32_wmma2.inc)
-    return;
-#else
-    const size_t vx = volta_extra_smem();   // sm_70: the per-warp accumulator tiles of the WMMA group step
-    const size_t smem1 = 1 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx, smem2 = 2 * Stage<CODE>::kBytes + (3 + (MODE & 1)) * kTcM * kTcLd * 2 + 64 * 4 + vx;   // the weight stage(s), the weight tile, the hi / lo (/ mid) activation tiles
-    static_assert(1 * Stage<CODE>::kBytes + kTcM * kTcLd * 2 >= kTcN * (kTcM + 4) * 4, "epilogue tile fits the staging area (and the weight tile behind it, free by then)");
-    static std::atomic<int> pick[16] = {};   // per device: 0 unknown, 1 two stages, 2 one stage (prefer_one_stage)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    dev &= 15;
-    if (!pick[dev].load()) pick[dev].store(prefer_one_stage(gemm_sk_tc_kernel<CODE, MODE, false>, smem2, gemm_sk_tc_kernel<CODE, MODE, true>, smem1, 128) ? 2 : 1);
-    const dim3 grid((rows + kTcM - 1) / kTcM, (N + kTcN - 1) / kTcN);
-    if (pick[dev].load() == 2) {
-        static std::atomic<unsigned> attr1{0};
-        if (!(attr1.load() & (1u << dev))) { set_dyn_smem(gemm_sk_tc_kernel<CODE, MODE, true>, smem1, 0, "gemm_sk_tc_kernel"); attr1.fetch_or(1u << dev); }
-        gemm_sk_tc_kernel<CODE, MODE, true><<<grid, 128, smem1, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
-    } else {
-        static std::atomic<unsigned> attr2{0};
-        if (!(attr2.load() & (1u << dev))) { set_dyn_smem(gemm_sk_tc_kernel<CODE, MODE, false>, smem2, 0, "gemm_sk_tc_kernel"); attr2.fetch_or(1u << dev); }
-        gemm_sk_tc_kernel<CODE, MODE, false><<<grid, 128, smem2, s>>>(W, rows, K, x, N, out, out_stride, accumulate ? 1 : 0);
-    }
-#endif
+    launch_w2<CODE, MODE>(W, rows, K, x, N, out, out_stride, accumulate, s);
 }
 
 template <int CODE>

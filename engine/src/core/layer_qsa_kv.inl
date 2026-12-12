@@ -1,27 +1,54 @@
 // Included by engine/src/core/layer.cpp inside namespace strata::core.
 // ================================ the QSA mixer ================================
-namespace {using strata::kernels::QsaIndexerBuffers;using strata::kernels::QsaShapes;
+namespace {
+using strata::kernels::QsaIndexerBuffers;
+using strata::kernels::QsaShapes;
 // `qsa_shapes(g)` (layout.hpp): the geometry the QSA kernels want, every field from the model's geometry
 uint64_t align_up16(uint64_t n) { return (n + 15) & ~15ull; }
 /// One cursor over an arena, so every region is 16-byte aligned without a list of hand-added offsets.
-struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>    T* take(uint64_t count) {        T* r = (T*) (p + used);        used = align_up16(used + count * sizeof(T));        return r;    }    uint8_t* take_bytes(uint64_t n) {        uint8_t* r = p + used;        used = align_up16(used + n);        return r;    }};
+struct Cursor {
+    uint8_t* p;
+    uint64_t used = 0;
+    template <typename T>
+    T* take(uint64_t count) {
+        T* r = (T*) (p + used);
+        used = align_up16(used + count * sizeof(T));
+        return r;
+    }
+    uint8_t* take_bytes(uint64_t n) {
+        uint8_t* r = p + used;
+        used = align_up16(used + n);
+        return r;
+    }
+};
 // `TPR` and `gemv_quantized` live in the FIRST anonymous namespace, above, because `gdn_layer` needs the
 // dispatch too and the two must not be able to drift.
-}
-// namespace
+}  // namespace
+
 namespace {
+struct KvInitStream {
+    cudaStream_t s = nullptr;
+    KvInitStream() {
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s = nullptr;
+        }
+    }
+    ~KvInitStream() {
+        if (s != nullptr) (void) cudaStreamDestroy(s);
+    }
+    bool sync() const {
+        if (s != nullptr) return cudaStreamSynchronize(s) == cudaSuccess;
+        return cudaStreamSynchronize(nullptr) == cudaSuccess;
+    }
+};
+
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 
-// The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
-// cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
-// the expert arena registers tens of GiB the same way (pinned.cu). So under WSL2, detected as generate.cpp's
-// under_wddm() does (/dev/dxg, the device its GPU goes through to the Windows driver), the copy is anonymous memory
-// registered Portable|Mapped before any page is touched, which also leaves WSL's small cudaHostAlloc budget to the
-// staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
-// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
-// copy it lives as long as the process.
+// The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, with mmap + cudaHostRegister
+// as fallback (or first when STRATA_KV_HOST_REGISTER=1 or /dev/dxg is present).
 uint8_t* kv_host_alloc(uint64_t bytes) {
     auto host_alloc = [](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
@@ -29,9 +56,6 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         (void) cudaGetLastError();
         return nullptr;
     };
-#ifdef _WIN32
-    return host_alloc(bytes);
-#else
     static const bool register_first = [] {
         const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
@@ -47,7 +71,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         static bool said = false;
         if (!said) {
-            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
+            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with host register\n");
             said = true;
         }
         return (uint8_t*) m;
@@ -58,7 +82,6 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
     }
     if (uint8_t* h = host_alloc(bytes)) return h;
     return register_anon(bytes);
-#endif
 }
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -91,12 +114,13 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
     }
     return slots;
 }
-bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
+bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take, cudaStream_t stream) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
+    thread_local std::vector<int64_t> fresh;
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
-        std::vector<int64_t> fresh;
+        fresh.clear();
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
@@ -105,13 +129,23 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
                          fresh.size());
             return false;
         }
-        // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
-        for (const int64_t c : fresh)
-            if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+        // Coalesce contiguous freshly mapped chunks into single async hipMemsetAsync calls on `stream`.
+        size_t i = 0;
+        while (i < fresh.size()) {
+            const int64_t run_start = fresh[i];
+            int64_t run_end = run_start + 1;
+            ++i;
+            while (i < fresh.size() && fresh[i] == run_end) {
+                ++run_end;
+                ++i;
+            }
+            const size_t span_bytes = (size_t) ((uint64_t) (run_end - run_start) * G);
+            if (cudaMemsetAsync(p.range.base() + (uint64_t) run_start * G, 0, span_bytes, stream) != cudaSuccess) {
                 std::fprintf(stderr, "strata: the elastic K/V could not clear a chunk: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
+        }
     }
     return true;
 }
@@ -140,9 +174,10 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     return n;
 }
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
+    KvInitStream st_stream;
     for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
-    return cudaDeviceSynchronize() == cudaSuccess;
+        if (!pool_grow(*p, cells, take, st_stream.s)) return false;
+    return st_stream.sync();
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
     const uint64_t G = strata::core::vmm_granularity();
@@ -208,18 +243,12 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
-// The least KV window a streamed session keeps in VRAM (cells): 4096 (was 20480; a window of 4096 and of 8192 gave the same tokens as 20480 with the cache fixed and route tail
-// skip off, 2 requests at 128K, 20K- and 8K-token prompts; setup still writes 32768, fit_start walks 20480 / 8192 / 4096 only on a card that is short).  STRATA_KV_RESIDENT_MIN=N overrides (the
-// selection reads at most idx_top_k + idx_block - 1 cells per row, so a window of a few thousand cells holds it; the pool must hold the blocks of every row of a verify window).
+// The least KV window a streamed session keeps in VRAM (cells): 4096. STRATA_KV_RESIDENT_MIN=N overrides.
 int64_t qsa_kv_resident_min() {
     static const int64_t v = [] {
         const char* e = std::getenv("STRATA_KV_RESIDENT_MIN");
         const long long n = e != nullptr ? std::atoll(e) : 0;
-        #if defined(STRATA_GPU_METAL)
-        return n >= 1024 ? (int64_t) n : (int64_t) 20480;   // a Mac keeps the old floor: its pool is the host's RAM (strata/core/spill_gate.hpp)
-#else
         return n >= 1024 ? (int64_t) n : (int64_t) 4096;
-#endif
     }();
     return v;
 }
@@ -250,6 +279,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
+    KvInitStream init_stream;
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
@@ -269,22 +299,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const uint64_t slot_rows = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t scale_row = (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
-        std::vector<uint64_t> per;   // bytes per page slot of each array, in the order they are assigned below
-        if (st.kv_hybrid) per = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
-        else if (st.kv_q4) per = {slot_rows * q4_row, slot_rows * q4_row};
-        else if (st.kv_int8) per = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
-        else per = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
         auto pool = std::make_unique<ElasticPool>();
+        if (st.kv_hybrid) pool->per_slot = {slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * q4_row};
+        else if (st.kv_q4) pool->per_slot = {slot_rows * q4_row, slot_rows * q4_row};
+        else if (st.kv_int8) pool->per_slot = {slot_rows * s.head_dim, slot_rows * s.head_dim, slot_rows * scale_row, slot_rows * scale_row};
+        else pool->per_slot = {slot_rows * s.head_dim * 2, slot_rows * s.head_dim * 2};
         const uint64_t G = strata::core::vmm_granularity();
+        pool->off.reserve(pool->per_slot.size());
         uint64_t at = 0;
-        for (const uint64_t b : per) {
+        for (const uint64_t b : pool->per_slot) {
             pool->off.push_back(at);
             at += ((uint64_t) p.slots * b + G - 1) / G * G;
         }
-        pool->per_slot = per;
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
-        if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
+        if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_stream.s)) {
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
             return 0;
         }
@@ -398,16 +427,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
     }
-    // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
-    // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
-    // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
-    // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
+    // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once asynchronously on init_stream.
+    std::vector<float> hc, hs;
+    std::vector<int32_t> tab;
     if (share_rope == nullptr) {
-        std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
+        hc.resize((size_t) max_cells * (s.n_rot / 2));
+        hs.resize((size_t) max_cells * (s.n_rot / 2));
         strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
                                           hc.data(), hs.data());
-        cudaMemcpy(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(st.cos_tab, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, init_stream.s);
+        cudaMemcpyAsync(st.sin_tab, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, init_stream.s);
         st.owns_rope = true;
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp, STRATA_ROPE_TABLE=1)
             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
@@ -415,15 +444,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
     if (p.mode == 0) {
-        std::vector<int32_t> tab((size_t) pages);
+        tab.resize((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, init_stream.s);
     } else if (p.mode == 1) {
-        strata::kernels::kv_stream_reset(st.map, nullptr);
+        strata::kernels::kv_stream_reset(st.map, init_stream.s);
     } else {
-        strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+        strata::kernels::kv_ring_table(st.page_table, pages, p.slots, init_stream.s);
     }
-    cudaDeviceSynchronize();
+    (void) init_stream.sync();
     return c.used;
 }
 
@@ -475,36 +504,55 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                                        qsa_shapes(g), stream);
 }
 
-uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;
-// block_q8_0
-n += (uint64_t) g.n_embd * 2;    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;    n += (uint64_t) g.n_head * g.head_dim * 4;    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;    n += (uint64_t) g.idx_key_dim * 4;    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;    n += (uint64_t) max_cells * 4;    n += (uint64_t) cap * 4;    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;    n += (uint64_t) g.n_head * g.head_dim * 4;
-// attn
-n += (uint64_t) g.n_head * g.head_dim * 2;
-// attn16
-n += (uint64_t) g.n_head * g.head_dim * 4;
-// attn32
-n += (uint64_t) q8k_bytes(g.n_head * g.head_dim);
-// attn_q8k
-n += strata::kernels::qsa_decode_attn_scratch_floats(cap, s) * 4 + 16;
-// attn_scratch
-return align_up16(n) + 256;}
-uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    Cursor c{(uint8_t*) base};    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);    b.cell_scores = c.take<float>((uint64_t) max_cells);    b.ids = c.take<int32_t>((uint64_t) cap);    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));    b.attn_scratch = c.take<float>(strata::kernels::qsa_decode_attn_scratch_floats(cap, s));    return c.used;}
+uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    uint64_t n = 0;
+    n += (uint64_t) q8k_bytes(g.n_embd);
+    n += (uint64_t) (g.n_embd / 32) * 34;                                        // block_q8_0
+    n += (uint64_t) g.n_embd * 2;
+    n += (uint64_t) g.n_head * 2 * g.head_dim * 4;
+    n += (uint64_t) g.n_head * g.head_dim * 4;
+    n += (uint64_t) g.n_head_kv * g.head_dim * 4 * 2;
+    n += (uint64_t) g.idx_key_dim * 4;
+    n += (uint64_t) g.idx_q_heads * g.idx_key_dim * 4;
+    n += (uint64_t) max_cells * 4;
+    n += (uint64_t) cap * 4;
+    n += (uint64_t) cap * g.n_head_kv * g.head_dim * 2 * 2;
+    n += (uint64_t) g.n_head * g.head_dim * 4;                                   // attn
+    n += (uint64_t) g.n_head * g.head_dim * 2;                                   // attn16
+    n += (uint64_t) g.n_head * g.head_dim * 4;                                   // attn32
+    n += (uint64_t) q8k_bytes(g.n_head * g.head_dim);                            // attn_q8k
+    n += strata::kernels::qsa_decode_attn_scratch_floats(cap, s) * 4 + 16;       // attn_scratch
+    return align_up16(n) + 256;
+}
+
+uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaBuffers& b) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    Cursor c{(uint8_t*) base};
+    b.x_q8k = c.take_bytes(q8k_bytes(g.n_embd));
+    b.x_q8_0 = c.take_bytes((uint64_t) (g.n_embd / 32) * 34);
+    b.x_bf16 = c.take<uint16_t>((uint64_t) g.n_embd);
+    b.q_full = c.take<float>((uint64_t) g.n_head * 2 * g.head_dim);
+    b.qcur = c.take<float>((uint64_t) g.n_head * g.head_dim);
+    b.kcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);
+    b.vcur = c.take<float>((uint64_t) g.n_head_kv * g.head_dim);
+    b.idx_raw = c.take<float>((uint64_t) g.idx_key_dim);
+    b.q_idx = c.take<float>((uint64_t) g.idx_q_heads * g.idx_key_dim);
+    b.cell_scores = c.take<float>((uint64_t) max_cells);
+    b.ids = c.take<int32_t>((uint64_t) cap);
+    b.k_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);
+    b.v_scratch = c.take<uint16_t>((uint64_t) cap * g.n_head_kv * g.head_dim);
+    b.attn = c.take<float>((uint64_t) g.n_head * g.head_dim);
+    b.attn16 = c.take<uint16_t>((uint64_t) g.n_head * g.head_dim);
+    b.attn32 = c.take<float>((uint64_t) g.n_head * g.head_dim);
+    b.attn_q8k = c.take_bytes(q8k_bytes(g.n_head * g.head_dim));
+    b.attn_scratch = c.take<float>(strata::kernels::qsa_decode_attn_scratch_floats(cap, s));
+    return c.used;
+}
+
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
-//
-// **THE ENGINE SPENDS 1.047 ms PER LAYER WITH THE EXPERTS OFF, AND EVERY COST MODEL IN `bench/` PREDICTS LESS
-// THAN HALF OF THAT.**  `dense_pass.exe` puts all 302 dense GEMVs at 11.64 ms/token and the 1.377 GiB of
-// BF16/F32 weights they exclude at another ~5.9, so ~17.5 ms of the 50.25 ms captured no-pool floor is
-// accounted for and ~33 ms is not.  Arithmetic has already discounted the obvious candidates - the GDN
-// recurrence moves 6.2 MB of state per token, the QSA attention at 1,024 tokens is 75M MACs over twelve
-// layers, and `gr_norm_kernel`'s 4-block launch moves 40 KB - so the attribution has to come from the engine.
-//
-// Event pairs are recorded per (layer, stage) and read once at the end, so **NOTHING IS SYNCHRONISED DURING
-// THE RUN** and the measurement does not perturb what it measures.  That matters here more than usual: a
-// per-stage `cudaEventSynchronize` would serialise the pipeline and report the serialised time.
-//
-// **IT CANNOT BE USED WITH CAPTURED GRAPHS.**  An event record inside a stream capture is silently dropped
-// (round 199: 2 nodes for two kernels plus an event record, and the event never completed across a 41 ms
-// graph), so this is gated on the `--no-capture` path where the layers are ordinary launches.
 constexpr int STAGE_SLOTS = 20;
 
 struct StageTimer {
@@ -566,10 +614,6 @@ void stage_timing_report(int64_t n_layers) {
                      sum > 0 ? 100.0 * tot[s] / sum : 0.0);
     }
     std::fprintf(stderr, "  %-22s %8.3f ms/token\n", "sum of stages", sum);
-    // ---- THE PER-LAYER SPLIT, because the attention block is 55% of the token and the engine mixes two
-    // entirely different attention implementations: GDN on 36 layers and QSA on the twelve where
-    // `full_attention_interval` divides the index.  A single total cannot say which one is expensive, and the
-    // two have nothing in common to optimise.
     std::fprintf(stderr, "\nper-layer, the attention block (ms).  A `*` marks a QSA layer:\n");
     double gdn = 0, qsa = 0;
     int ng = 0, nq = 0;
@@ -584,4 +628,3 @@ void stage_timing_report(int64_t n_layers) {
     std::fprintf(stderr, "\n  GDN: %d layers, %.3f ms total, %.4f ms/layer\n", ng, gdn, ng ? gdn / ng : 0.0);
     std::fprintf(stderr, "  QSA: %d layers, %.3f ms total, %.4f ms/layer\n", nq, qsa, nq ? qsa / nq : 0.0);
 }
-

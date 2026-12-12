@@ -1,45 +1,27 @@
-// Split from engine/src/kernels/cuda/qsa_prompt_attn.cu (Wave 23 modular split: S6 HIP RDNA3/RDNA4 WMMA prompt attention).
+// Split from engine/src/kernels/cuda/qsa_prompt_attn.cu (Wave 23 modular split: S6 HIP RDNA3 WMMA prompt attention).
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) EXCLUSIVE:
+//   - Specializes directly to gfx1101 Wave32 16x16x16 WMMA (PA_KL=16, uint4 16B K-loads, v_wmma_f32_16x16x16_{f16,bf16}_w32).
+//   - Replaces __shfl(row, nt * 16 + col) (4 ds_bpermute LDS ops/chunk) with 2 register-only __builtin_amdgcn_permlanex16 ops.
+//   - Pure gfx1101 WGP-safe lgkmcnt(0)-only LDS barrier (hip_lds_barrier).
+//   - Tuned __launch_bounds__(THREADS, 3) on prompt_attn_wmma_kernel.
+//   - Strips dead gfx12 / non-WMMA trap branches while preserving all public hooks and dynamic env toggles.
 namespace {
 
-#if defined(__HIPCC__)
-// ---- S6: the int8-KV prompt attention on RDNA4 matrix cores (opt-in: STRATA_HIP_WMMA=1, gfx12 only). The design of
-// the v2 kernel above with gfx12's v_wmma_f32_16x16x16_f16 (wave32) in place of m16n8k16: wave w owns dims
-// [64w, 64w+64) (int8 scale group w) for q.k and p.v; q and p are split into FP16 hi + lo parts, the int8 codes enter
-// exactly as FP16, the scales are applied in FP32 and the four groups' q.k partials are added in a fixed order.
-// FP32-level accuracy, deterministic, but not bitwise equal to qsa_decode_attn_batch (another summation order).
-// Fragment layout (16x16x16, wave32, checked on gfx1201): A lane l holds A[l % 16][(l / 16) * 8 + i], B lane l holds
-// B[(l / 16) * 8 + i][l % 16], C/D lane l holds D[(l / 16) * 8 + i][l % 16], i = 0..7.
-// gfx11 (RDNA3 / RDNA3.5: gfx110x, gfx115x) has the same instruction with another layout: A lane l holds all 16 k of
-// row l % 16 (lanes 16..31 repeat lanes 0..15), B lane l all 16 k of column l % 16, and C/D lane l holds
-// D[2 * i + l / 16][l % 16]. PA_KL is the k values per lane (8 or 16), PA_KOFF(half) the first one, PA_ROW the C row.
-#if defined(__gfx1200__) || defined(__gfx1201__)
-#define STRATA_PA_WMMA 1
-#define STRATA_PA_GFX11 0
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
-    defined(__gfx1151__)
 #define STRATA_PA_WMMA 1
 #define STRATA_PA_GFX11 1
-#else
-#define STRATA_PA_WMMA 0
-#define STRATA_PA_GFX11 0
-#endif
-#if STRATA_PA_GFX11
 constexpr int PA_KL = 16;
 #define PA_KOFF(half) 0
 #define PA_ROW(i, half) (2 * (i) + (half))
-#else
-constexpr int PA_KL = 8;
-#define PA_KOFF(half) ((half) * 8)
-#define PA_ROW(i, half) ((half) * 8 + (i))
-#endif
+
 typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
 typedef short wb8 __attribute__((ext_vector_type(PA_KL)));
 typedef float wf8 __attribute__((ext_vector_type(8)));
 constexpr int WCH = 32;          // cells per chunk (two 16-cell tiles)
 constexpr int WVS = 80;          // staged V row stride in bytes (64 codes, 16-byte aligned, banks spread)
+
 // TR (STRATA_PA_TRIM, experiment): rows = G (12) instead of 16 in part and p. The WMMA's rows 12..15 are zero queries whose scores
 // nothing reads; the kernel never stores or reads them then, and the 12 real rows see the same values in the same order.
-// Less LDS a block = more blocks resident (LDS, not VGPRs, limits the occupancy here: 5 waves a SIMD).
+// Less LDS a block = more blocks resident on gfx1101 (64 KB LDS/CU, 128 KB/WGP).
 template <int R, int VS = WVS>
 struct alignas(16) SmemWT {
     float part[4][R][WCH + 1];   // q.k per dim group
@@ -54,33 +36,17 @@ struct alignas(16) SmemWT {
 };
 using SmemW = SmemWT<16>;
 
-// WGP-safe LDS-only barrier: prevents ROCm 10.2 clang from dropping lgkmcnt(0) / s_wait_dscnt
-// before s_barrier in WGP mode on gfx11/gfx12.
+// WGP-safe LDS-only barrier for gfx1101 / ROCm 10.2: prevents clang from dropping lgkmcnt(0) before s_barrier
+// in WGP mode while keeping in-flight global memory loads (vmcnt) active.
 __device__ __forceinline__ void hip_lds_barrier() {
-#if STRATA_PA_WMMA && STRATA_PA_GFX11
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#elif STRATA_PA_WMMA
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    asm volatile("s_wait_dscnt 0x0" ::: "memory");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 }
 
 __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
-#if STRATA_PA_WMMA && STRATA_PA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#elif STRATA_PA_WMMA
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
-#else
-    __builtin_trap();
-    return c;
-#endif
 }
 
 __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
@@ -91,14 +57,7 @@ __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, ex
 }
 
 __device__ __forceinline__ wf8 wmma_bf16(wb8 a, wb8 b, wf8 c) {
-#if STRATA_PA_WMMA && STRATA_PA_GFX11
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-#elif STRATA_PA_WMMA
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
-#else
-    __builtin_trap();
-    return c;
-#endif
 }
 
 __device__ __forceinline__ short f32_to_bf16_s(float f) {
@@ -113,24 +72,17 @@ __device__ __forceinline__ wb8 i8_to_b(const uint32_t* x) {   // PA_KL int8 code
 }
 
 // SPLIT = true (default): q and p carried as FP16 hi + lo pairs (two WMMAs each: FP32-level). S23 (opt-in
-// STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention as the
-// usual flash-attention kernels), quality-gated
-// GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue - o16[qi * ld16 + h * HD + d] =
-// half(a * (1 / (1 + expf(-qf[qi * n_head * 2 * HD + h * 2 * HD + HD + d])))) with a the value `attn` would have held: the
-// expressions of the prefill's gate_attn_kernel, so the FP16 image is the same bits and `attn` is neither written nor read back.
-// RPF (STRATA_PA_RPF, experiment): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.  The kernel
-// body is shared by prompt_attn_wmma_kernel and the VGPR-capped copies prompt_attn_wmma_nv<N> (STRATA_PA_NV, experiment:
-// amdgpu_num_vgpr(N) needs a literal, so one stamped kernel per cap).  They only move loads and registers around: the
-// arithmetic, its order and the output bits are the same.
+// STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention).
+// GATE = true (STRATA_QSA_FUSE_GATE): the attention output gate of the QSA layer in the epilogue.
+// RPF (STRATA_PA_RPF): chunk ci + 1's id and page-table reads are issued before chunk ci's compute.
 template <bool SPLIT, bool GATE, bool RPF, int TR, bool BF16 = false>
 __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
-                                                                   const int32_t* __restrict__ ids,
-                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
-                                                                   int page_size, float scale_log2,
-                                                                   float* __restrict__ attn, int cap,
-                                                                   const float* __restrict__ qf,
-                                                                   uint16_t* __restrict__ o16, int64_t ld16) {
-#if STRATA_PA_WMMA
+                                                      const int32_t* __restrict__ ids,
+                                                      const int32_t* __restrict__ steps, int n_kv_heads,
+                                                      int page_size, float scale_log2,
+                                                      float* __restrict__ attn, int cap,
+                                                      const float* __restrict__ qf,
+                                                      uint16_t* __restrict__ o16, int64_t ld16) {
     __shared__ SmemWT<TR ? G : 16, TR >= 2 ? 72 : WVS> S;
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
@@ -152,14 +104,14 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + PA_KOFF(half) + i
+    // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + i (gfx1101 holds all 16 k per lane)
     wh8 qh[4], ql[4];
     wb8 qb[4];
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
         float x[PA_KL];
         if (col < G) {
-            const float4* src = reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16 + PA_KOFF(half));
+            const float4* src = reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16);
 #pragma unroll
             for (int j = 0; j < PA_KL / 4; ++j) {
                 const float4 a = src[j];
@@ -187,8 +139,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
     for (int j = 0; j < 4; ++j) acc[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     const int n_chunks = (n + WCH - 1) / WCH;
-    // chunk ci's cell for this lane (lane = cell index): its pool row, or -1 (past the selection, or a block the KV
-    // streaming left non-resident: masked as in the decode kernel)
+    // chunk ci's cell for this lane (lane = cell index): its pool row, or -1 (past the selection, or non-resident page)
     auto row_of = [&](int ci) -> long long {
         const int c0 = ci * WCH;
         long long r = -1;
@@ -199,8 +150,8 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         }
         return r;
     };
-    // a chunk's global reads: this wave's V slice (64 bytes of each row) and V scale, and the K fragments (8 or 16
-    // consecutive codes per lane) and K scales of its two 16-cell tiles
+    // a chunk's global reads: this wave's V slice (64 bytes of each row) and V scale, and the K fragments (16
+    // consecutive codes per lane via uint4) and K scales of its two 16-cell tiles
     struct Chunk {
         long long row;
         uint4 v[4];
@@ -216,9 +167,16 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             d.v[0] = __ldg(src); d.v[1] = __ldg(src + 1); d.v[2] = __ldg(src + 2); d.v[3] = __ldg(src + 3);
             d.vsc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
         }
+        // Pure Wave32 register-only cross-half exchange via permlanex16 (replaces 4 ds_bpermute LDS shuffles).
+        const uint64_t r_u64 = static_cast<uint64_t>(row);
+        const int r_lo = static_cast<int>(static_cast<uint32_t>(r_u64));
+        const int r_hi = static_cast<int>(static_cast<uint32_t>(r_u64 >> 32));
+        const uint32_t o_lo = static_cast<uint32_t>(__builtin_amdgcn_permlanex16(r_lo, r_lo, 0x76543210u, 0xfedcba98u, false, false));
+        const uint32_t o_hi = static_cast<uint32_t>(__builtin_amdgcn_permlanex16(r_hi, r_hi, 0x76543210u, 0xfedcba98u, false, false));
+        const long long row_other = static_cast<long long>((static_cast<uint64_t>(o_hi) << 32) | o_lo);
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-            const long long rr = __shfl(row, nt * 16 + col);
+            const long long rr = (half == nt) ? row : row_other;
             d.ksc[nt] = 0.0f;
             if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
 #pragma unroll
@@ -226,14 +184,8 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
                 for (int i = 0; i < PA_KL / 4; ++i) d.kx[nt][kk][i] = 0;
                 if (rr >= 0) {
-                    const uint32_t* src = reinterpret_cast<const uint32_t*>(p.k_q + rr * HD + dim0 + kk * 16 + PA_KOFF(half));
-#if STRATA_PA_GFX11
-                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(src));
+                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(p.k_q + rr * HD + dim0 + kk * 16));
                     d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y; d.kx[nt][kk][2] = v.z; d.kx[nt][kk][3] = v.w;
-#else
-                    const uint2 v = __ldg(reinterpret_cast<const uint2*>(src));
-                    d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y;
-#endif
                 }
             }
         }
@@ -280,7 +232,6 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int c = sub * 4 + j;
-                // past the selection, or a masked cell (non-resident page, as in the decode kernel): no weight
                 x[j] = S.valid[c] ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
                                   : -INFINITY;
                 mx = fmaxf(mx, x[j]);
@@ -314,7 +265,7 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
             for (int j = 0; j < 4; ++j) tmp[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
-                const int cb = ks * 16 + PA_KOFF(half);   // this lane's PA_KL cells
+                const int cb = ks * 16;   // gfx1101: every lane holds all 16 cells of the k-step
                 if constexpr (BF16) {
                     wb8 ab;
 #pragma unroll
@@ -361,8 +312,6 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
         // no barrier here: `v`/`vs` are this wave's own, and `p`/`alpha`/`valid` are rewritten only after the next
         // chunk's first barrier (which every wave reaches after its p.v)
     };
-    // all of a chunk's reads are issued before its compute (they were interleaved with the q.k WMMAs and the V
-    // staging): 32K context, 2,048 queries, gfx1151, STRATA_PA_FAST=1: 12.49 -> 11.27 ms; the same bits
     if constexpr (RPF) {
         long long nrow = n_chunks > 0 ? row_of(0) : -1;
         for (int ci = 0; ci < n_chunks; ++ci) {
@@ -400,27 +349,19 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 }
             }
         }
-#else
-    __builtin_trap();
-#endif
 }
+
 template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, bool BF16 = false>
-__global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
-                                                                   const int32_t* __restrict__ ids,
-                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
-                                                                   int page_size, float scale_log2,
-                                                                   float* __restrict__ attn, int cap,
-                                                                   const float* __restrict__ qf = nullptr,
-                                                                   uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
+__global__ void __launch_bounds__(THREADS, 3) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                                      const int32_t* __restrict__ ids,
+                                                                      const int32_t* __restrict__ steps, int n_kv_heads,
+                                                                      int page_size, float scale_log2,
+                                                                      float* __restrict__ attn, int cap,
+                                                                      const float* __restrict__ qf = nullptr,
+                                                                      uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
     prompt_attn_wmma_body<SPLIT, GATE, RPF, TR, BF16>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
 }
 
-// gfx12 (RDNA4): on by default on Linux (148-amd; STRATA_HIP_WMMA=0 turns it off; Windows: opt-in with =1 until tested there).  gfx11 (RDNA3 / RDNA3.5): only on request
-// (STRATA_HIP_WMMA=1).  STRATA_HIP_WMMA=auto (151-amd) takes the matrix-core kernel on a gfx12 card for a batch of
-// STRATA_HIP_WMMA_MIN_Q (64) or more queries and keeps the FP32 kernel for smaller calls.  The output differs from the
-// old kernel's in its last bits (FP32-level accuracy, another summation order): teacher-forced KL against the old kernel
-// 0.0003 (28 prompts) / 0.0014 (8 long documents) on an R9700.  A launch that fails switches the path off for the rest of
-// the process (the caller then runs the FP32 kernel) instead of ending it.
 int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 auto
     static const int mode = [] {
         const char* e = std::getenv("STRATA_HIP_WMMA");
@@ -432,49 +373,37 @@ int hip_wmma_mode_env() {   // -1 unset (the arch default), 0 off, 1 forced, 2 a
     return mode;
 }
 std::atomic<bool> g_wmma_failed{false};
-// the device's class: 1 gfx11 matrix-core part, 2 gfx12 (RDNA4), 3 anything else
+
+// RX 7800 XT (gfx1101) exclusive: always class 1 (gfx11 Wave32 WMMA).
 int hip_wmma_arch(int dev) {
-    static std::atomic<int> arch[64] = {};
     if (dev < 0 || dev >= 64) return 3;
-    int a = arch[dev].load(std::memory_order_acquire);
-    if (a == 0) {
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return 3; }
-        a = std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ? 2
-            : strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ? 1 : 3;
-        arch[dev].store(a, std::memory_order_release);
-        const int mode = hip_wmma_mode_env();
-        static std::atomic<bool> told{false};
-        if ((mode >= 1 || a == 2) && !told.exchange(true, std::memory_order_relaxed)) {
-            const bool on = (a == 2 && (mode >= 1 || strata::core::kGfx12PromptDefaultsOn)) || (a == 1 && mode >= 1);
-            if (mode >= 1 || on)
-                std::fprintf(stderr, "strata: %sthe prompt attention on matrix cores %s (%s)%s\n", mode >= 1 ? "STRATA_HIP_WMMA: " : "",
-                             !on ? "unavailable" : (mode == 2 ? "chosen per call" : "on"), prop.gcnArchName,
-                             mode >= 1 ? "" : " by default; STRATA_HIP_WMMA=0 turns it off");
-            else
-                std::fprintf(stderr, "strata: the prompt attention on matrix cores is off by default on Windows (opt-in until tested on Windows); "
-                                     "STRATA_HIP_WMMA=1 turns it on (%s)\n", prop.gcnArchName);
-        }
+    static std::atomic<bool> told{false};
+    const int mode = hip_wmma_mode_env();
+    if (mode >= 1 && !told.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata: STRATA_HIP_WMMA: the prompt attention on matrix cores %s (gfx1101)\n",
+                     mode == 2 ? "chosen per call" : "on");
     }
-    return a;
+    return 1;
 }
-// auto: where the matrix-core kernel beats the FP32 one.  Measured on the R9700 (gfx1201) only; the gfx11 parts take
-// it only when forced with =1.
+
 bool qsa_prefill_fuse_gfx11_on() {
     static const bool on = [] { const char* e = std::getenv("STRATA_QSA_PREFILL_FUSE_GFX11"); return e != nullptr && e[0] == '1'; }();
     return on;
 }
-// Phase B2 (opt-in STRATA_RDNA3_BF16_FA=1, default OFF): native RDNA3/RDNA4 BF16 Wave32 16x16x16 WMMA QSA Flash Attention.
+
+// Phase B2 (opt-in STRATA_RDNA3_BF16_FA=1, default OFF): native RDNA3 BF16 Wave32 16x16x16 WMMA QSA Flash Attention.
 bool rdna3_bf16_fa_on() {
     static const bool on = strata::kernels::rdna3_bf16_fa::bf16_fa_env_enabled();
     return on;
 }
+
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {
-    if (arch != 2 && !(arch == 1 && qsa_prefill_fuse_gfx11_on())) return false;
+    if (arch != 1 || !qsa_prefill_fuse_gfx11_on()) return false;
     static const int64_t min_q = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_Q"); return e ? (int64_t) std::atoll(e) : (int64_t) 64; }();
     static const int64_t min_cap = [] { const char* e = std::getenv("STRATA_HIP_WMMA_MIN_CAP"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
     return n_q >= min_q && cap >= min_cap;
 }
+
 bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     const int mode = hip_wmma_mode_env();
     if (mode == 0 || g_wmma_failed.load(std::memory_order_relaxed)) return false;
@@ -484,14 +413,12 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     if (arch == 3) return false;
     if (mode == 1) return true;
     if (mode == 2) return hip_wmma_auto_pick(arch, n_q, cap);
-    if (rdna3_bf16_fa_on() && (arch == 1 || arch == 2)) return true;
-    if (arch == 1 && qsa_prefill_fuse_gfx11_on()) return hip_wmma_auto_pick(arch, n_q, cap);
-    return arch == 2 && strata::core::kGfx12PromptDefaultsOn;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
+    if (rdna3_bf16_fa_on()) return true;
+    if (qsa_prefill_fuse_gfx11_on()) return hip_wmma_auto_pick(arch, n_q, cap);
+    return false;
 }
 
-// STRATA_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and STRATA_PA_RPF (0/1; default on):
-// the kernel's LDS and load-order variants.  The same arithmetic in the same order: the output bits are the same (the
-// checksum of hip_prompt_attn_wmma is equal across them), only the blocks resident a WGP and the load timing change.
+// STRATA_PA_TRIM (0 off, 1 padding rows out of LDS, 2 also 72-byte V rows; default PA_TRIM_DEFAULT) and STRATA_PA_RPF (0/1; default on).
 constexpr int PA_TRIM_DEFAULT = 2;
 template <bool SPLIT, bool GATE>
 void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
@@ -516,7 +443,7 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
 bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
                  uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
-    {   // STRATA_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap (the row-union attention's sharing factor)
+    {   // STRATA_QSA_STAT=1 (diagnostic): how much consecutive queries' selections overlap
         static const bool stat_on = std::getenv("STRATA_QSA_STAT") != nullptr;
         static std::atomic<int> stat_calls{0};
         const int call_no = stat_on && n_q >= 2048 ? stat_calls.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
@@ -527,7 +454,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
             cudaMemcpy(hs.data(), steps, hs.size() * 4, cudaMemcpyDeviceToHost);
             for (int R : {4, 8, 16, 32}) {
                 double mean_n = 0, mean_u = 0; int64_t groups = 0;
-                for (int64_t g0 = n_q / 2; g0 + R <= n_q; g0 += 4 * R) {   // the second half of the chunk (longer contexts)
+                for (int64_t g0 = n_q / 2; g0 + R <= n_q; g0 += 4 * R) {
                     std::vector<int32_t> all;
                     int64_t sum_n = 0;
                     for (int r = 0; r < R; ++r) {
@@ -553,7 +480,7 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
         const float* qq = q + q0 * s.n_head * HD;
         const int32_t* idq = ids + q0 * cap;
         const int32_t* stq = steps + q0 * kStepCount;
-        if (gate_qf != nullptr) {   // STRATA_QSA_FUSE_GATE: the gated FP16 image straight from the epilogue (the same SPLIT choice)
+        if (gate_qf != nullptr) {   // STRATA_QSA_FUSE_GATE: the gated FP16 image straight from the epilogue
             const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
             uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
             if (fast && n_q >= min_t)
@@ -573,6 +500,5 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     return true;
 }
-#endif
 
 }  // namespace

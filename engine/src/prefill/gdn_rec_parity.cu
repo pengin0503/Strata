@@ -22,6 +22,7 @@
 //                             fraction of a second (see native_grouped_parity); then both at 1 to 6 blocks per
 //                             SM, as on cards with more or fewer SMs (scale), and both with the engine's grids on
 //                             32 to all of this card's SMs, the others held by a sleeping kernel (fewer_sms)
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -39,17 +40,31 @@ namespace {
 
 #include "gdn_rec_parity_kernels.cuh"
 
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gdn_rec_parity requires Wave32 (gfx1101)");
+#endif
+
 template <typename T> T* dalloc(size_t n) {
     T* p = nullptr;
-    ck(cudaMalloc((void**) &p, n * sizeof(T) + 16), "cudaMalloc");
+    ck(hipMalloc((void**) &p, n * sizeof(T) + 16), "hipMalloc");
     return p;
 }
-unsigned long long diff_words(const void* a, const void* b, size_t bytes) {
+hipStream_t default_work_stream() {
+    static hipStream_t st = [] {
+        hipStream_t s = nullptr;
+        ck(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "hipStreamCreateWithFlags");
+        return s;
+    }();
+    return st;
+}
+unsigned long long diff_words(const void* a, const void* b, size_t bytes, hipStream_t s = nullptr) {
     static unsigned long long* d = dalloc<unsigned long long>(1);
-    ck(cudaMemset(d, 0, sizeof(*d)), "memset");
-    count_diff<<<1024, 256>>>((const uint32_t*) a, (const uint32_t*) b, (int64_t) (bytes / 4), d);
+    if (!s) s = default_work_stream();
+    ck(hipMemsetAsync(d, 0, sizeof(*d), s), "memset");
+    count_diff<<<1024, 256, 0, s>>>((const uint32_t*) a, (const uint32_t*) b, (int64_t) (bytes / 4), d);
     unsigned long long h = 0;
-    ck(cudaMemcpy(&h, d, sizeof(h), cudaMemcpyDeviceToHost), "diff");
+    ck(hipMemcpyAsync(&h, d, sizeof(h), hipMemcpyDeviceToHost, s), "diff");
+    ck(hipStreamSynchronize(s), "diff sync");
     return h;
 }
 
@@ -68,23 +83,24 @@ struct Inputs {
         z = dalloc<float>((size_t) T * HV * S);
         gamma = dalloc<float>(S);
         state0 = dalloc<float>((size_t) S * HV * S);
-        fill_gauss<<<4096, 256>>>(h, T * C, 1.0f, seed);
-        if (coherent_keys) coherent_k<<<dim3(HK, (unsigned) T), S>>>(h, seed + 5);
-        l2_rows<<<dim3(2 * HK, (unsigned) T), S>>>(h, 1e-6f);
-        if (v_scale != 1.0f) scale_v<<<4096, 256>>>(h, T, v_scale);
-        fill_gates<<<1024, 256>>>(gate, beta, T * HV, seed + 1, slow_gates);
-        fill_gauss<<<4096, 256>>>(z, T * HV * S, 1.0f, seed + 2);
-        fill_gauss<<<1, 128>>>(gamma, S, 0.1f, seed + 3, 1.0f);
-        fill_gauss<<<1024, 256>>>(state0, (int64_t) S * HV * S, state_scale, seed + 4);
-        ck(cudaDeviceSynchronize(), "inputs");
+        hipStream_t s = default_work_stream();
+        fill_gauss<<<4096, 256, 0, s>>>(h, T * C, 1.0f, seed);
+        if (coherent_keys) coherent_k<<<dim3(HK, (unsigned) T), S, 0, s>>>(h, seed + 5);
+        l2_rows<<<dim3(2 * HK, (unsigned) T), S, 0, s>>>(h, 1e-6f);
+        if (v_scale != 1.0f) scale_v<<<4096, 256, 0, s>>>(h, T, v_scale);
+        fill_gates<<<1024, 256, 0, s>>>(gate, beta, T * HV, seed + 1, slow_gates);
+        fill_gauss<<<4096, 256, 0, s>>>(z, T * HV * S, 1.0f, seed + 2);
+        fill_gauss<<<1, 128, 0, s>>>(gamma, S, 0.1f, seed + 3, 1.0f);
+        fill_gauss<<<1024, 256, 0, s>>>(state0, (int64_t) S * HV * S, state_scale, seed + 4);
+        ck(hipStreamSynchronize(s), "inputs");
     }
     Inputs(const Inputs&) = delete;
     Inputs& operator=(const Inputs&) = delete;
-    ~Inputs() { cudaFree(h); cudaFree(gate); cudaFree(beta); cudaFree(z); cudaFree(gamma); cudaFree(state0); }
+    ~Inputs() { (void) hipFree(h); (void) hipFree(gate); (void) hipFree(beta); (void) hipFree(z); (void) hipFree(gamma); (void) hipFree(state0); }
 };
 
 enum Rec { kBefore, kKeyHead, kRecCount };
-void run_rec(Rec v, float* state, const Inputs& in, float* oc, cudaStream_t s = 0) {
+void run_rec(Rec v, float* state, const Inputs& in, float* oc, hipStream_t s = 0) {
     if (v == kBefore)
         gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, s>>>(state, in.h, in.gate, in.beta, oc, in.T);
     else
@@ -99,10 +115,10 @@ int check_bits(int64_t T, uint64_t seed) {
     for (int v = 0; v < kRecCount; ++v) {
         state[v] = dalloc<float>(st);
         oc[v] = dalloc<float>(oc_n);
-        ck(cudaMemcpy(state[v], in.state0, st * 4, cudaMemcpyDeviceToDevice), "state copy");
+        ck(hipMemcpy(state[v], in.state0, st * 4, hipMemcpyDeviceToDevice), "state copy");
         run_rec((Rec) v, state[v], in, oc[v]);
     }
-    ck(cudaDeviceSynchronize(), "recurrence");
+    ck(hipDeviceSynchronize(), "recurrence");
     int fails = 0;
     const unsigned long long d_oc = diff_words(oc[kBefore], oc[kKeyHead], oc_n * 4),
                              d_st = diff_words(state[kBefore], state[kKeyHead], st * 4);
@@ -115,27 +131,31 @@ int check_bits(int64_t T, uint64_t seed) {
     uint16_t* y16a = dalloc<uint16_t>(oc_n);
     uint16_t* y16b = dalloc<uint16_t>(oc_n);
     float* yb = dalloc<float>(oc_n);
-    ck(cudaMemcpy(yb, oc[kBefore], oc_n * 4, cudaMemcpyDeviceToDevice), "y copy");
+    ck(hipMemcpy(yb, oc[kBefore], oc_n * 4, hipMemcpyDeviceToDevice), "y copy");
     gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, yb, y16b);
     gdn_out_norm_old_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc[kBefore], y16a);
-    ck(cudaDeviceSynchronize(), "norm");
+    ck(hipDeviceSynchronize(), "norm");
     const unsigned long long d16 = diff_words(y16a, y16b, oc_n * 2);
     if (d16) {
         std::printf("FAIL T=%lld output norm: %llu of %zu FP16 pairs differ\n", (long long) T, d16, oc_n / 2);
         ++fails;
     }
     std::printf("T=%-6lld %s\n", (long long) T, fails ? "DIFFERENT" : "the same bits (output, state, FP16 output)");
-    for (int v = 0; v < kRecCount; ++v) { cudaFree(state[v]); cudaFree(oc[v]); }
-    cudaFree(y16a); cudaFree(y16b); cudaFree(yb);
+    for (int v = 0; v < kRecCount; ++v) { hipFree(state[v]); hipFree(oc[v]); }
+    hipFree(y16a); hipFree(y16b); hipFree(yb);
     return fails;
 }
 
 // The chunked recurrence against gdn_rec_kh_kernel (other bits: the largest |difference| over the largest |value|, the
 // output and the state after the chunk); a failure above 1e-4 (FP32 sums in another order stay near 1e-6).
 double max_rel(const float* a, const float* b, size_t n) {
-    std::vector<float> x(n), y(n);
-    ck(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost), "copy");
-    ck(cudaMemcpy(y.data(), b, n * 4, cudaMemcpyDeviceToHost), "copy");
+    thread_local std::vector<float> x, y;
+    if (x.size() < n) x.resize(n);
+    if (y.size() < n) y.resize(n);
+    hipStream_t s = default_work_stream();
+    ck(hipMemcpyAsync(x.data(), a, n * 4, hipMemcpyDeviceToHost, s), "copy");
+    ck(hipMemcpyAsync(y.data(), b, n * 4, hipMemcpyDeviceToHost, s), "copy");
+    ck(hipStreamSynchronize(s), "copy sync");
     double md = 0.0, mv = 0.0;
     for (size_t i = 0; i < n; ++i) {
         md = std::max(md, (double) std::fabs(x[i] - y[i]));
@@ -144,10 +164,14 @@ double max_rel(const float* a, const float* b, size_t n) {
     return mv > 0.0 ? md / mv : md;
 }
 double max_rel_f64(const float* a, const double* ref, size_t n) {   // max |a - ref| / max |ref|
-    std::vector<float> x(n);
-    std::vector<double> y(n);
-    ck(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost), "copy");
-    ck(cudaMemcpy(y.data(), ref, n * 8, cudaMemcpyDeviceToHost), "copy");
+    thread_local std::vector<float> x;
+    thread_local std::vector<double> y;
+    if (x.size() < n) x.resize(n);
+    if (y.size() < n) y.resize(n);
+    hipStream_t s = default_work_stream();
+    ck(hipMemcpyAsync(x.data(), a, n * 4, hipMemcpyDeviceToHost, s), "copy");
+    ck(hipMemcpyAsync(y.data(), ref, n * 8, hipMemcpyDeviceToHost, s), "copy");
+    ck(hipStreamSynchronize(s), "copy sync");
     double md = 0.0, mv = 0.0;
     for (size_t i = 0; i < n; ++i) {
         md = std::max(md, std::fabs(x[i] - y[i]));
@@ -156,7 +180,7 @@ double max_rel_f64(const float* a, const double* ref, size_t n) {   // max |a - 
     return mv > 0.0 ? md / mv : md;
 }
 // a recurrence of gdn_rec_chunked's shape (the FP32 chunked pair, the tensor-core scan) on the inputs given
-using RecLaunch = cudaError_t (*)(float*, const float*, const float*, const float*, float*, int64_t, cudaStream_t);
+using RecLaunch = hipError_t (*)(float*, const float*, const float*, const float*, float*, int64_t, hipStream_t);
 int check_variant(const Inputs& in, const char* label, RecLaunch launch, const char* needs) {
     const int64_t T = in.T;
     const size_t st = (size_t) S * HV * S, oc_n = (size_t) T * HV * S;
@@ -164,17 +188,17 @@ int check_variant(const Inputs& in, const char* label, RecLaunch launch, const c
     float* s1 = dalloc<float>(st);
     float* o0 = dalloc<float>(oc_n);
     float* o1 = dalloc<float>(oc_n);
-    ck(cudaMemcpy(s0, in.state0, st * 4, cudaMemcpyDeviceToDevice), "state copy");
-    ck(cudaMemcpy(s1, in.state0, st * 4, cudaMemcpyDeviceToDevice), "state copy");
+    ck(hipMemcpy(s0, in.state0, st * 4, hipMemcpyDeviceToDevice), "state copy");
+    ck(hipMemcpy(s1, in.state0, st * 4, hipMemcpyDeviceToDevice), "state copy");
     gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(s0, in.h, in.gate, in.beta, o0, in.T);
-    const cudaError_t e = launch(s1, in.h, in.gate, in.beta, o1, in.T, 0);
-    if (e == cudaErrorNotSupported) {
+    const hipError_t e = launch(s1, in.h, in.gate, in.beta, o1, in.T, 0);
+    if (e == hipErrorNotSupported) {
         std::printf("     T=%-6lld %s: not on this card (%s)\n", (long long) T, label, needs);
-        cudaFree(s0); cudaFree(s1); cudaFree(o0); cudaFree(o1);
+        hipFree(s0); hipFree(s1); hipFree(o0); hipFree(o1);
         return 0;
     }
     ck(e, label);
-    ck(cudaDeviceSynchronize(), label);
+    ck(hipDeviceSynchronize(), label);
     const double eo = max_rel(o0, o1, oc_n), es = max_rel(s0, s1, st);
     const bool bad = !(eo < 1e-4) || !(es < 1e-4);
     std::printf("%s T=%-6lld %s: output %.2e, state %.2e (max |diff| / max |value|)\n", bad ? "FAIL" : "    ",
@@ -184,12 +208,12 @@ int check_variant(const Inputs& in, const char* label, RecLaunch launch, const c
         double* od = dalloc<double>(oc_n);
         to_f64<<<1024, 256>>>(in.state0, sd, (int64_t) st);
         gdn_rec_f64_kernel<<<HV, S>>>(sd, in.h, in.gate, in.beta, od, in.T);
-        ck(cudaDeviceSynchronize(), "FP64 run");
+        ck(hipDeviceSynchronize(), "FP64 run");
         std::printf("            against FP64: gdn_rec_kh_kernel output %.2e, state %.2e; this one output %.2e, state %.2e\n",
                     max_rel_f64(o0, od, oc_n), max_rel_f64(s0, sd, st), max_rel_f64(o1, od, oc_n), max_rel_f64(s1, sd, st));
-        cudaFree(sd); cudaFree(od);
+        hipFree(sd); hipFree(od);
     }
-    cudaFree(s0); cudaFree(s1); cudaFree(o0); cudaFree(o1);
+    hipFree(s0); hipFree(s1); hipFree(o0); hipFree(o1);
     return bad ? 1 : 0;
 }
 int check_chunked(int64_t T, uint64_t seed) {
@@ -236,13 +260,13 @@ struct StRng {   // xorshift64, host side
 };
 float* st_upload(const std::vector<float>& v) {
     float* d = dalloc<float>(v.size());
-    ck(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "upload");
+    ck(hipMemcpy(d, v.data(), v.size() * 4, hipMemcpyHostToDevice), "upload");
     return d;
 }
 std::vector<float> st_download(const float* d, size_t n) {
     std::vector<float> v(n);
-    ck(cudaDeviceSynchronize(), "self-test kernel");
-    ck(cudaMemcpy(v.data(), d, n * 4, cudaMemcpyDeviceToHost), "download");
+    ck(hipDeviceSynchronize(), "self-test kernel");
+    ck(hipMemcpy(v.data(), d, n * 4, hipMemcpyDeviceToHost), "download");
     return v;
 }
 double st_max_rel(const std::vector<float>& got, const std::vector<double>& ref) {
@@ -283,7 +307,7 @@ int selftest_frag() {
         const bool bad = !(rel <= 2e-6);
         std::printf("  (b) X^T = S^T K^T (16x128 . 128x32, f16x3, 2^es 2^8, ldmatrix): max |diff| / max |ref| %.2e  %s\n", rel, bad ? "FAIL" : "ok");
         fails += bad;
-        cudaFree(da); cudaFree(dk); cudaFree(dout);
+        hipFree(da); hipFree(dk); hipFree(dout);
     }
     {   // (c) S^T = eL S^T + Dd^T K: ldmatrix.trans, 2^ed, the accumulator scaled before and after
         std::vector<float> s0(16 * S), dd(16 * GCH), k(GCH * S);
@@ -307,7 +331,7 @@ int selftest_frag() {
         const bool bad = !(rel <= 2e-6);
         std::printf("  (c) S^T = eL S^T + Dd^T K (16x32 . 32x128, f16x3, ldmatrix.trans, 2^ed pre / post scale): %.2e  %s\n", rel, bad ? "FAIL" : "ok");
         fails += bad;
-        cudaFree(ds); cudaFree(dd_); cudaFree(dk); cudaFree(dout);
+        hipFree(ds); hipFree(dd_); hipFree(dk); hipFree(dout);
     }
     {   // (d) D^T = Y^T T^T on f16x3 through gtc_prod_dt, a full random T of wide range with the prep's 2^et
         std::vector<float> y(16 * GCH), t(GCH * GCH);
@@ -328,7 +352,7 @@ int selftest_frag() {
         const bool bad = !(rel <= 2e-6);
         std::printf("  (d) D^T = Y^T T^T (16x32 . 32x32, f16x3, Y x 2^ey, T x 2^et): %.2e  %s\n", rel, bad ? "FAIL" : "ok");
         fails += bad;
-        cudaFree(dy); cudaFree(dt_); cudaFree(dout);
+        hipFree(dy); hipFree(dt_); hipFree(dout);
     }
     {   // (e) the triangle-skipped tile sets against the full ones: T unit lower triangular, P lower triangular
         std::vector<float> y(16 * GCH), t(GCH * GCH), d(16 * GCH), p(GCH * GCH);
@@ -367,7 +391,7 @@ int selftest_frag() {
         std::printf("  (e) triangle skipping: D^T 10 of 16 tiles %llu words differ (vs FP64 %.2e), o^T 6 of 8 tiles %llu words differ (vs FP64 %.2e)  %s\n",
                     diff1, rel1, diff2, rel2, bad ? "FAIL" : "ok");
         fails += bad;
-        cudaFree(dy); cudaFree(dt_); cudaFree(dd_); cudaFree(dp); cudaFree(full); cudaFree(skip);
+        hipFree(dy); hipFree(dt_); hipFree(dd_); hipFree(dp); hipFree(full); hipFree(skip);
     }
     std::printf("--selftest-frag: %d failures\n", fails);
     return fails;
@@ -385,17 +409,17 @@ void bench(int64_t T, bool tc_only = false) {
     float* state = dalloc<float>(st);
     float* oc = dalloc<float>(oc_n);
     uint16_t* y16 = dalloc<uint16_t>(oc_n);
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "event");
-    ck(cudaEventCreate(&e1), "event");
+    hipEvent_t e0, e1;
+    ck(hipEventCreate(&e0), "event");
+    ck(hipEventCreate(&e1), "event");
     auto timed = [&](auto&& launch) {
-        ck(cudaMemcpy(state, in.state0, st * 4, cudaMemcpyDeviceToDevice), "state");
-        cudaEventRecord(e0);
+        ck(hipMemcpy(state, in.state0, st * 4, hipMemcpyDeviceToDevice), "state");
+        hipEventRecord(e0);
         launch();
-        cudaEventRecord(e1);
-        ck(cudaEventSynchronize(e1), "timed");
+        hipEventRecord(e1);
+        ck(hipEventSynchronize(e1), "timed");
         float ms = 0.0f;
-        cudaEventElapsedTime(&ms, e0, e1);
+        hipEventElapsedTime(&ms, e0, e1);
         return ms;
     };
     const int warm = 3, rounds = T >= 16384 ? 10 : 20;
@@ -418,8 +442,8 @@ void bench(int64_t T, bool tc_only = false) {
         }
     }
     std::vector<float> t_kc[2];   // gdn_rec_kh_kernel and the chunked recurrence, alternating
-    const bool can_chunk = !tc_only && gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == cudaSuccess &&
-                           cudaDeviceSynchronize() == cudaSuccess;
+    const bool can_chunk = !tc_only && gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
+                           hipDeviceSynchronize() == hipSuccess;
     for (int i = 0; can_chunk && i < warm + rounds; ++i)
         for (int j = 0; j < 2; ++j) {
             const int v = (i + j) % 2;
@@ -430,8 +454,8 @@ void bench(int64_t T, bool tc_only = false) {
             if (i >= warm) t_kc[v].push_back(ms);
         }
     std::vector<float> t_tc[2];   // gdn_rec_kh_kernel and the tensor-core scan, alternating
-    const bool can_tc = gdn_rec_tc(state, in.h, in.gate, in.beta, oc, in.T, 0) == cudaSuccess &&
-                        cudaDeviceSynchronize() == cudaSuccess;
+    const bool can_tc = gdn_rec_tc(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
+                        hipDeviceSynchronize() == hipSuccess;
     for (int i = 0; can_tc && i < warm + rounds; ++i)
         for (int j = 0; j < 2; ++j) {
             const int v = (i + j) % 2;
@@ -448,9 +472,9 @@ void bench(int64_t T, bool tc_only = false) {
         std::printf("    recurrence, gdn_rec_kh_kernel                  %8.2f ms  (%.3f us per token)\n", kh, 1000.0f * kh / (float) T);
         std::printf("    recurrence, tensor-core chunked (STRATA_GDN_TC=1) %8.2f ms  (%.3f us per token)  %.2fx gdn_rec_kh_kernel\n",
                     tc, 1000.0f * tc / (float) T, kh / tc);
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        cudaFree(state); cudaFree(oc); cudaFree(y16);
+        hipEventDestroy(e0);
+        hipEventDestroy(e1);
+        hipFree(state); hipFree(oc); hipFree(y16);
         return;
     }
     std::printf("    recurrence, before (gdn_rec_cols_pipe_kernel)  %8.2f ms  (%.3f us per token)\n", r0,
@@ -471,9 +495,9 @@ void bench(int64_t T, bool tc_only = false) {
     std::printf("    output norm, FP16 store only                   %8.2f ms  %.2fx\n", n1, n0 / n1);
     std::printf("    36 DeltaNet layers per %lld-token block: recurrence + norm %.0f ms -> %.0f ms (-%.0f ms)\n",
                 (long long) T, 36.0f * (r0 + n0), 36.0f * (r1 + n1), 36.0f * (r0 + n0 - r1 - n1));
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaFree(state); cudaFree(oc); cudaFree(y16);
+    hipEventDestroy(e0);
+    hipEventDestroy(e1);
+    hipFree(state); hipFree(oc); hipFree(y16);
 }
 
 // gdn_rec_kh_kernel against the chunked recurrence on short chunks (the chunked one's launches, host side included:
@@ -485,23 +509,23 @@ void chunked_sweep() {
         const size_t st = (size_t) S * HV * S;
         float* state = dalloc<float>(st);
         float* oc = dalloc<float>((size_t) T * HV * S);
-        cudaEvent_t e0, e1;
-        ck(cudaEventCreate(&e0), "event");
-        ck(cudaEventCreate(&e1), "event");
-        const bool can = gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == cudaSuccess &&
-                         cudaDeviceSynchronize() == cudaSuccess;
+        hipEvent_t e0, e1;
+        ck(hipEventCreate(&e0), "event");
+        ck(hipEventCreate(&e1), "event");
+        const bool can = gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == hipSuccess &&
+                         hipDeviceSynchronize() == hipSuccess;
         std::vector<float> t[2];
         for (int i = 0; can && i < 5 + 21; ++i)
             for (int j = 0; j < 2; ++j) {
                 const int v = (i + j) % 2;
-                ck(cudaMemcpy(state, in.state0, st * 4, cudaMemcpyDeviceToDevice), "state");
-                cudaEventRecord(e0);
+                ck(hipMemcpy(state, in.state0, st * 4, hipMemcpyDeviceToDevice), "state");
+                hipEventRecord(e0);
                 if (v == 0) gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG)>>>(state, in.h, in.gate, in.beta, oc, in.T);
                 else ck(gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0), "chunked");
-                cudaEventRecord(e1);
-                ck(cudaEventSynchronize(e1), "timed");
+                hipEventRecord(e1);
+                ck(hipEventSynchronize(e1), "timed");
                 float ms = 0.0f;
-                cudaEventElapsedTime(&ms, e0, e1);
+                hipEventElapsedTime(&ms, e0, e1);
                 if (i >= 5) t[v].push_back(ms);
             }
         if (can) {
@@ -510,8 +534,8 @@ void chunked_sweep() {
         } else {
             std::printf("    chunked: not on this card\n");
         }
-        cudaEventDestroy(e0); cudaEventDestroy(e1);
-        cudaFree(state); cudaFree(oc);
+        hipEventDestroy(e0); hipEventDestroy(e1);
+        hipFree(state); hipFree(oc);
         if (!can) return;
     }
 }
@@ -524,11 +548,11 @@ void chunked_sweep() {
 // The kernels are the ones above, unchanged.
 void scale(int64_t T) {
     int dev = 0, per_sm[kRecCount] = {};
-    ck(cudaGetDevice(&dev), "device");
+    ck(hipGetDevice(&dev), "device");
     const GdnDevCaps& caps = gdn_dev_caps(dev);
     const int sms = caps.sms;
-    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kBefore], gdn_rec_cols_pipe_kernel, CB * RG, 0), "occupancy");
-    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kKeyHead], gdn_rec_kh_kernel, CB * RG, 0), "occupancy");
+    ck(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kBefore], gdn_rec_cols_pipe_kernel, CB * RG, 0), "occupancy");
+    ck(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kKeyHead], gdn_rec_kh_kernel, CB * RG, 0), "occupancy");
     constexpr int kMaxB = 6, kMaxLaunches = 6;
     const int full[kRecCount] = {HV * NCB, HK * NCB};   // the grids as the engine launches them
     auto parts = [&](int v) { return (sms + full[v] - 1) / full[v]; };   // launches per round
@@ -536,15 +560,15 @@ void scale(int64_t T) {
     const size_t st = (size_t) S * HV * S, oc_n = (size_t) T * HV * S;
     float* state[kMaxLaunches];
     float* oc[kMaxLaunches];
-    cudaStream_t stream[kMaxLaunches];
-    cudaEvent_t e0, e1, done[kMaxLaunches];
-    ck(cudaEventCreate(&e0), "event");
-    ck(cudaEventCreate(&e1), "event");
+    hipStream_t stream[kMaxLaunches];
+    hipEvent_t e0, e1, done[kMaxLaunches];
+    ck(hipEventCreate(&e0), "event");
+    ck(hipEventCreate(&e1), "event");
     for (int c = 0; c < kMaxLaunches; ++c) {
         state[c] = dalloc<float>(st);
         oc[c] = dalloc<float>(oc_n);
-        ck(cudaStreamCreateWithFlags(&stream[c], cudaStreamNonBlocking), "stream");
-        ck(cudaEventCreate(&done[c]), "event");
+        ck(hipStreamCreateWithFlags(&stream[c], hipStreamNonBlocking), "stream");
+        ck(hipEventCreateWithFlags(&done[c], hipEventDisableTiming), "event");
     }
     struct Case { int v, b; };
     std::vector<Case> cases;
@@ -552,24 +576,24 @@ void scale(int64_t T) {
         for (int b = 1; b <= std::min(kMaxB, per_sm[v]); ++b)
             if (b * parts(v) <= kMaxLaunches) cases.push_back({v, b});
     auto run = [&](const Case& cs) {
-        for (int c = 0; c < kMaxLaunches; ++c) ck(cudaMemcpy(state[c], in.state0, st * 4, cudaMemcpyDeviceToDevice), "state");
-        ck(cudaDeviceSynchronize(), "sync");
+        for (int c = 0; c < kMaxLaunches; ++c) ck(hipMemcpy(state[c], in.state0, st * 4, hipMemcpyDeviceToDevice), "state");
+        ck(hipDeviceSynchronize(), "sync");
         const int np = parts(cs.v), n = cs.b * np;
-        cudaEventRecord(e0, stream[0]);
+        hipEventRecord(e0, stream[0]);
         for (int c = 0; c < n; ++c) {
             const int k = c % np, grid = sms / np + (k < sms % np ? 1 : 0);   // round c / np, part k
-            if (c > 0) cudaStreamWaitEvent(stream[c], e0, 0);
+            if (c > 0) hipStreamWaitEvent(stream[c], e0, 0);
             if (cs.v == kBefore)
                 gdn_rec_cols_pipe_kernel<<<grid, dim3(CB, RG), 0, stream[c]>>>(state[c], in.h, in.gate, in.beta, oc[c], T);
             else
                 gdn_rec_kh_kernel<<<grid, dim3(CB, RG), 0, stream[c]>>>(state[c], in.h, in.gate, in.beta, oc[c], T);
-            cudaEventRecord(done[c], stream[c]);
+            hipEventRecord(done[c], stream[c]);
         }
-        for (int c = 1; c < n; ++c) cudaStreamWaitEvent(stream[0], done[c], 0);
-        cudaEventRecord(e1, stream[0]);
-        ck(cudaEventSynchronize(e1), "scale");
+        for (int c = 1; c < n; ++c) hipStreamWaitEvent(stream[0], done[c], 0);
+        hipEventRecord(e1, stream[0]);
+        ck(hipEventSynchronize(e1), "scale");
         float ms = 0.0f;
-        cudaEventElapsedTime(&ms, e0, e1);
+        hipEventElapsedTime(&ms, e0, e1);
         return ms;
     };
     const int warm = 2, rounds = 9;
@@ -612,13 +636,13 @@ void scale(int64_t T) {
                         u0 / u1);
     }
     for (int c = 0; c < kMaxLaunches; ++c) {
-        cudaFree(state[c]);
-        cudaFree(oc[c]);
-        cudaStreamDestroy(stream[c]);
-        cudaEventDestroy(done[c]);
+        hipFree(state[c]);
+        hipFree(oc[c]);
+        hipStreamDestroy(stream[c]);
+        hipEventDestroy(done[c]);
     }
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
+    hipEventDestroy(e0);
+    hipEventDestroy(e1);
 }
 
 // The engine's grids on N of this card's SMs.  scale() puts as many blocks on every SM as the busiest SM of a card with
@@ -630,24 +654,22 @@ void scale(int64_t T) {
 // recurrences are the ones above, unchanged; L2, memory and clock stay this card's.
 void fewer_sms(int64_t T) {
     int dev = 0, hold_per_sm = 0, per_sm[kRecCount] = {};
-    ck(cudaGetDevice(&dev), "device");
+    ck(hipGetDevice(&dev), "device");
     const GdnDevCaps& caps = gdn_dev_caps(dev);
     const int sms = caps.sms, optin = caps.optin_smem, smem_sm = caps.smem_per_sm, reserved = caps.reserved_smem;
     for (const void* f : {(const void*) hold_sm, (const void*) land}) {
-        ck(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, optin), "shared memory");
-        ck(cudaFuncSetAttribute(f, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared),
-           "carveout");
+        ck(hipFuncSetAttribute(f, hipFuncAttributeMaxDynamicSharedMemorySize, optin), "shared memory");
     }
     // Loaded now rather than at a first launch: with lazy loading (CUDA 12's default) a kernel's first launch may wait
     // until the device is idle, and so for hold_sm, which waits for release_sms.
-    cudaFuncAttributes fa[kRecCount], fx;
-    ck(cudaFuncGetAttributes(&fa[kBefore], gdn_rec_cols_pipe_kernel), "attributes");
-    ck(cudaFuncGetAttributes(&fa[kKeyHead], gdn_rec_kh_kernel), "attributes");
+    hipFuncAttributes fa[kRecCount], fx;
+    ck(hipFuncGetAttributes(&fa[kBefore], gdn_rec_cols_pipe_kernel), "attributes");
+    ck(hipFuncGetAttributes(&fa[kKeyHead], gdn_rec_kh_kernel), "attributes");
     for (const void* f : {(const void*) hold_sm, (const void*) wait_sitting, (const void*) release_sms, (const void*) land})
-        ck(cudaFuncGetAttributes(&fx, f), "attributes");
-    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hold_per_sm, hold_sm, 1, optin), "occupancy");
-    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kBefore], gdn_rec_cols_pipe_kernel, CB * RG, 0), "occupancy");
-    ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kKeyHead], gdn_rec_kh_kernel, CB * RG, 0), "occupancy");
+        ck(hipFuncGetAttributes(&fx, f), "attributes");
+    ck(hipOccupancyMaxActiveBlocksPerMultiprocessor(&hold_per_sm, hold_sm, 1, optin), "occupancy");
+    ck(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kBefore], gdn_rec_cols_pipe_kernel, CB * RG, 0), "occupancy");
+    ck(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kKeyHead], gdn_rec_kh_kernel, CB * RG, 0), "occupancy");
     const int grid[kRecCount] = {HV * NCB, HK * NCB};   // as the engine launches them
     std::printf("  the engine's grids on N of this card's %d SMs (%lld tokens; the other SMs held by a sleeping kernel, see "
                 "fewer_sms):\n", sms, (long long) T);
@@ -665,7 +687,7 @@ void fewer_sms(int64_t T) {
         while (lo < hi) {
             const int mid = (lo + hi + 1) / 2;
             int nb = 0;
-            ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, land, CB * RG, mid), "occupancy");
+            ck(hipOccupancyMaxActiveBlocksPerMultiprocessor(&nb, land, CB * RG, mid), "occupancy");
             if (nb >= per_sm[v]) lo = mid;
             else hi = mid - 1;
         }
@@ -686,14 +708,14 @@ void fewer_sms(int64_t T) {
     unsigned* flags = dalloc<unsigned>(4);
     unsigned *release = flags, *late = flags + 1, *landed = flags + 2, *apart = flags + 3;
     int* where = dalloc<int>((size_t) sms + grid[kBefore]);   // the holding blocks' SMs, then land()'s
-    ck(cudaMemset(sitting, 0, sizeof(*sitting)), "memset");
-    ck(cudaMemset(flags, 0, 4 * sizeof(unsigned)), "memset");
-    cudaStream_t s_hold, s_run;
-    ck(cudaStreamCreateWithFlags(&s_hold, cudaStreamNonBlocking), "stream");
-    ck(cudaStreamCreateWithFlags(&s_run, cudaStreamNonBlocking), "stream");
-    cudaEvent_t e0, e1;
-    ck(cudaEventCreate(&e0), "event");
-    ck(cudaEventCreate(&e1), "event");
+    ck(hipMemset(sitting, 0, sizeof(*sitting)), "memset");
+    ck(hipMemset(flags, 0, 4 * sizeof(unsigned)), "memset");
+    hipStream_t s_hold, s_run;
+    ck(hipStreamCreateWithFlags(&s_hold, hipStreamNonBlocking), "stream");
+    ck(hipStreamCreateWithFlags(&s_run, hipStreamNonBlocking), "stream");
+    hipEvent_t e0, e1;
+    ck(hipEventCreate(&e0), "event");
+    ck(hipEventCreate(&e1), "event");
     unsigned long long all = 0;   // holding blocks launched so far: sitting counts every one that sat down
     unsigned gen = 0;
     auto hold = [&](int n) {   // all but n SMs, before the next launch on s_run
@@ -701,30 +723,30 @@ void fewer_sms(int64_t T) {
         ++gen;
         all += (unsigned long long) (sms - n);
         hold_sm<<<sms - n, 1, optin, s_hold>>>(sitting, release, gen, where, late);
-        ck(cudaGetLastError(), "hold_sm");
-        const cudaError_t q = cudaStreamQuery(s_hold);   // hands the launch to the GPU now (Windows collects launches)
-        if (q != cudaErrorNotReady) ck(q, "hold_sm");
-        (void) cudaGetLastError();   // not ready is no error
+        ck(hipGetLastError(), "hold_sm");
+        const hipError_t q = hipStreamQuery(s_hold);   // hands the launch to the GPU now (Windows collects launches)
+        if (q != hipErrorNotReady) ck(q, "hold_sm");
+        (void) hipGetLastError();   // not ready is no error
         wait_sitting<<<1, 1, 0, s_run>>>(sitting, all, late);
     };
     auto let_go = [&](int n) {
         if (n < sms) release_sms<<<1, 1, 0, s_run>>>(release, gen);
     };
     auto settle = [&](const char* what) {
-        ck(cudaStreamSynchronize(s_run), what);
-        ck(cudaStreamSynchronize(s_hold), what);
+        ck(hipStreamSynchronize(s_run), what);
+        ck(hipStreamSynchronize(s_hold), what);
     };
     auto count = [&](const unsigned* c) {   // after settle()
         unsigned h = 0;
-        ck(cudaMemcpy(&h, c, sizeof(h), cudaMemcpyDeviceToHost), "count");
+        ck(hipMemcpy(&h, c, sizeof(h), hipMemcpyDeviceToHost), "count");
         return h;
     };
     auto done = [&] {
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        cudaStreamDestroy(s_hold);
-        cudaStreamDestroy(s_run);
-        cudaFree(state); cudaFree(oc); cudaFree(sitting); cudaFree(flags); cudaFree(where);
+        hipEventDestroy(e0);
+        hipEventDestroy(e1);
+        hipStreamDestroy(s_hold);
+        hipStreamDestroy(s_run);
+        hipFree(state); hipFree(oc); hipFree(sitting); hipFree(flags); hipFree(where);
     };
 
     // where the grids land, once per N
@@ -738,10 +760,10 @@ void fewer_sms(int64_t T) {
             for (int attempt = 0; attempt < 2 && !sat; ++attempt) {
                 const unsigned late0 = count(late);
                 apart0 = count(apart);
-                ck(cudaMemsetAsync(landed, 0, sizeof(unsigned), s_run), "memset");
+                ck(hipMemsetAsync(landed, 0, sizeof(unsigned), s_run), "memset");
                 hold(n);
                 land<<<grid[v], dim3(CB, RG), land_smem[v], s_run>>>(where + sms, landed, apart);
-                ck(cudaGetLastError(), "land");
+                ck(hipGetLastError(), "land");
                 let_go(n);
                 settle("land");
                 sat = count(late) == late0;
@@ -753,7 +775,7 @@ void fewer_sms(int64_t T) {
                 return;
             }
             std::vector<int> w((size_t) sms + grid[v]);
-            ck(cudaMemcpy(w.data(), where, w.size() * sizeof(int), cudaMemcpyDeviceToHost), "where");
+            ck(hipMemcpy(w.data(), where, w.size() * sizeof(int), hipMemcpyDeviceToHost), "where");
             std::map<int, int> held, blocks;
             for (int b = 0; b < (n < sms ? sms - n : 0); ++b) ++held[w[b]];
             for (int b = 0; b < grid[v]; ++b) ++blocks[w[sms + b]];
@@ -779,16 +801,16 @@ void fewer_sms(int64_t T) {
     auto run = [&](const Case& cs) {   // ms, or < 0 if the SMs were not held for the whole launch
         const int n = ns[cs.i];
         const unsigned late0 = count(late);
-        ck(cudaMemcpyAsync(state, in.state0, st * 4, cudaMemcpyDeviceToDevice, s_run), "state");
+        ck(hipMemcpyAsync(state, in.state0, st * 4, hipMemcpyDeviceToDevice, s_run), "state");
         hold(n);
-        ck(cudaEventRecord(e0, s_run), "event");
+        ck(hipEventRecord(e0, s_run), "event");
         run_rec(cs.v, state, in, oc, s_run);
-        ck(cudaEventRecord(e1, s_run), "event");
+        ck(hipEventRecord(e1, s_run), "event");
         let_go(n);
         settle("fewer SMs");
         if (count(late) != late0) return -1.0f;
         float ms = 0.0f;
-        ck(cudaEventElapsedTime(&ms, e0, e1), "event");
+        ck(hipEventElapsedTime(&ms, e0, e1), "event");
         return ms;
     };
     const int warm = 2, rounds = 15, max_dropped = 5;
@@ -871,8 +893,8 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--bench-tc") == 0) do_bench_tc = true;
     }
     const GdnDevCaps& caps = gdn_dev_caps(0);
-    if (!caps.valid) ck(cudaErrorNoDevice, "device");
-    std::printf("gdn_rec_parity on %s (sm_%d%d)\n", caps.name, caps.major, caps.minor);
+    if (!caps.valid) ck(hipErrorNoDevice, "device");
+    std::printf("gdn_rec_parity on %s (gfx%d%d, %d CUs)\n", caps.name, caps.major, caps.minor, caps.sms);
     int fails = 0;
     if (do_self) {   // the tensor-core helpers alone (one warp each, any sm_80+ card; the device code below sm_80 traps)
         if (caps.major < 8) { std::printf("--selftest-frag: the tensor-core helpers need sm_80 or newer (skipped)\n"); return 77; }

@@ -1,8 +1,21 @@
-// src/ling32/ling32_layers_part1.cuh - common device helpers (Wave32 DPP reductions) and KDA kernels.
+// src/ling32/ling32_layers_part1.cuh - common device helpers (pure Wave32 DPP reductions, WGP-safe LDS barriers) and KDA kernels.
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
 // Included inside the anonymous namespace of engine/src/ling32/ling32_layers.cu.
 #pragma once
 
 using namespace dev;
+
+#if defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "ling32_layers_part1 requires Wave32 (gfx1101)");
+#endif
+
+// WGP-safe lgkmcnt(0)-only LDS barrier for gfx1101 (avoids llvm/llvm-project#220357 hazard without vmcnt stall).
+__device__ __forceinline__ void l32_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));   // gfx11 simm16: lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf(float x) { return x / (1.0f + expf(-x)); }
@@ -10,38 +23,22 @@ __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float(stat
 
 template <int O>
 __device__ __forceinline__ int warp_shfl_xor_i32(int v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     if constexpr (O == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     } else {
         static_assert(O == 1 || O == 2 || O == 4 || O == 8, "invalid DPP row_xmask");
         return __builtin_amdgcn_mov_dpp(v, 0x160 | O, 0xF, 0xF, false);
     }
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
-#endif
 }
 template <int O>
 __device__ __forceinline__ float warp_shfl_xor_f32(float v) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(warp_shfl_xor_i32<O>(__float_as_int(v)));
-#else
-    return __shfl_xor_sync(0xFFFFFFFFu, v, O);
-#endif
 }
 __device__ __forceinline__ int warp_bcast_i32(int v, int src_lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __builtin_amdgcn_readlane(v, src_lane);
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
-#endif
 }
 __device__ __forceinline__ float warp_bcast_f32(float v, int src_lane) {
-#if defined(__HIP_PLATFORM_AMD__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 32
     return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), src_lane));
-#else
-    return __shfl_sync(0xFFFFFFFFu, v, src_lane);
-#endif
 }
 __device__ __forceinline__ float warp_sum(float v) {
     v += warp_shfl_xor_f32<16>(v);
@@ -86,33 +83,33 @@ __device__ float block_sum(float v, float* sm) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
     v = warp_sum(v);
     if (lane == 0) sm[w] = v;
-    __syncthreads();
+    l32_lds_barrier();
     if (w == 0) {
         float r = lane < nw ? sm[lane] : 0.0f;
         r = warp_sum(r);
         if (lane == 0) sm[32] = r;
     }
-    __syncthreads();
+    l32_lds_barrier();
     return sm[32];
 }
 __device__ float block_max(float v, float* sm) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
     v = warp_max(v);
     if (lane == 0) sm[w] = v;
-    __syncthreads();
+    l32_lds_barrier();
     if (w == 0) {
         float r = lane < nw ? sm[lane] : -FLT_MAX;
         r = warp_max(r);
         if (lane == 0) sm[32] = r;
     }
-    __syncthreads();
+    l32_lds_barrier();
     return sm[32];
 }
 
 // ============================================================================================ KDA
 // conv(4 taps, the current token on the LAST tap) + SiLU for q, k, v; headwise L2 norm of q and k (x * rsqrt(sum x^2 + 1e-6)), q also * hd^-0.5.
 // grid (N, H), block hd.  hist [3][C][3] holds the previous 3 raw projection values (oldest first) of q, k, v.
-__global__ void __launch_bounds__(128) kda_prep_kernel(const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw, const float* __restrict__ vw,
+__global__ void __launch_bounds__(128, 4) kda_prep_kernel(const float* __restrict__ proj, int ps, const float* __restrict__ qw, const float* __restrict__ kw, const float* __restrict__ vw,
                                 const float* __restrict__ hist, float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ vc, int H, int hd) {
     const int t = blockIdx.x, h = blockIdx.y, C = H * hd, c = h * hd + threadIdx.x;
     __shared__ float sm[40];
@@ -137,7 +134,7 @@ __global__ void __launch_bounds__(128) kda_prep_kernel(const float* __restrict__
 }
 
 // new history = the last 3 raw values of the sequence [old hist, batch]; each thread owns its own (which, channel) entries
-__global__ void __launch_bounds__(128) kda_hist_kernel(const float* __restrict__ proj, int ps, float* __restrict__ hist, int N, int C, float* __restrict__ ext, int ext_len) {
+__global__ void __launch_bounds__(128, 4) kda_hist_kernel(const float* __restrict__ proj, int ps, float* __restrict__ hist, int N, int C, float* __restrict__ ext, int ext_len) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, which = blockIdx.y;
     if (c >= C) return;
     float* hp = hist + (static_cast<size_t>(which) * C + c) * 3;
@@ -203,7 +200,7 @@ __global__ void __launch_bounds__(HD) kda_step_fused_kernel(float* __restrict__ 
         sq[v] = y[0] * (1.0f / sqrtf(qs + 1e-6f)) * rsqrtf(static_cast<float>(HD));
         sk[v] = y[1] * (1.0f / sqrtf(ks + 1e-6f));
         sg[v] = expf(lower_bound * sigmoidf(a_exp * (proj[static_cast<size_t>(t) * ps + 3 * C + c] + dt_bias[c])));
-        __syncthreads();
+        l32_lds_barrier();
         const float beta = sigmoidf(bw ? sbeta : beta_raw[static_cast<size_t>(t) * H + h]);
         const float vt = y[2];
         float pred = 0.0f;
@@ -265,7 +262,7 @@ __global__ void __launch_bounds__(HD) kda_step_kernel(float* __restrict__ S, con
         sk[v] = kn[static_cast<size_t>(t) * C + h * HD + v];
         sq[v] = qn[static_cast<size_t>(t) * C + h * HD + v];
         sg[v] = expf(lower_bound * sigmoidf(a_exp * (f_raw[static_cast<size_t>(t) * fs + h * HD + v] + dt_bias[h * HD + v])));
-        __syncthreads();
+        l32_lds_barrier();
         const float beta = sigmoidf(beta_raw[static_cast<size_t>(t) * H + h]);
         const float vt = vc[static_cast<size_t>(t) * C + h * HD + v];
         float pred = 0.0f;
@@ -341,7 +338,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
             }
         }
         if (v < c) b_s[v] = sigmoidf(beta_raw[static_cast<size_t>(s0 + v) * H + h]);
-        __syncthreads();
+        l32_lds_barrier();
         for (int p = v; p < c * c; p += HD) {
             const int t = p / c, i = p % c;
             if (i > t) continue;
@@ -354,7 +351,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
             A_s[t * CH + i] = (i < t) ? a : 0.0f;
             Aq_s[t * CH + i] = aq;
         }
-        __syncthreads();
+        l32_lds_barrier();
         {
             const float Gl = G_s[(c - 1) * LD + v];
             eGl[v] = expf(Gl);
@@ -365,7 +362,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
                 k_s[t * LD + v] = kv * expf(Gl - G_s[t * LD + v]);  // k e^(G_last - G_i), for the state update
             }
         }
-        __syncthreads();
+        l32_lds_barrier();
         float U[CH];
 #pragma unroll
         for (int t = 0; t < CH; ++t) {
@@ -403,7 +400,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_kernel(float* __restrict__ S, co
                 if (i < c) acc += k_s[i * LD + d] * U[i];
             s[d] = acc;
         }
-        if (s0 + CH < N) __syncthreads();
+        if (s0 + CH < N) l32_lds_barrier();
     }
 #pragma unroll
     for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
@@ -445,7 +442,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_pre_kernel(const float* __restri
         }
     }
     if (v < c) b_s[v] = sigmoidf(beta_raw[static_cast<size_t>(s0 + v) * H + h]);
-    __syncthreads();
+    l32_lds_barrier();
     for (int p = v; p < c * c; p += HD) {
         const int t = p / c, i = p % c;
         if (i > t) continue;
@@ -458,7 +455,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_pre_kernel(const float* __restri
         A_s[t * CH + i] = (i < t) ? a : 0.0f;
         Aq_s[t * CH + i] = aq;
     }
-    __syncthreads();
+    l32_lds_barrier();
     {
         const float Gl = G_s[(c - 1) * LD + v];
         eGl[v] = expf(Gl);
@@ -469,7 +466,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_pre_kernel(const float* __restri
             k_s[t * LD + v] = kv * expf(Gl - G_s[t * LD + v]);
         }
     }
-    __syncthreads();
+    l32_lds_barrier();
     float* dst = scr + (static_cast<size_t>(ci) * H + h) * kda_chunk_scr_floats<HD, CH>();
     for (int t = 0; t < c; ++t) {
         dst[t * HD + v] = kE_s[t * LD + v];
@@ -524,7 +521,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
         const float* sB = sA + 2 * CH * CH;
         if (v < c) b_s[v] = sB[v];
         eGl[v] = sB[CH + v];
-        __syncthreads();
+        l32_lds_barrier();
         // U: the products k e^G . S of all rows are independent chains (each in the order d = 0 .. HD - 1): interleaved, then the short recurrence over the rows
         float U[CH];
         {
@@ -571,13 +568,13 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                 }
             }
         }
-        __syncthreads();
+        l32_lds_barrier();
         for (int t = w; t < c; t += NW) {   // the cross-warp sum of block_sum, per row
             float r = lane < NW ? parts[t * NW + lane] : 0.0f;
             r = warp_sum(r);
             if (lane == 0) ssv[t] = r;
         }
-        __syncthreads();
+        l32_lds_barrier();
 #pragma unroll
         for (int t = 0; t < CH; ++t)
             if (t < c) {
@@ -593,7 +590,7 @@ __global__ void __launch_bounds__(HD) kda_chunk_seq_kernel(float* __restrict__ S
                 if (i < c) acc += k_s[i * LD + d] * U[i];
             s[d] = acc;
         }
-        if (s0 + CH < N) __syncthreads();
+        if (s0 + CH < N) l32_lds_barrier();
     }
 #pragma unroll
     for (int d = 0; d < HD; ++d) Sh[static_cast<size_t>(d) * HD + v] = s[d];
@@ -658,7 +655,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
             if (v < c) b_s[v] = sB[v];
             eGl[v] = sB[CH + v];
         }
-        __syncthreads();
+        l32_lds_barrier();
         float O[CH];
         float U[CH];
         if (hf == 0) {   // d = 0 .. HD / 2 - 1, from zero
@@ -691,7 +688,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
 #pragma unroll
             for (int t = 0; t < CH; ++t) { pacc[t * HD + v] = accd[t]; pO[t * HD + v] = O[t]; }
         }
-        __syncthreads();
+        l32_lds_barrier();
         if (hf == 1) {   // d = HD / 2 .. HD - 1, continuing the partial sums
             float accd[CH];
 #pragma unroll
@@ -744,13 +741,13 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                 }
             }
         }
-        __syncthreads();
+        l32_lds_barrier();
         for (int t = wid; t < c; t += 2 * NW) {   // the cross-warp sum of block_sum, per row
             float r = lane < NW ? parts[t * NW + lane] : 0.0f;
             r = warp_sum(r);
             if (lane == 0) ssv[t] = r;
         }
-        __syncthreads();
+        l32_lds_barrier();
         if (hf == 1) {
 #pragma unroll
             for (int t = 0; t < CH; ++t)
@@ -788,7 +785,7 @@ __global__ void __launch_bounds__(2 * HD) kda_chunk_seq2_kernel(float* __restric
                 asm volatile("" ::: "memory");
             }
         }
-        if (s0 + CH < N) __syncthreads();
+        if (s0 + CH < N) l32_lds_barrier();
     }
 #pragma unroll
     for (int j = 0; j < HH; ++j) Sh[static_cast<size_t>(hf * HH + j) * HD + v] = s[j];

@@ -10,7 +10,7 @@ namespace strata::kernels {
 // ============================================================================
 namespace {
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_gather_rows_kernel(
     const float* __restrict__ src,
     const int32_t* __restrict__ idx,
@@ -24,7 +24,7 @@ mix_gather_rows_kernel(
         reinterpret_cast<const float4*>(src + static_cast<size_t>(row_in) * (dim4 << 2))[d4];
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_scatter_add_weighted_kernel(
     const float* __restrict__ src,
     const int32_t* __restrict__ tok_idx,
@@ -80,7 +80,7 @@ __device__ __forceinline__ uint32_t f32x2_to_f16x2(float a, float b) {
 }
 
 template <int B, bool GROUP_BF16_SCALE>
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(32, 8)
 mix_mad1_dequant_to_f16_kernel(
     const uint8_t* __restrict__ codes,
     const void* __restrict__ scale_ptr,
@@ -138,7 +138,7 @@ mix_mad1_dequant_to_f16_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_f32_to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n4) {
     const int base = (static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x)) * 4;
     if (base + 3 < n4) {
@@ -172,7 +172,7 @@ __device__ __forceinline__ mix_h16 mix_wmma_ld16(const uint16_t* p) {
     return __builtin_bit_cast(mix_h16, ab);
 }
 
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_f16_wmma_gemm_kernel(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ W,
@@ -184,6 +184,7 @@ mix_f16_wmma_gemm_kernel(
     constexpr int STRIDE = BK + PAD;  // 40 halfs = 80 bytes (16-byte aligned, bank-conflict-free)
     __shared__ __align__(16) uint16_t sX[BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+    static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA tile LDS exceeds gfx1101 64 KiB/CU");
 
     const int m0 = static_cast<int>(blockIdx.y) * BM;
     const int n0 = static_cast<int>(blockIdx.x) * BN;
@@ -225,7 +226,7 @@ mix_f16_wmma_gemm_kernel(
         *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
             (gn1 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
 
-        __syncthreads();
+        mix_lds_barrier();
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #pragma unroll
@@ -244,7 +245,7 @@ mix_f16_wmma_gemm_kernel(
             acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
         }
 #endif
-        if (k0 + BK < K) __syncthreads();
+        if (k0 + BK < K) mix_lds_barrier();
     }
 
 #pragma unroll
@@ -278,6 +279,7 @@ mix_f16_wmma_gemm_128x128_kernel(
     constexpr int STRIDE = BK + PAD;  // 40 halfs = 80 bytes
     __shared__ __align__(16) uint16_t sX[BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+    static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA tile LDS exceeds gfx1101 64 KiB/CU");
 
     const int m0 = static_cast<int>(blockIdx.y) * BM;
     const int n0 = static_cast<int>(blockIdx.x) * BN;
@@ -319,7 +321,7 @@ mix_f16_wmma_gemm_128x128_kernel(
         *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
             (gn1 < N) ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + k0 + ld_col) : make_uint4(0, 0, 0, 0);
 
-        __syncthreads();
+        mix_lds_barrier();
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #pragma unroll
@@ -341,7 +343,7 @@ mix_f16_wmma_gemm_128x128_kernel(
             acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
         }
 #endif
-        if (k0 + BK < K) __syncthreads();
+        if (k0 + BK < K) mix_lds_barrier();
     }
 
 #pragma unroll
@@ -377,6 +379,7 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
     constexpr int STRIDE = BK + PAD;
     __shared__ __align__(16) uint16_t sX[BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+    static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA tile LDS exceeds gfx1101 64 KiB/CU");
 
     // L2-aware 2D tile swizzle (GROUP_M = 8): keeps W's 128xK strip hot in gfx1101's 4 MiB L2 across 8 M-tiles
     const int num_pid_n = static_cast<int>(gridDim.x);
@@ -430,7 +433,7 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
         vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) =
         vn1 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn1) * K + ld_col) : make_uint4(0, 0, 0, 0);
-    __syncthreads();
+    mix_lds_barrier();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         const int kn = k0 + BK;
@@ -464,12 +467,12 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
         }
 #endif
         if (kn < K) {
-            __syncthreads();
+            mix_lds_barrier();
             *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) = nx0;
             *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) = nx1;
             *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) = nw0;
             *reinterpret_cast<uint4*>(&sW[ld_row1][ld_col]) = nw1;
-            __syncthreads();
+            mix_lds_barrier();
         }
     }
 
@@ -493,7 +496,7 @@ mix_f16_wmma_gemm_128x128_v2_kernel(
 
 // JartX/vllm WMMA v4 64x32 tile (128 threads = 4 Wave32s, 7.5 KiB LDS = up to 4-5 WG/CU, register-prefetched next K-tile).
 // Eliminates 60-CU underfill & Tail Effect on small-N / small-M dense prefill shapes (hc_down, router, sh_gate/up, attn.k/v, 192K M=256).
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 4)
 mix_f16_wmma_gemm_64x32_v2_kernel(
     const uint16_t* __restrict__ X,
     const uint16_t* __restrict__ W,
@@ -505,6 +508,7 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
     constexpr int STRIDE = BK + PAD;
     __shared__ __align__(16) uint16_t sX[BM][STRIDE];
     __shared__ __align__(16) uint16_t sW[BN][STRIDE];
+    static_assert(sizeof(sX) + sizeof(sW) <= 65536u, "WMMA tile LDS exceeds gfx1101 64 KiB/CU");
 
     const int m0 = static_cast<int>(blockIdx.y) * BM;
     const int n0 = static_cast<int>(blockIdx.x) * BN;
@@ -536,7 +540,7 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
         vm1 ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(gm1) * K + ld_col) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) =
         vn0 ? *reinterpret_cast<const uint4*>(W + static_cast<size_t>(gn0) * K + ld_col) : make_uint4(0, 0, 0, 0);
-    __syncthreads();
+    mix_lds_barrier();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         const int kn = k0 + BK;
@@ -559,11 +563,11 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
         }
 #endif
         if (kn < K) {
-            __syncthreads();
+            mix_lds_barrier();
             *reinterpret_cast<uint4*>(&sX[ld_row0][ld_col]) = nx0;
             *reinterpret_cast<uint4*>(&sX[ld_row1][ld_col]) = nx1;
             *reinterpret_cast<uint4*>(&sW[ld_row0][ld_col]) = nw0;
-            __syncthreads();
+            mix_lds_barrier();
         }
     }
 
@@ -582,7 +586,7 @@ mix_f16_wmma_gemm_64x32_v2_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_hc_norm_f32_f16_kernel(
     const float* __restrict__ h,
     const float* __restrict__ w,
@@ -604,18 +608,24 @@ mix_hc_norm_f32_f16_kernel(
     if (D == 2048) {
         const float4 v0 = h4[tid];
         const float4 v1 = h4[tid + 256];
-        float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
-                 + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+        float ss = v0.x * v0.x;
+        ss = fmaf(v0.y, v0.y, ss);
+        ss = fmaf(v0.z, v0.z, ss);
+        ss = fmaf(v0.w, v0.w, ss);
+        ss = fmaf(v1.x, v1.x, ss);
+        ss = fmaf(v1.y, v1.y, ss);
+        ss = fmaf(v1.z, v1.z, ss);
+        ss = fmaf(v1.w, v1.w, ss);
         ss = wave32_sum_dpp(ss);
         if (lane == 0) sh[warp] = ss;
-        __syncthreads();
+        mix_lds_barrier();
         if (warp == 0) {
             float ws = (lane < 8) ? sh[lane] : 0.0f;
             ws = wave32_sum_dpp(ws);
             if (lane == 0) sh[0] = ws;
         }
-        __syncthreads();
-        const float r = rsqrtf(sh[0] / 2048.0f + eps);
+        mix_lds_barrier();
+        const float r = rsqrtf(fmaf(sh[0], 1.0f / 2048.0f, eps));
         const float4 w0 = w4[tid];
         const float4 w1 = w4[tid + 256];
         const float4 o0 = make_float4(v0.x * r * (1.0f + w0.x), v0.y * r * (1.0f + w0.y),
@@ -633,17 +643,20 @@ mix_hc_norm_f32_f16_kernel(
     float ss = 0.0f;
     for (int i = tid; i < d4; i += 256) {
         const float4 v = h4[i];
-        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        ss = fmaf(v.x, v.x, ss);
+        ss = fmaf(v.y, v.y, ss);
+        ss = fmaf(v.z, v.z, ss);
+        ss = fmaf(v.w, v.w, ss);
     }
     ss = wave32_sum_dpp(ss);
     if (lane == 0) sh[warp] = ss;
-    __syncthreads();
+    mix_lds_barrier();
     if (warp == 0) {
         float ws = (lane < 8) ? sh[lane] : 0.0f;
         ws = wave32_sum_dpp(ws);
         if (lane == 0) sh[0] = ws;
     }
-    __syncthreads();
+    mix_lds_barrier();
     const float r = rsqrtf(sh[0] / static_cast<float>(D) + eps);
     for (int i = tid; i < d4; i += 256) {
         const float4 v = h4[i];
@@ -655,7 +668,7 @@ mix_hc_norm_f32_f16_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_hc_down_act_f16_kernel(
     const float* __restrict__ t,
     uint16_t* __restrict__ t_f16,
@@ -672,7 +685,7 @@ mix_hc_down_act_f16_kernel(
 }
 
 // Zero-atomic token-centric prefill MoE combine + shared MLP + HC inject (float4 vectorized, 0 spills, exact parity).
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_pf_moe_combine_hc_inject_kernel(
     float* __restrict__ h,
     const float* __restrict__ dn_out,
@@ -723,7 +736,7 @@ mix_pf_moe_combine_hc_inject_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 4)
 mix_bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int n4) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n4) return;

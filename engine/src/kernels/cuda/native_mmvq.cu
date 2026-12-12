@@ -5,23 +5,10 @@
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// RX 7800 XT (gfx1101, Wave32, ROCm 10.2 / HIP) EXCLUSIVE:
+//   - Dead CUDA sm_75 Turing q2_0_warp_rows_kernel, q8_1_il.cuh, and gfx906 Wave64 guards stripped.
+//   - Direct __builtin_amdgcn_sudot4 + fmaf + tuned __launch_bounds__(128, 4) in q8_wave32_kernel.
+//   - Preserves all public signatures and dynamic env toggles (STRATA_Q8_WAVE, STRATA_DENSE_I8_TC_MIN_T, etc.).
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -29,15 +16,8 @@
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
-#include "strata/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
-#if !defined(__HIPCC__)
-#include "q8_1_il.cuh"
-#endif
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -149,73 +129,6 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
     native_q5_k_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-namespace {
-// Turing: Q2_0 one to four columns with one warp per RPW rows.  The exact layout gives each row four warps, a chunk of
-// a 64-weight block per thread and a cross-warp reduction; at the engine's 2560 inputs (40 blocks a row) 48 of the 128
-// threads have no chunk and the reduction is most of the time (QSA attn_q 2560x12288 at 3 columns: 80 us, 110 GB/s on
-// an RTX 2080 Ti).  Here lane l runs the chunks of the exact kernel's threads l, 32+l, 64+l and 96+l in their loop
-// order, adds the four sums as warp 0 adds the other warps' partials, then the same warp_sum: every output is bit for
-// bit native_q2_0_mmvq_kernel's (one column) and launch_multi's exact layout (two to four).  80 -> 31 us at three
-// columns, 37 -> 25 us at one.  STRATA_Q2_WARP=0 keeps the old kernels; =1 takes this one on any CUDA card.
-constexpr int kQ20WarpRows = 4;
-template <int NCOLS>
-__global__ void __launch_bounds__(WARPS * WARP) q2_0_warp_rows_kernel(const Q20Block* __restrict__ w,
-                                                                      const Q81Block* __restrict__ x,
-                                                                      float* __restrict__ y, int n_in, int n_out) {
-    using F = Q20Traits;
-    constexpr int RPW = kQ20WarpRows;
-    static_assert(F::T == 2 && F::BPI == WARPS * WARP / 2, "the lanes play the exact layout's threads");
-    const int lane = int(threadIdx.x) & (WARP - 1);
-    const int row0 = (int(blockIdx.x) * WARPS + int(threadIdx.x) / WARP) * RPW;
-    if (row0 >= n_out) return;
-    const int bpr = n_in / F::DIV, x_stride = n_in / Q8K;
-    float acc[NCOLS][RPW];
-#pragma unroll
-    for (int v = 0; v < WARPS; ++v) {   // the exact kernel's thread WARP * v + lane
-        const int tid = WARP * v + lane;
-        const int kqs = F::kqs(tid);
-        float tmp[NCOLS][RPW] = {};
-        for (int kbx = tid / F::T; kbx < bpr; kbx += F::BPI) {
-            const int kby = kbx * F::KBY;
-#pragma unroll
-            for (int i = 0; i < RPW; ++i) {
-                if (row0 + i < n_out) {
-                    const F::W wv = F::load(w + std::size_t(row0 + i) * bpr + kbx, kqs);
-#pragma unroll
-                    for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
-                }
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < NCOLS; ++j)
-#pragma unroll
-            for (int i = 0; i < RPW; ++i) acc[j][i] = v == 0 ? tmp[j][i] : acc[j][i] + tmp[j][i];
-    }
-#pragma unroll
-    for (int j = 0; j < NCOLS; ++j)
-#pragma unroll
-        for (int i = 0; i < RPW; ++i) {
-            const float sum = warp_sum(acc[j][i]);
-            if (lane == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = sum;
-        }
-}
-bool q2_0_warp_rows_on() {
-    static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
-    if (env >= 0) return env == 1;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (on[dev] == 0) {
-        int maj = 0, mnr = 0;
-        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
-    }
-    return on[dev] > 0;
-}
-}  // namespace
-
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
@@ -225,24 +138,6 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     STRATA_WAVE_MMVQ(Q20Traits)
-#if !defined(__HIPCC__)
-    // one column always (bitwise the single-column kernel); two to four only where the exact layout is the one in use
-    if (ncols <= 4 && (ncols == 1 || g_multi_exact) && q2_0_warp_rows_on()) {
-        const auto* w = static_cast<const Q20Block*>(weights);
-        const auto* x = static_cast<const Q81Block*>(x_q8_1);
-        const auto s = static_cast<cudaStream_t>(stream);
-        const int warps = (n_out + kQ20WarpRows - 1) / kQ20WarpRows;
-        const unsigned blocks = unsigned((warps + WARPS - 1) / WARPS);
-        switch (ncols) {
-            case 1: q2_0_warp_rows_kernel<1><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 2: q2_0_warp_rows_kernel<2><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 3: q2_0_warp_rows_kernel<3><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
-            default: q2_0_warp_rows_kernel<4><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
-        }
-        launch_check();
-        return;
-    }
-#endif
     if (ncols > 1) {
         launch_multi<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -495,16 +390,16 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     return true;
 }
 
-// STRATA_Q8_WAVE=1 (opt-in, default OFF): dense Q8_0 GEMV of 1..4 columns as one wave32 per R rows (ported from upstream PR #8122 for gfx1101).
+// STRATA_Q8_WAVE=1 (opt-in, default OFF): dense Q8_0 GEMV of 1..4 columns as one Wave32 per R rows (RX 7800 XT gfx1101).
 namespace {
 template <int BPR, int NC, int R>
-__launch_bounds__(128)
+__launch_bounds__(128, 4)
 __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
     constexpr int NIT = (BPR + 31) / 32;
     const int lane = int(threadIdx.x) & 31;
     const int row0 = (int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5)) * R;
     if (row0 >= n_out) return;
-    const int kqs = 2 * (lane % 4);
+    const int kqs = 2 * (lane & 3);
     int v[R][4][NIT][2];
     float d[R][4][NIT];
 #pragma unroll
@@ -513,12 +408,12 @@ __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block*
         for (int vw = 0; vw < 4; ++vw)
 #pragma unroll
             for (int it = 0; it < NIT; ++it) {
-                const int kbx = 8 * vw + lane / 4 + 32 * it;
+                const int kbx = 8 * vw + (lane >> 2) + 32 * it;
                 if (kbx < BPR && row0 + i < n_out) {
                     const Q80Block* b = w + std::size_t(row0 + i) * BPR + kbx;
                     v[i][vw][it][0] = load_int_b2(b->qs, kqs);
                     v[i][vw][it][1] = load_int_b2(b->qs, kqs + 1);
-                    d[i][vw][it] = b->d;
+                    d[i][vw][it] = __half2float(b->d);
                 }
             }
     float out[NC][R];
@@ -532,14 +427,14 @@ __global__ void q8_wave32_kernel(const Q80Block* __restrict__ w, const Q81Block*
                 float t = 0.0f;
 #pragma unroll
                 for (int it = 0; it < NIT; ++it) {
-                    const int kbx = 8 * vw + lane / 4 + 32 * it;
+                    const int kbx = 8 * vw + (lane >> 2) + 32 * it;
                     if (kbx < BPR) {
                         const Q81Block* xb = x + std::size_t(j) * BPR + kbx;
-                        int sumi = 0;
-                        sumi = STRATA_DP4A(v[i][vw][it][0], reinterpret_cast<const int*>(xb->qs)[kqs], sumi);
-                        sumi = STRATA_DP4A(v[i][vw][it][1], reinterpret_cast<const int*>(xb->qs)[kqs + 1], sumi);
+                        const int* xq = reinterpret_cast<const int*>(xb->qs) + kqs;
+                        int sumi = __builtin_amdgcn_sudot4(true, v[i][vw][it][0], true, xq[0], 0, false);
+                        sumi = __builtin_amdgcn_sudot4(true, v[i][vw][it][1], true, xq[1], sumi, false);
                         const float d1 = __low2float(xb->ds);
-                        t += d[i][vw][it] * d1 * float(sumi);
+                        t = fmaf(d[i][vw][it] * d1, float(sumi), t);
                     }
                 }
                 s = vw == 0 ? t : s + t;
@@ -575,10 +470,6 @@ bool q8_wave_on() {
     return on;
 }
 bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-#if defined(STRATA_HIP_GFX906)
-    (void) weights; (void) x_q8_1; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
-    return false;  // Wave32-only kernel; decline on Wave64 builds
-#else
     if (ncols < 1 || ncols > 4 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 || !weights || !x_q8_1 || !y) return false;
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -593,7 +484,6 @@ bool native_q8_0_wave_mmvq(const void* weights, const void* x_q8_1, float* y, in
     }
     launch_check();
     return true;
-#endif
 }
 bool q8_wave_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     return q8_wave_on() && n_out <= 65536 && native_q8_0_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -678,9 +568,6 @@ static int dense_i8_tc_min_t() {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
-    // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
-    // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
-    // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
     if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 16 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
@@ -690,8 +577,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
-    // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
-    // window of up to 16 rows in a wide build, nor of up to 8 in a narrow one: a guard for a caller that asks for more.)
+    // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.
     if (ncols > MAX_NCOLS) {
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += MAX_NCOLS) {

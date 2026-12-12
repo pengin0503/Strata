@@ -12,12 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 
-// AMD only (kda_chunk_seq2_kernel): an empty asm that takes and returns the values, so the instructions that use them cannot be scheduled ahead of it
-#if defined(STRATA_USE_HIP)
+// RX 7800 XT (gfx1101, 60 CUs, Wave32, ROCm 10.2 / HIP) EXCLUSIVE.
+// Dependency barrier for kda_chunk_seq2_kernel: prevents VGPR-spilling load hoisting across unrolled steps.
 #define L32_DEP_BARRIER(a, b, c, d, e) asm volatile("" : "+v"(a), "+v"(b), "+v"(c), "+v"(d), "+v"(e))
-#else
-#define L32_DEP_BARRIER(a, b, c, d, e) ((void)0)
-#endif
 
 namespace strata::ling32::gpu {
 namespace {
@@ -56,9 +53,9 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
     int cur = -1;
     for (;;) {
         if (tid == 0) s_unit = atomicAdd(&ctr[0], 1);
-        __syncthreads();
+        l32_lds_barrier();
         const int u = s_unit;
-        __syncthreads();
+        l32_lds_barrier();
         if (u >= n1 + n2) break;
         if (u < n1) {   // gate/up rows of expert slot p
             const int p = u / u1, rbase = ((u % u1) * 6 + warp) * R;
@@ -94,14 +91,10 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
             if (!slab) continue;
             if (cur != p) {   // the activation vector of this expert: wait for its gate/up rows, then the arithmetic of moe_act_kernel
                 if (tid == 0) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 || defined(STRATA_USE_HIP)
-                    while (ld_volatile_int(&ctr[2 + p]) < u1) __nanosleep(64);
-#else
-                    while (ld_volatile_int(&ctr[2 + p]) < u1) {}   // __nanosleep is sm_70+ (Pascal: plain spin on the volatile counter)
-#endif
+                    while (ld_volatile_int(&ctr[2 + p]) < u1) __builtin_amdgcn_s_sleep(1);
                     __threadfence();
                 }
-                __syncthreads();
+                l32_lds_barrier();
                 const __half* sxd = reinterpret_cast<const __half*>(slab);
                 const float* g = gu + static_cast<size_t>(p) * rows1;
                 float vv[4];
@@ -112,7 +105,7 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
                 }
                 fwht128_warp(vv, lane);
                 *reinterpret_cast<float4*>(act_s + warp * 128 + lane * 4) = make_float4(vv[0], vv[1], vv[2], vv[3]);
-                __syncthreads();
+                l32_lds_barrier();
                 cur = p;
             }
             for (int r = 0; r < R; ++r) {
@@ -148,7 +141,7 @@ __global__ void __launch_bounds__(192) moe_experts_fused_kernel(const uint8_t* _
 }
 
 template <bool DN, bool Q8>
-__global__ void __launch_bounds__(128) moe_gemv_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx,
+__global__ void __launch_bounds__(128, 4) moe_gemv_kernel(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx,
                                                        int top_k, int E, int rows, int K, const void* __restrict__ act, float* __restrict__ out,
                                                        const uint8_t* const* __restrict__ slab_ptrs) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -199,7 +192,7 @@ __global__ void __launch_bounds__(512) moe_act_kernel(const uint8_t* __restrict_
 
 // out[t][r] = swiglu(W_gate[r] . x[t], W_up[r] . x[t]): one pass over both S8_K matrices (shared experts, dense MLP), float activations, up to 16 tokens
 template <int NT>
-__global__ void __launch_bounds__(128) gemv2_swiglu_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, int rows, int K, const float* __restrict__ act, int N, float lim, int post_silu,
+__global__ void __launch_bounds__(128, 4) gemv2_swiglu_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu, int rows, int K, const float* __restrict__ act, int N, float lim, int post_silu,
                                                            float* __restrict__ out, int out_stride) {
     const int row = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
@@ -223,7 +216,7 @@ __global__ void __launch_bounds__(128) gemv2_swiglu_kernel(const uint8_t* __rest
 
 // moe_combine + the NEXT layer's input rmsnorm in one kernel: the combine writes x, and the block that owns the token row keeps its 10 values per thread in registers and normalises them with the
 // code of rmsnorm_kernel (256 threads, same reduction order), so x and h are bit-identical to moe_combine_kernel -> rmsnorm_kernel.
-__global__ void __launch_bounds__(256) moe_combine_norm_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D, const float* __restrict__ ysh,
+__global__ void __launch_bounds__(256, 2) moe_combine_norm_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D, const float* __restrict__ ysh,
                                                                const float* __restrict__ gamma, float eps, float* __restrict__ hout) {
     const int t = blockIdx.x;
     float xv[16];
@@ -241,19 +234,19 @@ __global__ void __launch_bounds__(256) moe_combine_norm_kernel(float* __restrict
     __shared__ float part[32];
     ss = warp_sum(ss);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
-    __syncthreads();
+    l32_lds_barrier();
     if (threadIdx.x < 32) {
         float v = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
         v = warp_sum(v);
         if (threadIdx.x == 0) part[0] = v;
     }
-    __syncthreads();
+    l32_lds_barrier();
     const float r = 1.0f / sqrtf(part[0] / static_cast<float>(D) + eps);
     n = 0;
     for (int d = threadIdx.x; d < D; d += 256, ++n) hout[static_cast<size_t>(t) * D + d] = xv[n] * r * gamma[d];
 }
 
-__global__ void __launch_bounds__(256) moe_combine_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D, const float* __restrict__ ysh) {
+__global__ void __launch_bounds__(256, 4) moe_combine_kernel(float* __restrict__ x, const float* __restrict__ ye, const float* __restrict__ w, int top_k, int D, const float* __restrict__ ysh) {
     const int t = blockIdx.x;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float s = 0.0f;
@@ -263,7 +256,7 @@ __global__ void __launch_bounds__(256) moe_combine_kernel(float* __restrict__ x,
     }
 }
 
-__global__ void __launch_bounds__(256) argmax_kernel(const float* __restrict__ logits, int V, int* __restrict__ out) {
+__global__ void __launch_bounds__(256, 4) argmax_kernel(const float* __restrict__ logits, int V, int* __restrict__ out) {
     const float* r = logits + static_cast<size_t>(blockIdx.x) * V;
     float bv = -FLT_MAX;
     int bi = 0;
@@ -273,7 +266,7 @@ __global__ void __launch_bounds__(256) argmax_kernel(const float* __restrict__ l
     __shared__ int si[32];
     warp_argmax(bv, bi);
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
-    __syncthreads();
+    l32_lds_barrier();
     if (threadIdx.x == 0) {
         float b = sv[0];
         int i = si[0];
@@ -306,11 +299,7 @@ int g_kda_chunk_force = 0;
 static bool kda_seq2_on() {
     static const int v = [] {
         if (const char* e = std::getenv("STRATA_L32_KDA_SEQ2")) return std::atoi(e) != 0 ? 1 : 0;
-#if defined(STRATA_USE_HIP)
         return 1;
-#else
-        return 0;
-#endif
     }();
     return v != 0;
 }
@@ -385,7 +374,7 @@ void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, 
                                                     fmt == LatentFmt::F32 ? emul_pe : 0, rope_f32 ? 1 : 0, d_mpos, d_rdelta);
 }
 
-__global__ void __launch_bounds__(256) embed_override_kernel(float* __restrict__ x, const float* __restrict__ emb, const uint8_t* __restrict__ flag, int D) {
+__global__ void __launch_bounds__(256, 4) embed_override_kernel(float* __restrict__ x, const float* __restrict__ emb, const uint8_t* __restrict__ flag, int D) {
     const int t = blockIdx.x;
     if (!flag[t]) return;
     for (int i = threadIdx.x; i < D; i += blockDim.x) x[static_cast<size_t>(t) * D + i] = emb[static_cast<size_t>(t) * D + i];
@@ -470,11 +459,7 @@ int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
 static int alflb_look_default() {
     const char* e = std::getenv("STRATA_L32_ALFLB_LOOKAHEAD");
     if (e && e[0]) return std::atoi(e) != 0;
-#if defined(STRATA_USE_HIP)
     return 1;
-#else
-    return 0;
-#endif
 }
 int g_alflb_look = alflb_look_default();
 
@@ -494,7 +479,7 @@ void alflb_route(const float* logits, const float* add_bias, const float* sel_bi
 // Dynamic expert skip (opt-in measurement, STRATA_L32_SKIP_TAU; NOT exact): per token, a routed expert whose share of the token's routing weight is below tau is dropped (the top expert is always kept):
 // its slot gets the token's top expert id with weight 0 (the id is resident for the layer anyway, so the tier store fetches nothing for it, and the kernels add an exact zero), and the weights of the kept
 // experts are scaled so that the sum of the token's routing weights stays the same.
-__global__ void __launch_bounds__(32) prune_experts_kernel(int* ridx, float* rw, int N, int top_k, float tau) {
+__global__ void __launch_bounds__(32, 8) prune_experts_kernel(int* ridx, float* rw, int N, int top_k, float tau) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= N) return;
     int* ix = ridx + static_cast<size_t>(t) * top_k;
@@ -542,10 +527,10 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     static std::atomic<int> sms[64];
     int dev = 0;
     cudaGetDevice(&dev);
-    int n = sms[dev & 63].load();
+    int n = sms[dev & 63].load(std::memory_order_relaxed);
     if (n == 0) {
         cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev & 63].store(n);
+        sms[dev & 63].store(n, std::memory_order_relaxed);
     }
     const int units = top_k * ((2 * I + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R)) + top_k * ((D + 6 * L32_FUSED_R - 1) / (6 * L32_FUSED_R));
     static const int mult = [] { const char* e = std::getenv("L32_FUSED_BLK"); return e ? std::atoi(e) : 4; }();

@@ -21,6 +21,7 @@
 //       * Q4Lite S_K formats: S8_K packed/file (q4_gemv.cu) and codes 1..8 (q4_moe.cu)
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -47,14 +48,20 @@ inline bool fused_gemv_env_enabled() noexcept {
 
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
 inline bool is_gfx11_device() noexcept {
-    static const bool ok = []() {
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return false;
+    static std::atomic<int> cache[64]{};  // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_acquire);
+    if (c == 0) {
         hipDeviceProp_t dp{};
-        if (hipGetDeviceProperties(&dp, dev) != hipSuccess) return false;
-        return std::strncmp(dp.gcnArchName, "gfx11", 5) == 0;
-    }();
-    return ok;
+        bool ok = false;
+        if (hipGetDeviceProperties(&dp, dev) == hipSuccess) {
+            ok = (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0);
+        }
+        c = ok ? 2 : 1;
+        cache[dev].store(c, std::memory_order_release);
+    }
+    return c == 2;
 }
 
 inline bool fused_gemv_enabled() noexcept {
@@ -64,6 +71,18 @@ inline bool fused_gemv_enabled() noexcept {
 // ===========================================================================
 // 1. RDNA3 (gfx1101) Non-Temporal (MALL-Bypass / dlc) & Wave32 Primitives
 // ===========================================================================
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE)
+static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "gfx1101_fused_dequant_gemv.cuh requires Wave32");
+#endif
+
+// WGP-safe LDS-only barrier (lgkmcnt(0) + s_barrier; leaves global VMEM prefetches in flight).
+__device__ __forceinline__ void gfx1101_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_waitcnt(0x7 | (0x3f << 10));  // lgkmcnt(0) only
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 template <typename T>
 __device__ __forceinline__ T nt_ld(const T* p) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -132,9 +151,6 @@ __device__ __forceinline__ int gfx11_iq_sign_negate(uint32_t grid, uint32_t s4) 
 template <int SUBWARP>
 __device__ __forceinline__ float dpp_subwarp_sum(float v) {
     static_assert(SUBWARP == 8 || SUBWARP == 16 || SUBWARP == 32, "SUBWARP must be 8, 16, or 32");
-#if defined(__HIP_DEVICE_COMPILE__) && \
-    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__))
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
@@ -145,13 +161,6 @@ __device__ __forceinline__ float dpp_subwarp_sum(float v) {
         v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
     }
     return v;
-#else
-#pragma unroll
-    for (int off = SUBWARP >> 1; off >= 1; off >>= 1) {
-        v += __shfl_xor(v, off, SUBWARP);
-    }
-    return v;
-#endif
 }
 
 // ===========================================================================
@@ -190,7 +199,7 @@ struct GgmlFusedTrait<22> {
         for (int i = 0; i < 4; ++i) {
             sgrid[tid + i * 256] = iq2s_grid[tid + i * 256];
         }
-        __syncthreads();
+        gfx1101_lds_barrier();
     }
 
     template <int NC>
@@ -252,7 +261,7 @@ struct GgmlFusedTrait<18> {
     __device__ static __forceinline__ void init_lds(uint64_t* sgrid64, int tid) {
         auto* sgrid = reinterpret_cast<uint32_t*>(sgrid64);
         sgrid[tid] = iq3xxs_grid[tid];
-        __syncthreads();
+        gfx1101_lds_barrier();
     }
 
     template <int NC>
@@ -618,7 +627,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
     const int code = DN ? d.dn_code : d.gu_code;
     if (code == 7) {
         for (int i = threadIdx.x; i < 512; i += 256) s_tab[i] = e8p[i];
-        __syncthreads();
+        gfx1101_lds_barrier();
     } else if (code == 1) {
         const int b = threadIdx.x;
         uint32_t lo = 0, hi = 0;
@@ -633,7 +642,7 @@ __global__ void __launch_bounds__(256, 4) gfx1101_moe_sk_gemv_kernel(
         }
         s_tab[2 * b]     = lo;
         s_tab[2 * b + 1] = hi;
-        __syncthreads();
+        gfx1101_lds_barrier();
     }
 
     constexpr int kRPB = 256 / SUBWARP;

@@ -62,7 +62,7 @@ void fill_synth_weights(std::vector<uint8_t>& w, int rows, size_t rb, size_t nb,
                 sc[0] = (uint16_t) ((sc[0] & 0x0fffu) | ((sv & 0x000fu) << 12));
                 sc[1] = (uint16_t) ((sc[1] & 0x0fffu) | ((sv & 0x00f0u) << 8));
                 sc[2] = (uint16_t) ((sc[2] & 0x0fffu) | ((sv & 0x0f00u) << 4));
-                sc[3] = (uint16_t) ((sc[3] & 0x0fffu) | ((sv & 0xf000u));
+                sc[3] = (uint16_t) ((sc[3] & 0x0fffu) | (sv & 0xf000u));
                 std::memcpy(d + 48, sc, 8);
             } else {
                 d[0] = 0x66;
@@ -411,7 +411,9 @@ bool kq512_ok(int type) {
             ok = true;
             const size_t bb = type_size_of(type);
             SynthRng rng{90210u + (uint32_t) type};
-            const std::vector<int> ns = type == 12 ? std::vector<int>{256, 512, 2560} : std::vector<int>{32, 96, 640};
+            static constexpr int ns_q4k[3] = {256, 512, 2560};
+            static constexpr int ns_other[3] = {32, 96, 640};
+            const int (&ns)[3] = (type == 12) ? ns_q4k : ns_other;
             for (const int n : ns) {
                 if (!ok) break;
                 constexpr int rows = 16, kT = 13;
@@ -552,6 +554,12 @@ void native_quant_vec(int layer, int kind, bool do_had, int had_block, const flo
         }
     }
     if (act_dump().on) [[unlikely]] act_dump_record(layer, kind, x, n);
+    if (n >= 256) {
+        row_prefetch_line(x, 0);
+        row_prefetch_line(x + 16, 0);
+        row_prefetch_line(x + 32, 0);
+        row_prefetch_line(x + 48, 0);
+    }
     if (act_type == (int) kTQ8_K) {
         const NativeExpertCfg& cfg = native_cfg();
         if (cfg.q8k_avx2) { q8k_quant_avx2(x, dst, n); return; }
@@ -660,8 +668,15 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         float* up[1] = {u};
         for (int c0 = r0; c0 < r1; c0 += 64) {
             const int cnt = std::min(r1 - c0, 64);
-            iq512x_rows(f.gu_type, blob + (size_t) c0 * f.gu_row, f.gu_row, n1, act, 1, gp, 0, cnt);
-            iq512x_rows(f.gu_type, blob + f.up_off + (size_t) c0 * f.gu_row, f.gu_row, n1, act, 1, up, 0, cnt);
+            const uint8_t* const g_base = blob + (size_t) c0 * f.gu_row;
+            const uint8_t* const u_base = blob + f.up_off + (size_t) c0 * f.gu_row;
+            row_prefetch_line(u_base, 1);
+            row_prefetch_line(u_base + 64, 1);
+            iq512x_rows(f.gu_type, g_base, f.gu_row, n1, act, 1, gp, 0, cnt);
+            if (c0 + 64 < r1) {
+                row_prefetch_line(blob + (size_t) (c0 + 64) * f.gu_row, 1);
+            }
+            iq512x_rows(f.gu_type, u_base, f.gu_row, n1, act, 1, up, 0, cnt);
             float* const dst_row = ff[0] + c0;
             for (int k = 0; k < cnt; ++k) dst_row[k] = swiglu_f32(g[k], u[k]);
         }
@@ -706,6 +721,8 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 #endif
         } else {
             if (cfg.avx512 && iq512_supported(f.gu_type)) {
+                row_prefetch_line(blob + (size_t) r0 * f.gu_row, 1);
+                row_prefetch_line(blob + f.up_off + (size_t) r0 * f.gu_row, 1);
                 iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
@@ -782,8 +799,8 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             float g = 0.f, u = 0.f;
             dot.dot(n, &g, gr, act[t]);
             dot.dot(n, &u, ur, act[t]);
-            const float gs = *static_cast<volatile const float*>(&g) * sg;
-            const float us = *static_cast<volatile const float*>(&u) * su;
+            const float gs = f.tail_off ? (g * sg) : g;
+            const float us = f.tail_off ? (u * su) : u;
             ff[t][r] = swiglu_f32(gs, us);
         }
     }
@@ -811,6 +828,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (cfg.avx512 && f.tail_off == 0 &&
         (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 19 || f.d_type == 21 || f.d_type == 22 || f.d_type == 29) &&
         x512_one_ok(f.d_type)) {
+        row_prefetch_line(blob + f.down_off + (size_t) r0 * f.d_row, 1);
         iq512x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

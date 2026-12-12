@@ -57,10 +57,20 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             if (f) have = (uint64_t) f.tellg();
         }
         if (have == file_bytes) {
-            const int fd = ::open(path.c_str(), O_RDONLY);
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
+            if (fd >= 0) {
+                const char* seq = std::getenv("STRATA_EXPERTS_SEQ_READAHEAD");
+                if (seq != nullptr && seq[0] == '1') (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            }
+#endif
             void* v = fd >= 0 ? mmap(nullptr, (size_t) file_bytes, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
             if (fd >= 0) ::close(fd);
             if (v == MAP_FAILED) { err = "ArenaExpertSource: mmap of " + path + " failed"; return false; }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            // Hint 2 MiB THP on non-NUMA-split Linux read-only arena mapping to reduce TLB pressure on 32 GiB DDR5-5600.
+            if (file_bytes >= (2ull << 20)) (void) madvise(v, (size_t) file_bytes, MADV_HUGEPAGE);
+#endif
             map_ = v;
             map_bytes_ = file_bytes;
             base_ = (const uint8_t*) v;
@@ -177,8 +187,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             bool file_cache_arena = false;
             uint64_t memfree_b = 0, droppable_b = 0, huge_free_b = 0;
             if (verdict == ArenaRamVerdict::FallBack && hm.cgroup_limit == ~uint64_t{0} && !file_cache_off) {
-                if (std::ifstream info("/proc/meminfo"); info) {
-                    const std::string text((std::istreambuf_iterator<char>(info)), std::istreambuf_iterator<char>());
+                if (const int mfd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC); mfd >= 0) {
+                    char mbuf[16384];
+                    const ssize_t mgot = ::read(mfd, mbuf, sizeof(mbuf) - 1);
+                    ::close(mfd);
+                    const std::string text = mgot > 0 ? std::string(mbuf, (size_t) mgot) : std::string();
                     if (meminfo_free_and_droppable(text, memfree_b, droppable_b, &huge_free_b)) {
                         // the pool serves the arena only if the MAP_HUGETLB try is made (STRATA_NO_LARGEPAGES skips it) and
                         // the pool holds the whole mapping, which is the padded arena plus the spare blob, not `want + blob`
@@ -241,6 +254,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // one layer per registration slice, so no expert straddles two registrations.  The arena is one blob
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
     std::vector<uint64_t> bounds, loff, lbytes;
+    bounds.reserve((size_t) n_layers + 1);
+    loff.reserve((size_t) n_layers);
+    lbytes.reserve((size_t) n_layers);
     for (int64_t l = 0; l < n_layers; ++l) {
         bounds.push_back(lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
@@ -255,6 +271,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     pad_ = PadMap{};
     if (pin_by_need_ && !pin_pairs_.empty() && !arena_mmap && shared_arena_file.empty()) {   // (a shared arena file has one layout for every process: the packed one)
         padded_ = true;
+        pad_.dst_off.reserve((size_t) n_layers);
+        pad_.blob.reserve((size_t) n_layers);
+        pad_.stride.reserve((size_t) n_layers);
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
             const uint64_t b = lay.blob_bytes(l), s = (b + 4095) & ~(uint64_t) 4095;
@@ -286,6 +305,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         }
         std::sort(ex.begin(), ex.end(), [](const Ext& a, const Ext& b) { return a.off < b.off; });
         std::vector<Ext> merged;
+        merged.reserve(ex.size());
         for (const Ext& x : ex) {
             if (!merged.empty() && merged.back().off + merged.back().len == x.off && merged.back().tier == x.tier) {
                 merged.back().len += x.len;
@@ -294,7 +314,25 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                 merged.push_back(x);
             }
         }
+#if defined(__linux__) && defined(STRATA_USE_HIP)
+        // ROCm/KFD GPUVM: collapse contiguous extents across tier boundaries when fragmented (> 512 ranges)
+        // to minimize KFD ioctl and GPUVM VMA registration overhead.
+        if (merged.size() > 512) {
+            std::vector<Ext> coalesced;
+            coalesced.reserve(merged.size());
+            for (const Ext& x : merged) {
+                if (!coalesced.empty() && coalesced.back().off + coalesced.back().len == x.off) {
+                    coalesced.back().len += x.len;
+                    coalesced.back().rank = std::min(coalesced.back().rank, x.rank);
+                } else {
+                    coalesced.push_back(x);
+                }
+            }
+            merged.swap(coalesced);
+        }
+#endif
         std::stable_sort(merged.begin(), merged.end(), [](const Ext& a, const Ext& b) { return a.rank < b.rank; });
+        need_ranges.reserve(merged.size());
         for (const Ext& x : merged) need_ranges.emplace_back(x.off, x.len);
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
         // Windows ROCm/WDDM exhausts its internal handle table around ~4,500 hipHostRegister ranges (causing
@@ -427,12 +465,24 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                      (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
     }
     // the first start: write experts.bin for the mapped starts after this one - only when the drive has room for it
-    // and 2 GiB more (a full drive fails other writes too); otherwise this start says so and runs pinned as before
+    // and 2 GiB more (a full drive fails other writes too); otherwise this start says so and runs pinned as before.
+    // On Linux Read-Only NVMe (0 B SSD write guarantee), skip writing experts.bin unless STRATA_ALLOW_ARENA_MMAP_WRITE=1.
+#if defined(__linux__)
+    static const bool allow_mmap_write = [] {
+        const char* v = std::getenv("STRATA_ALLOW_ARENA_MMAP_WRITE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (arena_mmap && from_gguf && !allow_mmap_write)
+        std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: skipping write of %s (read-only NVMe 0 B write guard; "
+                             "set STRATA_ALLOW_ARENA_MMAP_WRITE=1 to opt in)\n", path.c_str());
+#else
+    constexpr bool allow_mmap_write = true;
+#endif
     std::error_code space_ec;
-    const uint64_t free_disk = arena_mmap && from_gguf ? (uint64_t) std::filesystem::space(
+    const uint64_t free_disk = (arena_mmap && from_gguf && allow_mmap_write) ? (uint64_t) std::filesystem::space(
         std::filesystem::path(path).parent_path(), space_ec).available : 0;
-    const bool room = !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
-    if (arena_mmap && from_gguf && !room)
+    const bool room = allow_mmap_write && !space_ec && free_disk >= want + (uint64_t) blob + (2ull << 30);
+    if (arena_mmap && from_gguf && allow_mmap_write && !room)
         std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: NOT writing %s - %.1f GiB free on that drive, it needs "
                              "%.1f GiB plus 2 GiB to spare; this start keeps the arena in RAM\n", path.c_str(),
                      (double) free_disk / 1073741824.0, (double) (want + (uint64_t) blob) / 1073741824.0);
@@ -462,6 +512,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         // device alias of each registered range's start (device_alias adds the blob's distance from it); one
         // refusal drops the whole table: no PCIe share rather than a wrong pointer
         ranges_ = true;
+        pin_start_.reserve(a->pin_ranges.size());
+        pin_end_.reserve(a->pin_ranges.size());
+        pin_dev_.reserve(a->pin_ranges.size());
         for (const auto& r : a->pin_ranges) {
             void* d = nullptr;
             if (cudaHostGetDevicePointer(&d, (void*) (base_ + r.first), 0) != cudaSuccess) {
