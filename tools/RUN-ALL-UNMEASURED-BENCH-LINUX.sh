@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Strata RX 7800 XT (gfx1101 / ROCm 10.2) — One-Shot Detailed Benchmark Runner
-# Runs ALL unmeasured real-hardware optimization suites (single primary model,
-# with thermal cooldown + live sysfs GPU telemetry per stage for accurate A/B) +
-# ALL 62-module C++20 unit tests & wiring callsite audit + Desktop UI/Telemetry
-# checks, and writes ONE detailed agy-ready report:
+# Runs ALL unmeasured real-hardware optimization suites (with auto binary/flag
+# routing for both `strata` GGUF and `strata-mix` .mix binaries, thermal
+# cooldown + live sysfs GPU telemetry per stage) + ALL 62-module C++20 unit
+# tests & wiring callsite audit + Desktop UI/Telemetry checks, and writes ONE
+# detailed agy-ready report:
 #   bench_results/AGY_LATEST_UNMEASURED_BENCH_REPORT.md
 #
 # Usage:
-#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf
-#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf --build
-#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf --quick
-#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh --model /path/to/model.gguf --include-sustained
+#   bash tools/RUN-ALL-UNMEASURED-BENCH-LINUX.sh \
+#     --model /path/to/model.mix \
+#     --gguf-model /path/to/model.gguf
+#   (Add --build to rebuild first, --quick to skip S6/S7, --include-sustained for S8)
 # ==============================================================================
 
 set -u
@@ -22,7 +23,9 @@ cd "$REPO_ROOT"
 
 # --- CLI Options ---
 MODEL_PATH="${STRATA_MODEL:-${MODEL:-}}"
+GGUF_MODEL_PATH="${STRATA_GGUF_MODEL:-}"
 BIN_PATH="${STRATA_BIN:-}"
+MIX_BIN_PATH="${STRATA_MIX_BIN:-}"
 OUT_DIR="$REPO_ROOT/bench_results"
 RUN_BUILD=0
 QUICK_MODE=0
@@ -38,8 +41,16 @@ while [[ $# -gt 0 ]]; do
       MODEL_PATH="${2:-}"
       shift 2
       ;;
+    --gguf-model|-g)
+      GGUF_MODEL_PATH="${2:-}"
+      shift 2
+      ;;
     --bin|-b)
       BIN_PATH="${2:-}"
+      shift 2
+      ;;
+    --mix-bin)
+      MIX_BIN_PATH="${2:-}"
       shift 2
       ;;
     --out-dir|-o)
@@ -67,7 +78,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,16p' "$0"
+      sed -n '2,17p' "$0"
       exit 0
       ;;
     *)
@@ -77,23 +88,49 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# If --model is a .gguf and --gguf-model wasn't explicitly set, reuse it
+if [[ -z "$GGUF_MODEL_PATH" && "$MODEL_PATH" == *.gguf ]]; then
+  GGUF_MODEL_PATH="$MODEL_PATH"
+fi
+
 # --- Hard Invariants (Always Enforced) ---
 export STRATA_HC_Q8=0
 export STRATA_KV_FP8=0
 export STRATA_GDN_QUANT_UNSAFE=0
 unset STRATA_DRIVE_TEMP 2>/dev/null || true
 
-# --- Auto-detect Strata Binary ---
+# --- Auto-detect Strata Binaries (both GGUF `strata` and MIX `strata-mix`) ---
 detect_strata_bin() {
   local cand
   for cand in \
     "$BIN_PATH" \
+    "$REPO_ROOT/build-linux-gfx1101/strata" \
+    "$REPO_ROOT/build-linux-gfx1101-q4lite/strata" \
+    "$REPO_ROOT/build-rocm102-gfx1101/strata" \
+    "$REPO_ROOT/build-rocm102-gfx1101/bin/strata" \
     "$REPO_ROOT/build-rocm/bin/strata" \
     "$REPO_ROOT/build-linux-rocm/bin/strata" \
     "$REPO_ROOT/build/bin/strata" \
     "$REPO_ROOT/engine/build/bin/strata" \
-    "$REPO_ROOT/build-rocm/strata" \
-    "$REPO_ROOT/build/strata"; do
+    "$REPO_ROOT/terminal/bin/strata"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_strata_mix_bin() {
+  local cand
+  for cand in \
+    "$MIX_BIN_PATH" \
+    "$REPO_ROOT/build-linux-q4lite-hip/strata-mix" \
+    "$REPO_ROOT/build-linux-rocm/strata-mix" \
+    "$REPO_ROOT/build-rocm102-gfx1101/strata-mix" \
+    "$REPO_ROOT/build-linux-gfx1101/strata-mix" \
+    "$REPO_ROOT/build-linux-gfx1101-q4lite/strata-mix" \
+    "$REPO_ROOT/build/bin/strata-mix"; do
     if [[ -n "$cand" && -x "$cand" ]]; then
       echo "$cand"
       return 0
@@ -121,7 +158,6 @@ detect_rx7800xt_sysfs() {
 RX7800XT_SYSFS="$(detect_rx7800xt_sysfs || true)"
 
 read_sysfs_gpu_trio() {
-  # Prints: "<vram_mib>|<tmem_c>|<power_w>"
   if [[ -z "$RX7800XT_SYSFS" ]]; then
     echo "—|—|—"
     return 0
@@ -170,22 +206,58 @@ thermal_cooldown_if_hot() {
   done
 }
 
+# Detect which live-execute flag a script accepts (--execute, --apply, --run)
+detect_exec_flag() {
+  local script_path="$1"
+  if grep -qE -- '(^|[^a-zA-Z0-9_-])--execute([^a-zA-Z0-9_-]|$)' "$script_path" 2>/dev/null; then
+    echo "--execute"
+  elif grep -qE -- '(^|[^a-zA-Z0-9_-])--apply([^a-zA-Z0-9_-]|$)' "$script_path" 2>/dev/null; then
+    echo "--apply"
+  elif grep -qE -- '(^|[^a-zA-Z0-9_-])--run([^a-zA-Z0-9_-]|$)' "$script_path" 2>/dev/null; then
+    echo "--run"
+  fi
+}
+
 RUN_T0="$(date +%s)"
 
 if [[ "$RUN_BUILD" -eq 1 && -f "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh" ]]; then
-  echo "[INFO] Running tools/BUILD-STRATA-LINUX-ROCM102.sh..."
-  bash "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh" || echo "[WARN] Build script returned non-zero; continuing to binary detection."
+  BUILD_EXEC_FLAG="$(detect_exec_flag "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh")"
+  echo "[INFO] Running tools/BUILD-STRATA-LINUX-ROCM102.sh ${BUILD_EXEC_FLAG}..."
+  if [[ -n "$BUILD_EXEC_FLAG" ]]; then
+    bash "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh" "$BUILD_EXEC_FLAG" || echo "[WARN] Build script returned non-zero; continuing to binary detection."
+  else
+    bash "$REPO_ROOT/tools/BUILD-STRATA-LINUX-ROCM102.sh" || echo "[WARN] Build script returned non-zero; continuing to binary detection."
+  fi
 fi
 
 if [[ -z "$BIN_PATH" ]]; then
   BIN_PATH="$(detect_strata_bin || true)"
 fi
+if [[ -z "$MIX_BIN_PATH" ]]; then
+  MIX_BIN_PATH="$(detect_strata_mix_bin || true)"
+fi
+
+echo "[INFO] Detected GGUF binary : ${BIN_PATH:-NOT_FOUND}"
+echo "[INFO] Detected MIX  binary : ${MIX_BIN_PATH:-NOT_FOUND}"
+echo "[INFO] Primary model (--model)     : ${MODEL_PATH:-NOT_SET}"
+echo "[INFO] GGUF model (--gguf-model)   : ${GGUF_MODEL_PATH:-NOT_SET}"
+echo "[INFO] PLE (STRATA_PLE)            : ${STRATA_PLE:-NOT_SET}"
+echo "[INFO] MTP (STRATA_MTP)            : ${STRATA_MTP:-NOT_SET}"
+
 if [[ -n "$BIN_PATH" ]]; then
   export STRATA_BIN="$BIN_PATH"
+  export BINARY="$BIN_PATH"
 fi
-if [[ -n "$MODEL_PATH" ]]; then
-  export STRATA_MODEL="$MODEL_PATH"
-  export MODEL="$MODEL_PATH"
+if [[ -n "$MIX_BIN_PATH" ]]; then
+  export STRATA_MIX_BIN="$MIX_BIN_PATH"
+fi
+if [[ -n "${STRATA_PLE:-}" ]]; then
+  export PLE="$STRATA_PLE"
+  export PLE_PATH="$STRATA_PLE"
+fi
+if [[ -n "${STRATA_MTP:-}" ]]; then
+  export MTP="$STRATA_MTP"
+  export MTP_PATH="$STRATA_MTP"
 fi
 
 # --- Output Paths ---
@@ -232,6 +304,15 @@ read_nvidia_snapshot() {
   fi
 }
 
+check_http_server_up() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -sf --max-time 2 "http://127.0.0.1:8080/health" >/dev/null 2>&1 || \
+    curl -sf --max-time 2 "http://127.0.0.1:8080/v1/models" >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
 append_stage_jsonl() {
   python3 - "$STAGES_JSONL" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" <<'PY'
 import json, sys
@@ -257,7 +338,7 @@ SWAP_START_MIB="$(read_swap_used_mib)"
 run_stage() {
   local stage_id="$1"
   local stage_label="$2"
-  local requires_model="$3"
+  local cool_gpu="$3"
   shift 3
 
   local safe_id
@@ -269,13 +350,7 @@ run_stage() {
   echo "[STAGE $stage_id] $stage_label"
   echo "================================================================================"
 
-  if [[ "$requires_model" -eq 1 && ( -z "$MODEL_PATH" || ! -e "$MODEL_PATH" ) ]]; then
-    echo "[SKIP] Model path not set or missing (--model /path/to/model.gguf)"
-    append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no model)" "0s" "0.0" "" "" "—" "—" "—"
-    return 0
-  fi
-
-  if [[ "$requires_model" -eq 1 ]]; then
+  if [[ "$cool_gpu" -eq 1 ]]; then
     thermal_cooldown_if_hot
   fi
 
@@ -310,19 +385,102 @@ run_stage() {
   append_stage_jsonl "$stage_id" "$stage_label" "$status" "$dur" "$swap_delta" "$log_file" "$log_rel" "$vram_end" "$tmem_end" "$pwr_end"
 }
 
-run_script_if_exists() {
+# Smart script invoker: inspects target .sh flags & routes .mix vs .gguf + binary cleanly
+# model_kind: "none" | "mix" | "gguf" | "http"
+run_smart_script() {
   local stage_id="$1"
   local stage_label="$2"
   local script_rel="$3"
-  local requires_model="$4"
-  shift 4
+  local model_kind="$4"
 
-  if [[ ! -f "$REPO_ROOT/$script_rel" ]]; then
+  local script_abs="$REPO_ROOT/$script_rel"
+  if [[ ! -f "$script_abs" ]]; then
     append_stage_jsonl "$stage_id" "$stage_label" "SKIP (missing script)" "0s" "0.0" "" "" "—" "—" "—"
     return 0
   fi
 
-  run_stage "$stage_id" "$stage_label" "$requires_model" bash "$REPO_ROOT/$script_rel" "$@"
+  local use_model="" use_bin="" cool_gpu=0
+  case "$model_kind" in
+    mix)
+      use_model="$MODEL_PATH"
+      use_bin="${MIX_BIN_PATH:-$BIN_PATH}"
+      cool_gpu=1
+      if [[ -z "$use_model" || ! -e "$use_model" ]]; then
+        append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no --model)" "0s" "0.0" "" "" "—" "—" "—"
+        return 0
+      fi
+      if [[ -z "$use_bin" || ! -x "$use_bin" ]]; then
+        append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no strata-mix bin)" "0s" "0.0" "" "" "—" "—" "—"
+        return 0
+      fi
+      ;;
+    gguf)
+      use_model="${GGUF_MODEL_PATH:-$MODEL_PATH}"
+      use_bin="${BIN_PATH:-$MIX_BIN_PATH}"
+      cool_gpu=1
+      if [[ -z "$use_model" || ! -e "$use_model" ]]; then
+        append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no --gguf-model)" "0s" "0.0" "" "" "—" "—" "—"
+        return 0
+      fi
+      if [[ -z "$use_bin" || ! -x "$use_bin" ]]; then
+        append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no strata bin)" "0s" "0.0" "" "" "—" "—" "—"
+        return 0
+      fi
+      ;;
+    http)
+      cool_gpu=1
+      if ! check_http_server_up; then
+        echo "[SKIP $stage_id] No HTTP server listening on http://127.0.0.1:8080 (start strata server to run $stage_label)"
+        append_stage_jsonl "$stage_id" "$stage_label" "SKIP (no :8080 server)" "0s" "0.0" "" "" "—" "—" "—"
+        return 0
+      fi
+      ;;
+    none)
+      cool_gpu=0
+      ;;
+  esac
+
+  # Build exact CLI args supported by this script
+  local -a extra_args=()
+  if [[ -n "$use_bin" ]]; then
+    if grep -qE -- '--bin(\)|\||[[:space:]])' "$script_abs" 2>/dev/null; then
+      extra_args+=(--bin "$use_bin")
+    fi
+  fi
+  if [[ -n "$use_model" ]]; then
+    if grep -qE -- '--model(\)|\||[[:space:]])' "$script_abs" 2>/dev/null; then
+      extra_args+=(--model "$use_model")
+    fi
+  fi
+  if [[ -n "${STRATA_PLE:-}" && -e "${STRATA_PLE:-}" ]]; then
+    if grep -qE -- '--ple(\)|\||[[:space:]])' "$script_abs" 2>/dev/null; then
+      extra_args+=(--ple "$STRATA_PLE")
+    fi
+  fi
+  if [[ -n "${STRATA_MTP:-}" && -e "${STRATA_MTP:-}" ]]; then
+    if grep -qE -- '--mtp(\)|\||[[:space:]])' "$script_abs" 2>/dev/null; then
+      extra_args+=(--mtp "$STRATA_MTP")
+    fi
+  fi
+
+  # For scripts that default to DRY-RUN unless --execute / --apply / --run is passed
+  if [[ "$model_kind" == "http" || "$stage_id" == "S6b" ]]; then
+    local ex_flag
+    ex_flag="$(detect_exec_flag "$script_abs")"
+    if [[ -n "$ex_flag" ]]; then
+      extra_args+=("$ex_flag")
+    fi
+  fi
+
+  run_stage "$stage_id" "$stage_label" "$cool_gpu" \
+    env \
+      STRATA_BIN="${use_bin:-$BIN_PATH}" \
+      STRATA_MIX_BIN="${MIX_BIN_PATH:-$use_bin}" \
+      BINARY="${use_bin:-$BIN_PATH}" \
+      STRATA_MODEL="${use_model:-$MODEL_PATH}" \
+      MODEL="${use_model:-$MODEL_PATH}" \
+      MODEL_PATH="${use_model:-$MODEL_PATH}" \
+      bash "$script_abs" "${extra_args[@]}"
 }
 
 # ==============================================================================
@@ -441,42 +599,42 @@ print(f"[STAGE CPP] Inventoried {len(rows)} headers: PASS={p_cnt}, FAIL={f_cnt}"
 PY
 
 # ==============================================================================
-# Execute Real-Hardware Benchmark Stages (Single Primary Model)
+# Execute Real-Hardware Benchmark Stages
 # ==============================================================================
 
 # Stage 0: Environment, GPU, Zero-Spill Pre-Checks
-run_script_if_exists "S0a" "ROCm Env Doctor" "tools/ROCM-ENV-DOCTOR-LINUX.sh" 0
-run_script_if_exists "S0b" "GFX1101 Display/Headless Detect" "tools/DETECT-GFX1101-HEADLESS-LINUX.sh" 0
-run_script_if_exists "S0c" "Zero-Spill SSD Audit" "tools/ZERO-SPILL-AUDIT-LINUX.sh" 0
+run_smart_script "S0a" "ROCm Env Doctor" "tools/ROCM-ENV-DOCTOR-LINUX.sh" "none"
+run_smart_script "S0b" "GFX1101 Display/Headless Detect" "tools/DETECT-GFX1101-HEADLESS-LINUX.sh" "none"
+run_smart_script "S0c" "Zero-Spill SSD Audit" "tools/ZERO-SPILL-AUDIT-LINUX.sh" "none"
 
-# Stage 1: Track 1 Cumulative KLD & Zero-Code A/B
-run_script_if_exists "S1" "Track 1 Cumulative ΔKLD + Zero-Code A/B" "tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh" 1
+# Stage 1: Track 1 Cumulative KLD & Zero-Code A/B (uses primary model)
+run_smart_script "S1" "Track 1 Cumulative ΔKLD + Zero-Code A/B" "tools/TRACK1-CUMULATIVE-KLD-AND-ZERO-CODE-AB.sh" "mix"
 
-# Stage 2: Pack 26-28 Universal Model-Agnostic Profiles A/B
-run_script_if_exists "S2" "Universal Model-Agnostic Profiles A/B (Pack 26-28)" "tools/BENCH-UNIVERSAL-MODEL-AGNOSTIC-AB-LINUX.sh" 1
+# Stage 2: Pack 26-28 Universal Model-Agnostic Profiles A/B (GGUF `strata` binary)
+run_smart_script "S2" "Universal Model-Agnostic Profiles A/B (Pack 26-28)" "tools/BENCH-UNIVERSAL-MODEL-AGNOSTIC-AB-LINUX.sh" "gguf"
 
-# Stage 3: SOTA Profile Presets A/B
-run_script_if_exists "S3" "SOTA Profile Presets A/B" "tools/BENCH-SOTA-PROFILES-AB-LINUX.sh" 1
+# Stage 3: SOTA Profile Presets A/B (GGUF `strata` binary)
+run_smart_script "S3" "SOTA Profile Presets A/B" "tools/BENCH-SOTA-PROFILES-AB-LINUX.sh" "gguf"
 
-# Stage 4: Phase C Wave 8-11 & Wave X/Y A/B
-run_script_if_exists "S4a" "Phase C Wave 8-11 A/B" "tools/BENCH-PHASE-C-WAVE8-11-LINUX.sh" 1
-run_script_if_exists "S4b" "Wave X/Y A/B" "tools/BENCH-WAVE-XY-AB-LINUX.sh" 1
+# Stage 4: Phase C Wave 8-11 (.mix `strata-mix`) & Wave X/Y (GGUF `strata`)
+run_smart_script "S4a" "Phase C Wave 8-11 A/B (.mix)" "tools/BENCH-PHASE-C-WAVE8-11-LINUX.sh" "mix"
+run_smart_script "S4b" "Wave X/Y A/B (GGUF)" "tools/BENCH-WAVE-XY-AB-LINUX.sh" "gguf"
 
-# Stage 5: ROCm HIP Graph A/B
-run_script_if_exists "S5" "ROCm HIP Graph A/B" "tools/ROCM-HIPGRAPH-AB-LINUX.sh" 1
+# Stage 5: ROCm HIP Graph A/B (GGUF `strata`)
+run_smart_script "S5" "ROCm HIP Graph A/B" "tools/ROCM-HIPGRAPH-AB-LINUX.sh" "gguf"
 
-# Stage 6-7: Full Standard Suites (LongCtx / Multi-Turn 20T / JA Quality)
+# Stage 6-7: Full Standard Suites
 if [[ "$QUICK_MODE" -eq 0 ]]; then
-  run_script_if_exists "S6a" "Long-Context RX 7800 XT Bench" "tools/BENCH-LONGCTX-RX7800XT-LINUX.sh" 1
-  run_script_if_exists "S6b" "Multi-Turn 20T Bench" "tools/BENCH-MULTITURN-20T-LINUX.sh" 1
-  run_script_if_exists "S7"  "Japanese Quality Gate Bench" "tools/BENCH-JAPANESE-QUALITY-LINUX.sh" 1
+  run_smart_script "S6a" "Long-Context RX 7800 XT Bench (GGUF)" "tools/BENCH-LONGCTX-RX7800XT-LINUX.sh" "gguf"
+  run_smart_script "S6b" "Multi-Turn 20T Bench (HTTP :8080)" "tools/BENCH-MULTITURN-20T-LINUX.sh" "http"
+  run_smart_script "S7"  "Japanese Quality Gate Bench (HTTP :8080)" "tools/BENCH-JAPANESE-QUALITY-LINUX.sh" "http"
 else
   append_stage_jsonl "S6a-S7" "LongCtx / MultiTurn-20T / JA Quality" "SKIP (--quick)" "0s" "0.0" "" "" "—" "—" "—"
 fi
 
 # Stage 8: Optional 10-Min Sustained Thermal/Power Run
 if [[ "$INCLUDE_SUSTAINED" -eq 1 ]]; then
-  run_script_if_exists "S8" "Sustained 10-Min Thermal/Power Bench" "tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh" 1
+  run_smart_script "S8" "Sustained 10-Min Thermal/Power Bench" "tools/BENCH-SUSTAINED-10M-RX7800XT-LINUX.sh" "gguf"
 else
   append_stage_jsonl "S8" "Sustained 10-Min Thermal/Power" "SKIP (opt-in)" "0s" "0.0" "" "" "—" "—" "—"
 fi
@@ -511,8 +669,8 @@ meta = {
     "total_elapsed_s": int("""${TOTAL_ELAPSED}"""),
     "git_branch": """${GIT_BRANCH}""",
     "git_head": """${GIT_HEAD}""",
-    "bin_path": """${BIN_PATH:-NOT_FOUND}""",
-    "model_path": """${MODEL_PATH:-NOT_SET}""",
+    "bin_path": """${BIN_PATH:-NOT_FOUND} (mix: ${MIX_BIN_PATH:-NOT_FOUND})""",
+    "model_path": """${MODEL_PATH:-NOT_SET} (gguf: ${GGUF_MODEL_PATH:-NOT_SET})""",
     "cpu_model": """${CPU_MODEL}""",
     "gpu_info": """${GPU_INFO}""",
     "nv_info": """${NV_INFO}""",
