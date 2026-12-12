@@ -1,11 +1,11 @@
 {
   "schema_version": "2.0.0",
-  "updated_at": "2026-12-12T18:30:00+09:00",
+  "updated_at": "2026-12-12T18:31:00+09:00",
   "purpose": "Lightweight live checkpoint updated for agy (Antigravity) handoff on PR #27 so compacted or fresh sessions stay 100% grounded without re-reading large logs.",
   "branch": "feat/phase-c-track1-4-hardware-free-pack",
   "base_branch": "rx7800xt-opt",
   "open_pr": 27,
-  "head_commit_at_handoff": "381774cd7d412f0ddc22d973727b369c81d74400",
+  "head_commit_at_handoff": "4954b5d02eb3c21f30b91b9107b04d9b32b9581e",
   "authoritative_handoff_docs": [
     "docs/agy/HANDOFF_PR27_PACK27_28_2026_12_12.md",
     "docs/agy/MASTER_EXHAUSTIVE_IMPROVEMENT_DESIGN_2026_12_10.md",
@@ -40,18 +40,10 @@
   ],
   "completed_milestones_on_pr27": [
     "WAVE1_TO_11A_RX7800XT_FOUNDATION",
-    "PACKS_6_TO_26_SOTA_MODULES_AND_DESKTOP_BRIDGE (57 headers, Wave 1-8, universal profile bridge, Linux ROCm telemetry, Rx7800Xt UI components)",
-    "PACK_27_COMMITTED_381774cd (Pack 26 adversarial 37/37 + sota_common_primitives.hpp & Wave 1-7 dedup -9,270 lines + arch_defaults.cpp STRATA_SOTA_UNIVERSAL_PROFILE real wiring + Wave 9 4 model-agnostic modules Novel #19-#20 = 62 total headers, 44/53=83% model-agnostic)"
+    "PACKS_6_TO_26_SOTA_MODULES_AND_DESKTOP_BRIDGE (8948cf1: 57 headers, Wave 1-8, universal profile bridge, Linux ROCm telemetry, Rx7800Xt UI components)",
+    "PACK_27_COMMITTED_381774cd (Pack 26 adversarial 37/37 + sota_common_primitives.hpp & Wave 1-7 dedup -9,270 lines + arch_defaults.cpp STRATA_SOTA_UNIVERSAL_PROFILE real wiring + Wave 9 4 model-agnostic modules Novel #19-#20 = 62 total headers, 44/53=83% model-agnostic)",
+    "PACK_28_COMMITTED_4954b5d0 (Pack 27 adversarial 19/19 + orchestrator/hooks dedup -1,398 lines + 4 RX 7800 XT UI components harmonized to upstream kit/tokens.css --st-* light/dark tokens + Rx7800XtHeaderPill idle polling halved + linux-rocm-telemetry.mjs 30s failed-CLI cooldown with 7/7 tests PASS)"
   ],
-  "pending_local_patch_check": {
-    "pack_28_status": "Pack 28 (local commit 33684a738 in strata-rx7800xt-post-pack26-bundle.patch.gz) was NOT yet in remote HEAD 381774cd when this snapshot was written. Check `git log -n 5 --oneline` first; if Pack 28 is not yet applied, remind user or apply Pack 28 before editing overlapping files.",
-    "pack_28_contents": [
-      "Pack 27 adversarial review fixes (19/19) + regression tests",
-      "Orchestrator & 6 runtime hook headers deduplication (-1,398 lines, 5,114 -> 3,716)",
-      "4 custom RX 7800 XT UI components harmonized to upstream kit/tokens.css --st-* light/dark tokens + Rx7800XtHeaderPill polling halved (2000ms -> 4000ms idle / 2500ms drawer-open)",
-      "app/host/server/rx7800xt/linux-rocm-telemetry.mjs 30s failed-CLI cooldown (amd-smi / rocm-smi / nvidia-smi) + regression test (7/7 PASS)"
-    ]
-  },
   "active_node": "AGY_REAL_HW_AND_DESKTOP_STABILIZATION_ON_PR27",
   "next_ready_real_hw_nodes": [
     "P0_DESKTOP_UBUNTU2404_TAURI_WEBKITGTK_STABILIZE_AND_LIGHTWEIGHT: Fix startup/daemon connection instability, model load & Chat/SSE streaming stalls, Monitor/Tuning/Serving/Settings tab/button failures, and WebKitGTK CPU/RAM/GPU rendering jank while keeping custom RX 7800 XT UI harmonized with upstream --st-* design system",
